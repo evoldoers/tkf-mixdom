@@ -160,14 +160,15 @@ For equilibrium frequencies:
 \label{eq:f81-pi}
 \hat{\eqm}_i = \frac{V'_i}{\sum_j V'_j}
 \end{equation}
-This is the standard empirical-frequency estimator (exact MLE when
-$\exch$ is held fixed; approximate when $\exch$ and $\eqm$ are jointly
-optimized, as discussed in Section~\ref{sec:bw-tkf91}).
+This is the standard empirical-frequency estimator. It is an
+approximation: with $\exch_{ij} = \rho$, the stationary point of $\ell_2$
+in $\eqm$ (equation~\eqref{eq:gtr-pi-stationary}) has
+$c_i = \rho\,(W_\bullet - W_i)$, so~\eqref{eq:f81-pi} is exact only when
+the dwell times $W_i$ are all equal. The exact update
+is~\eqref{eq:gtr-pi-exact}.
 
-In practice, iterate: fix $\hat\eqm$, solve for $\hat\rho$~\eqref{eq:f81-rho},
-update $\hat\eqm$~\eqref{eq:f81-pi}, repeat.
-The decoupling is exact after one iteration when $W_i \propto \eqm_i$
-(which holds approximately for long dwell times).
+To maximise $\ell_2$, iterate: fix $\hat\eqm$, solve for $\hat\rho$~\eqref{eq:f81-rho},
+update $\hat\eqm$~\eqref{eq:gtr-pi-exact}, repeat.
 
 \paragraph{Spectral structure.}
 $\symsub = \rho(\sqrt{\eqm}\sqrt{\eqm}^\top - I)$
@@ -208,8 +209,11 @@ N_v &= \sum_{i \not\sim j,\, i < j} (W_i \eqm_j + W_j \eqm_i) \label{eq:hky85-Nv
 With $U_s$ and $U_v$ as in K80 (summed over directed transition and
 transversion pairs respectively).
 
-For $\eqm$, use $\hat{\eqm}_i = V'_i / \sum_j V'_j$ as in F81,
-then iterate with $\kappa_s$ if desired.
+For $\eqm$, the empirical-frequency approximation
+$\hat{\eqm}_i = V'_i / \sum_j V'_j$ may be used as in F81, iterating with
+$\kappa_s$ if desired. The exact update is~\eqref{eq:gtr-pi-exact}, with
+$\exch_{ij} = U_s/N_s$ for transition pairs and $U_v/N_v$ for transversion
+pairs, so that the overall rate is included.
 
 \paragraph{Spectral structure.}
 Let $\eqm_R = \eqm_A + \eqm_G$ and $\eqm_Y = \eqm_C + \eqm_T$.
@@ -242,10 +246,23 @@ Fixing $\eqm$:
 \label{eq:gtr-Q}
 \hat{\exch}_{ij} = \frac{U_{ij} + U_{ji}}{W_i \eqm_j + W_j \eqm_i}
 \end{equation}
-Fixing $\exch$, the $\eqm$ update requires solving a nonlinear system
-(Section~\ref{sec:bw-tkf91}).
-In practice, set $\hat{\eqm}_i \propto V'_i$
-and iterate with~\eqref{eq:gtr-Q}.
+Fixing $\exch$, stationarity of $\ell_2$ on the simplex
+(Section~\ref{sec:bw-tkf91}) reads
+\begin{equation}
+\label{eq:gtr-pi-stationary}
+\frac{V'_i}{\eqm_i} - c_i + \eta = 0,
+\qquad c_i = \sum_{j \neq i} \exch_{ij} W_j,
+\end{equation}
+so the exact update is
+\begin{equation}
+\label{eq:gtr-pi-exact}
+\hat{\eqm}_i = \frac{V'_i}{c_i - \eta},
+\qquad \sum_i \frac{V'_i}{c_i - \eta} = 1,
+\end{equation}
+with $\eta < \min_i c_i$ found by one-dimensional root finding. Alternate
+this with~\eqref{eq:gtr-Q}. The shortcut $\hat{\eqm}_i \propto V'_i$ is
+exact if and only if $c_i$ is independent of $i$ (assuming all
+$V'_i > 0$), and is otherwise an approximation.
 
 \paragraph{Spectral structure.}
 $\symsub_{ij} = \exch_{ij}\sqrt{\eqm_i \eqm_j}$ is real symmetric
@@ -333,15 +350,17 @@ Dropping the $\eqm_a$ factor from \eqref{eq:gtr-secret-dest-eqm} --- which
 would make the augmented counts $\eqm$-independent and turn the update
 into a single closed-form step rather than an iteration --- replaces the
 E-step by an $\eqm$-independent $q$; the resulting estimator maximises a
-lower bound on the likelihood instead of the likelihood, and is biased
-for any $S$ that is not off-diagonal-constant. And the naive
+lower bound on the likelihood instead of the likelihood, and is in general
+biased, including when $S$ is off-diagonal-constant (F81). And the naive
 $\hat\eqm \propto V'$, which ignores the rejected attempts altogether, is
-biased whenever the dwell times $W_a$ are unequal --- including under
-F81, where the exact stationary point is
-$\eqm_a = V'_a / (\lambda + \mu(W_{\mathrm{tot}} - W_a))$ with
-$W_{\mathrm{tot}} = \sum_i W_i$, rather than $\propto V'_a$. The
+biased whenever $T_a = \sum_i W_i S_{ia}$ varies with $a$. Under F81 with
+$S_{ij} = \rho$, $T_a = \rho\,(W_{\mathrm{tot}} - W_a)$ with
+$W_{\mathrm{tot}} = \sum_i W_i$, so this happens whenever the dwell times
+$W_a$ are unequal; the exact stationary point is
+$\eqm_a = V'_a / (\lambda + \rho\,(W_{\mathrm{tot}} - W_a))$, with
+$\lambda$ set by normalisation. The
 $\eqm_a$-weighted term in \eqref{eq:gtr-secret-dest-eqm} is precisely the
-correction for both. The augmentation is originally due to Bruno~\citep{Bruno1996}.
+correction for both. The augmentation is originally due to Bruno~\cite{Bruno1996}.
 
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
@@ -426,8 +445,9 @@ and then
 \hat{\omega} = \frac{U_{N,v} + U_{N,s}}{N_{N,v} + \hat{\kappa}_s\, N_{N,s}}
 \end{equation}
 
-The codon equilibrium frequencies $\eqm$ are estimated as
-$\hat{\eqm}_j \propto V'_j$.
+The codon equilibrium frequencies $\eqm$ are estimated by the
+approximation $\hat{\eqm}_j \propto V'_j$; the exact update at fixed
+$(\omega,\kappa_s)$ is~\eqref{eq:gtr-pi-exact}.
 
 \paragraph{Spectral structure.}
 For 61 sense codons, the symmetrized rate matrix is $61 \times 61$
@@ -450,7 +470,7 @@ and need only be performed once per M-step.
 \begin{center}
 \begin{tabular}{lccl}
 \toprule
-Model & Free params & $\eqm$ & M-step for exchangeability \\
+Model & Free params & $\eqm$ (approx.\ unless fixed) & M-step for exchangeability \\
 \midrule
 JC69 & 1 ($\rho$) & fixed $1/4$ & $\hat\rho = U_\bullet/W_\bullet$ \\
 K80 & 1 ($\kappa_s$) & fixed $1/4$ & $\hat\kappa_s = 2U_s/U_v$ \\
@@ -604,15 +624,16 @@ The equilibrium update uses the empirical-frequency approximation
 \begin{equation}\label{eq:mix-pi-update}
 \hat\eqm^{(c)}_i \propto V'^{(c)}_i,
 \end{equation}
-which is exact when $\exch^{(c)}_{ij} W^{(c)}_j$ is independent of
-$i$ (F81 limit) and approximate otherwise, identical to
-Section~\ref{sec:bw-tkf91}.
-No alternation or projection is needed; one pass through each class
-completes the M-step.
+which is exact if and only if
+$c^{(c)}_i = \sum_{j \neq i} \exch^{(c)}_{ij} W^{(c)}_j$ is independent of
+$i$, and approximate otherwise.
+With this approximation, one pass through each class completes the M-step.
+The exact maximiser is obtained by alternating~\eqref{eq:mix-S-update}
+with~\eqref{eq:gtr-pi-exact} within each class.
 
 \paragraph{Connection to standard models.}
 With $C=1$, \eqref{eq:mix-S-update}--\eqref{eq:mix-pi-update} reduce
-exactly to the GTR M-step~\eqref{eq:gtr-Q}.
+exactly to the GTR updates of Section~\ref{sec:mstep-gtr}.
 With $\classdist_{\dom\frag,c} = \mathbf{1}[c=\dom]$ so each domain
 uses its own dedicated class, the model is the per-domain GTR
 ($\exch^{(\dom)}$) special case; the per-class M-step here reduces to
