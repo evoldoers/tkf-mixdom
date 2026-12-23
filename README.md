@@ -56,6 +56,24 @@ TKF-family models. Beyond what the paper itself contains, it has:
 | **MixDom2** | 2 + 5KF | + Markovian *fragchars* and per-site classes (current focus) |
 | **TKFST** | ~49 NTs | + RNA secondary structure (SCFG) |
 
+### Trained models from the paper (GitHub releases)
+
+The models of the paper's models table are attached to two releases of the
+public mirror [`evoldoers/tkf-mixdom`](https://github.com/evoldoers/tkf-mixdom):
+
+- [**MixDom**](https://github.com/evoldoers/tkf-mixdom/releases/tag/results/paper1-mixdom-2026-12-23)
+  (`results/paper1-mixdom-2026-12-23`) — d1f1 to d5f1 fitted by svi-BW on the
+  BAliBASE-free Pfam split, the two tied controls, the Adam tails, and the
+  full-split fits. `mixdom_d2f1.npz` is the released configuration.
+- [**MixFrag and TKF92**](https://github.com/evoldoers/tkf-mixdom/releases/tag/results/paper1-mixfrag-2026-12-23)
+  (`results/paper1-mixfrag-2026-12-23`) — TKF92 and MixFrag F=2, 3 by
+  summarized-count EM with their fitted GTR matrix, and MixFrag-S F=2, 3 by
+  svi-BW.
+
+Each release has a README listing held-out likelihoods, fitted parameters,
+checksums and loading code. The inputs to the paper's tables are in
+`results/paper1-tables-2026-11-18`.
+
 ### Trained indel parameters (Pfam v1 train split)
 
 Reference indel parameters fit by the **summarised-count cherry EM**
