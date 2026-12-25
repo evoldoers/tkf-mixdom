@@ -9,7 +9,7 @@ the resulting (B, D, S, ext_count, notext_count) into a global
 accumulator.
 
 This module is the TKF92-first-class analogue of MixDom2's
-``train.tree_vbem`` / ``train_pfam.train_svi_bw``: same SVI EMA scheme,
+``train_pfam.train_svi_bw``: same SVI EMA scheme,
 same κ-quadratic M-step + Beta-posterior ext M-step, but with a single
 (λ, μ, ext, Q, π) parameter set and no hierarchy.
 

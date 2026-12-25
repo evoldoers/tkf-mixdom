@@ -1,0 +1,120 @@
+{
+ "_comment": "Everything needed to rebuild Figure 7. render.py writes the PyMOL view matrix back into the per-job 'view_matrix' field after each render, so a later run reproduces the camera exactly instead of re-deriving it from 'orient' plus turns.",
+ "model": "d5f1",
+ "track_key": "indel",
+ "json_suffix": "_corr",
+ "palette": "YlOrRd:0.18:1.0",
+ "spectrum_lo": 0.0,
+ "spectrum_hi": 0.28,
+ "panels": [
+  "spike",
+  "ha",
+  "env"
+ ],
+ "track_job": "spike",
+ "jobs": {
+  "spike": {
+   "pdb": "6ZGE",
+   "cif": "pdb2/6ZGE.cif.gz",
+   "by": "auth",
+   "size": 1600,
+   "turns": [
+    "z-90"
+   ],
+   "view_matrix": [
+    0.209742,
+    -5.5e-05,
+    -0.977757,
+    0.977757,
+    -3.2e-05,
+    0.209742,
+    -4.2e-05,
+    -1.0,
+    4.7e-05,
+    0.0,
+    -0.0,
+    -566.443604,
+    217.399506,
+    217.397781,
+    213.835709,
+    446.58844,
+    686.298767,
+    -20.0
+   ],
+   "label": "SARS-CoV-2 spike",
+   "label_slots": {
+    "NTD antigenic supersite": "top left",
+    "Receptor-binding motif": "top right"
+   }
+  },
+  "ha": {
+   "pdb": "4HMG",
+   "cif": "pdb2/4HMG.cif.gz",
+   "size": 1600,
+   "turns": [
+    "z-90"
+   ],
+   "view_matrix": [
+    -0.100075,
+    -0.597711,
+    -0.795441,
+    0.144479,
+    0.782252,
+    -0.605977,
+    0.984434,
+    -0.175568,
+    0.008073,
+    0.0,
+    0.0,
+    -433.911133,
+    31.41362,
+    38.733238,
+    12.130783,
+    342.098846,
+    525.723389,
+    -20.0
+   ],
+   "label": "Influenza H3 hemagglutinin"
+  },
+  "env": {
+   "pdb": "4TVP",
+   "cif": "pdb2/4TVP.cif.gz",
+   "assembly": true,
+   "size": 1600,
+   "turns": [
+    "z-90"
+   ],
+   "view_matrix": [
+    -0.473212,
+    0.0,
+    0.880949,
+    -0.880949,
+    -0.0,
+    -0.473212,
+    0.0,
+    -1.0,
+    0.0,
+    0.0,
+    0.0,
+    -437.50943,
+    -257.780273,
+    -148.829575,
+    -3.022995,
+    344.93576,
+    530.083069,
+    -20.0
+   ],
+   "label": "HIV-1 Env trimer"
+  },
+  "capsid": {
+   "pdb": "3J3Q",
+   "cif": "pdb/3J3Q.cif.gz",
+   "size": 1800,
+   "turns": [],
+   "view_matrix": null,
+   "label": "HIV-1 capsid",
+   "_note": "spheres, CA only; used for the social-media image, not Figure 7"
+  }
+ },
+ "colorbar_hi": 0.28
+}

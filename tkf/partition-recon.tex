@@ -113,8 +113,11 @@ the alignment into blocks of domain type $\dom$.
 \paragraph{Column presence profile.}
 Let $A(j)$ denote the column presence/absence profile for column $j$---a
 binary vector with one entry per tree node, where $1$ indicates the node
-has a residue at column $j$ and $0$ indicates a gap (as determined by
-Fitch parsimony).
+has a residue at column $j$ and $0$ indicates a gap. Internal nodes are
+filled in by Dollo parsimony, which gives the smallest connected node set
+containing every leaf that holds a residue in that column; Fitch
+parsimony in its place can return a disconnected set, which no single
+domain instance can realise.
 
 \paragraph{Fragment continuity.}
 Define
@@ -431,20 +434,200 @@ algorithm above relies crucially on the absence of
 top-level births and deaths so that every block is a fully independent
 problem with a fresh $\sta$ at every branch.
 
-\begin{remark}[Relaxing the top-level constraint]
-\label{rem:relaxing-top-level}
-The zero top-level indel-rate limit ($n_{\mathrm{top,indel}} = 0$) can be
-partially relaxed by conditioning on domain presence/absence profiles.
-At $n_{\mathrm{top,indel}} = 1$, we allow a single top-level domain
-insertion or deletion event on the tree, yielding $O(R)$ possible
-domain subtrees (where $R$ is the number of tree rows/edges).
-At $n_{\mathrm{top,indel}} = 2$, there are $O(R^2)$ configurations, and
-so on. The probability of each truncation level is roughly exponential
-in $n_{\mathrm{top,indel}}$ (controlled by $\insrate_\main + \delrate_\main$),
-so this provides a systematic expansion controlling the state space
-explosion. The leading term ($n_{\mathrm{top,indel}} = 0$) is the algorithm
-presented here.
-\end{remark}
+\subsection{Top-Level Indels I: Summing over Domain Presence Profiles}
+\label{sec:toplevel-general}
+
+We now restore $\insrate_\main, \delrate_\main > 0$. A domain instance is
+born once and thereafter dies independently on each lineage, so the set of
+nodes at which it exists is a connected subtree
+\[
+  \sigma \subseteq V,
+\]
+whose root is the birth node and whose outgoing boundary branches are the
+deaths. The block likelihood acquires $\sigma$ as an argument,
+$G(k{+}1, l, \dom, \sigma)$, and is computed by the recurrences of
+Section~\ref{sec:intra-block-forward} with every per-branch product
+restricted to the branches having both endpoints in $\sigma$. A node of
+$\sigma$ that carries no residue in the block holds the domain in an empty
+state: its within-domain machine runs from $\sta$ to $\fin$ with every
+fragment deleted, which the block-closing factor $T_{\mathrm{tkf,end}}$
+already supplies. Nodes outside $\sigma$ run no within-domain machine at
+all.
+
+\paragraph{Top-level state.}
+The top level is TKF91 run on the tree over a sequence whose characters
+are whole domains, so each branch carries the conditional (WFST)
+top-level transducer and the root carries the $\geomdist(\kappa_\main)$
+prior on the number of root domains. For branch $r$ with parent $u$ and
+child $w$,
+\[
+  S_\main(r, \sigma) =
+  \begin{cases}
+    \mat & u \in \sigma,\ w \in \sigma, \\
+    \del & u \in \sigma,\ w \notin \sigma, \\
+    \ins & u \notin \sigma,\ w \in \sigma, \\
+    \varnothing & u \notin \sigma,\ w \notin \sigma \quad (\text{untouched}).
+  \end{cases}
+\]
+
+\paragraph{The inter-block carry.}
+A block that leaves $r$ untouched does not advance $r$'s top-level
+machine, so the source state of the next transition on $r$ is the state
+left by the last block that touched it. This is the correlation across
+blocks that defeats the partition trick in its original form. It is
+cheaper than it looks: in $\tkftrans$ the rows $\sta$, $\mat$ and $\ins$
+coincide, and only the $\del$ row differs, replacing $\beta$ by $\gamma$.
+The carried information is therefore one bit per branch,
+\[
+  c_r = \delta\big(\text{the last block touching } r \text{ deleted the domain on } r\big),
+\]
+initialised to $c_r = 0$ because the $\sta$ row equals the $\mat$ row, and
+updated by a block of profile $\sigma$ as
+\[
+  (\sigma \cdot c)_r =
+  \begin{cases}
+    \delta\big(S_\main(r,\sigma) = \del\big) & S_\main(r,\sigma) \neq \varnothing, \\
+    c_r & \text{otherwise.}
+  \end{cases}
+\]
+Write
+\[
+  T_\main(c \to \sigma) = \kappa_\main^{\,\delta(\text{root} \in \sigma)}
+  \prod_{r \,:\, S_\main(r,\sigma) \neq \varnothing}
+  \tkftrans_\main\big(r;\, c_r,\, S_\main(r, \sigma)\big),
+\]
+where $\tkftrans_\main(r; 0, \cdot)$ is the $\mat$ row and
+$\tkftrans_\main(r; 1, \cdot)$ the $\del$ row of the conditional top-level
+matrix on branch $r$, and the $\kappa_\main$ factor charges one root domain
+to each block that is present at the root.
+
+\paragraph{Forward and backward.}
+Let $F(l, c)$ be the probability of columns $1..l$ with a block boundary at
+$l$ and carry state $c$. Then $F(0, \mathbf{0}) = 1$ and
+\begin{equation}
+  F(l, c) = \sum_{k=0}^{l-1} \sum_{c'} \sum_{\sigma, \dom}
+  F(k, c')\; T_\main(c' \to \sigma)\; \domdist_\dom\;
+  G(k{+}1, l, \dom, \sigma)\; \delta(c = \sigma \cdot c'),
+  \label{eq:toplevel-forward}
+\end{equation}
+with total likelihood
+\begin{equation}
+  P(\text{MSA} \mid \text{tree}, \text{model})
+  = (1-\kappa_\main) \sum_{c} F(L, c)
+    \prod_{r} \tkftrans_\main(r;\, c_r,\, \fin).
+  \label{eq:toplevel-total}
+\end{equation}
+The backward recursion $\beta(l, c)$ is symmetric, and is no longer
+class-free: the next block's weight depends on $c$, so
+eq.~\eqref{eq:backward-base} generalises to a vector indexed by carry
+states. The posterior weight of a block is
+\begin{equation}
+  P(\text{block } (k{+}1, l), \dom, \sigma \mid \text{MSA})
+  = \frac{1}{Z} \sum_{c'} F(k, c')\, T_\main(c' \to \sigma)\, \domdist_\dom\,
+    G(k{+}1, l, \dom, \sigma)\, \beta(l, \sigma \cdot c'),
+  \label{eq:toplevel-block-post}
+\end{equation}
+from which the per-column domain class posterior follows as
+in~\eqref{eq:post-col}, and the per-column posterior over the birth node
+follows by summing~\eqref{eq:toplevel-block-post} over the blocks covering
+that column and the profiles $\sigma$ with a given root.
+
+\paragraph{Why the carry stays small.}
+Any block whose profile touches every branch sets $c$ to a deterministic
+function of that block alone, so all paths through~\eqref{eq:toplevel-forward}
+merge there. The reachable carry states proliferate only across runs of
+blocks whose domains are confined to clades, and collapse again at the next
+domain that spans the tree. An implementation that memoises reachable carry
+vectors is exact, with a worst case of $2^{|E|}$ and a typical case of a
+handful.
+
+\paragraph{Truncation.}
+The profile set $\Sigma$ may be restricted to subtrees reachable with at
+most $n_{\mathrm{top,indel}}$ top-level events, whose omitted mass is of
+order $(\insrate_\main + \delrate_\main)^{n_{\mathrm{top,indel}}+1}$.
+At $n_{\mathrm{top,indel}} = 0$ only $\sigma = V$ survives, the carry is
+vacuous, and~\eqref{eq:toplevel-forward} reduces
+to~\eqref{eq:forward-compact}. At $n_{\mathrm{top,indel}} = 1$ a domain is
+born once and never deleted, so $\sigma$ is the subtree below its birth
+node and $|\Sigma| = |V|$. In general $|\Sigma| = O(|E|^{n_{\mathrm{top,indel}}})$.
+The cost is that of Section~\ref{sec:partition-complexity} multiplied by
+$|\Sigma|$ for the block likelihoods and by $|\Sigma|$ times the number of
+reachable carry states for the inter-block passes.
+
+\subsection{Top-Level Indels II: Dollo Domains}
+\label{sec:toplevel-dollo}
+
+The presence annotation $A(j)$ already assumes that each column is born
+once, which is what makes its presence set a subtree. Applying the same
+rule one level up removes the sum over $\sigma$ entirely. Define
+\begin{equation}
+  \sigma_{\mathrm{Dollo}}(k{+}1, l) = \text{the minimal connected subtree spanning}
+  \ \{\, v : A_v(j) = 1 \ \text{for some } j \in [k{+}1, l] \,\},
+  \label{eq:dollo-sigma}
+\end{equation}
+rooted at the most recent common ancestor of those nodes, which is the
+birth node of the block's most ancient column. This is computable in
+$O(|E|)$ per block, it contains exactly the empty-domain nodes forced by
+connectedness, and it excludes every node at which the domain would be
+present but empty without being required to be.
+
+With $\sigma$ determined by the block, $|\Sigma| = 1$
+and~\eqref{eq:toplevel-forward} has the shape
+of~\eqref{eq:forward-compact} with one extra factor per block. Only the
+carry remains. Identifying the two top-level wait states, that is using the
+$\mat$ row in place of the $\del$ row throughout, removes the carry as
+well; since $\beta_\main$ and $\gamma_\main$ are both
+$O(\insrate_\main \evoltime)$, the relative error is
+$O(\insrate_\main + \delrate_\main)$ per block, which is a weaker
+assumption than the $\insrate_\main, \delrate_\main \to 0$ limit of
+Section~\ref{sec:vanishing-top}. Either way the cost is that of
+Section~\ref{sec:partition-complexity} plus $O(|E|)$ per block.
+
+This is a restriction on histories rather than a different model, so the
+resulting quantity is a lower bound on the likelihood, and parameter
+estimates carry the usual parsimony bias. Two consequences are worth
+stating. A domain that survives in a lineage having lost all of its
+fragments is recorded as absent there, so within-domain mass deletions are
+attributed to top-level deletions and $\delrate_\main$ is biased upwards.
+The birth node is pinned at the most recent common ancestor of the block's
+residues and never placed earlier, so domain ages, and with them the time
+over which a domain was exposed to top-level deletion, are
+underestimated. Both biases are measurable by simulating from
+Section~\ref{sec:mixdom-simulation} with $\insrate_\main, \delrate_\main > 0$
+and comparing against the exact profile sum of
+Section~\ref{sec:toplevel-general} on a small tree.
+
+Two properties make \eqref{eq:dollo-sigma} cheaper than the $O(|E|)$
+per block just quoted. Write $R(k{+}1, l)$ for the set of nodes carrying
+a residue somewhere in $[k{+}1, l]$ and $\sigma_{\mathrm{Dollo}}$ for its
+Steiner tree. Since $R$ is nondecreasing in $l$ at fixed $k$, and the
+Steiner tree of a superset contains the Steiner tree of the set, the
+profile grows monotonically as the block is extended:
+\begin{equation}
+  \sigma_{\mathrm{Dollo}}(k{+}1, l) \subseteq \sigma_{\mathrm{Dollo}}(k{+}1, l')
+  \qquad (l \le l').
+  \label{eq:dollo-monotone}
+\end{equation}
+A growing set of nodes changes at most $|V|$ times, so for each starting
+column the profile takes at most $|V|$ distinct values, and in practice
+far fewer: on a 50-sequence alignment of hemagglutinin it has reached the
+whole tree by the sixtieth column in 92\% of blocks. On each stretch of
+$l$ where it is constant, the incremental recursion of
+Section~\ref{sec:intra-block-forward} applies unchanged, so all the block
+likelihoods from one starting column are obtained in a number of passes
+equal to the number of distinct profiles rather than one pass per block.
+Capping domains at $B$ columns then gives $O(LB)$ rather than $O(L^2)$
+block scans.
+
+The second property is that $G(k{+}1, l, \dom, \sigma)$ does not involve
+$\insrate_\main$ or $\delrate_\main$, which enter only through
+$T_\main$ in \eqref{eq:toplevel-forward}. The block likelihoods are
+therefore computed once and reused across top-level rates, and each
+trial value costs one inter-block pass. Since training on cherries takes
+the vanishing-rate limit and so determines only $\kappa_\main$, this is
+how the remaining scale is recovered: maximise \eqref{eq:toplevel-total}
+over $\delrate_\main$ at fixed $\kappa_\main$ for the alignment at
+hand.
 
 \subsection{Complexity}
 \label{sec:partition-complexity}

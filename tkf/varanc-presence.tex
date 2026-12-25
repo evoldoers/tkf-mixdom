@@ -10,6 +10,14 @@ $\tkfwfst'(\insrate,\delrate,\evoltime,\ext)$ of
 Section~\ref{sec:tkf92-wfst} when applied independently
 on each branch of a phylogenetic tree, combined with a
 TKF stationary HMM at the root.
+Throughout, $\tkfwfst'$ is the $6{\times}6$ matrix of
+equation~\eqref{eq:tkf92-wfst} on the state space
+$\{\sta,\mat,\ins_0,\ins_1,\del,\fin\}$, in which the insert state is
+split into a leading variant $\ins_0$ and a post-immortal-link variant
+$\ins_1$ carrying different singlet divisors
+(Section~\ref{sec:wfst92-i0i1-split}).
+Section~\ref{sec:varanc-presence-i0i1} shows how the variational
+family resolves a column's insert mass between the two.
 The bound is parameterised by a tree-structured graphical model
 on per-column ancestral presence/absence indicators with three
 irreversible states \{NotYetInserted, Present, Deleted\}.
@@ -168,6 +176,24 @@ S_n =
 where the symbol $\mathsf{Ig}$ (``Ignore'') marks columns absent in
 both parent and child and so contributing no transition to the WFST
 path.
+An $\ins$ column resolves further into $\ins_0$ or $\ins_1$ according
+to whether the parent has yet contributed a character:
+\begin{equation}
+\label{eq:state-map-i0i1}
+S_n = \ins
+\;\Longrightarrow\;
+S_n =
+\begin{cases}
+  \ins_0 & \text{if } X^v_m = 0 \text{ for all } m < n, \\
+  \ins_1 & \text{otherwise},
+\end{cases}
+\end{equation}
+which is exactly the ``has any ancestor character been consumed yet?''
+bit that the $6{\times}6$ WFST exposes and the $5{\times}5$ form
+marginalizes away (Section~\ref{sec:wfst92-i0i1-split}).
+The condition depends only on the parent row $X^v$, not on the child,
+and it is a prefix property: once $X^v_m = 1$ for some $m$, every later
+insert on this branch is $\ins_1$.
 Add boundary sentinels $S_0 = \sta$ and $S_{L+1} = \fin$.
 Stripping out columns with $S_n = \mathsf{Ig}$ collapses the sequence
 $(S_0, S_1, \ldots, S_L, S_{L+1})$
@@ -287,6 +313,68 @@ Each pairwise marginal
 $q_n(Z^v_n, Z^w_n)$ is computed by belief propagation
 (Section~\ref{sec:varanc-presence-bp}).
 
+\subsection{\texorpdfstring{Resolving $\ins_0$ against $\ins_1$}{Resolving Ins0 against Ins1}}
+\label{sec:varanc-presence-i0i1}
+
+Equation~\eqref{eq:column-state-probs} gives the total insert mass at
+a column, which equation~\eqref{eq:state-map-i0i1} must still divide
+between the leading state $\ins_0$ and the post-immortal-link state
+$\ins_1$.
+A column is $\ins_0$ when the parent was absent at every earlier
+column, an event whose $q$-probability is a product over columns
+because $q$ factorizes across them~\eqref{eq:q-factor}.
+Write the per-column parent-absent mass and its prefix product
+\begin{align}
+\label{eq:nyi-prefix}
+P_n^{\state{N}}
+  &\;=\; q_n(Z^v_n = \state{N}, Z^w_n = \state{N})
+       + q_n(Z^v_n = \state{N}, Z^w_n = \state{P}),
+\\
+\pi_n &\;=\; \prod_{m < n} P_m^{\state{N}},
+\notag
+\end{align}
+so that $\pi_n$ is the probability that the parent has contributed no
+character before column $n$, with $\pi_1 = 1$ by the empty product.
+The two marginals $P_m^{\state{N}}$ summed in~\eqref{eq:nyi-prefix} are
+the only ones with $Z^v_m = \state{N}$ that carry mass under
+equation~\eqref{eq:irreversibility}, so $P_m^{\state{N}}$ is exactly
+$q_m(Z^v_m = \state{N})$.
+The insert mass then splits as
+\begin{equation}
+\label{eq:i0i1-split}
+P_q(S_n = \ins_0) = \pi_n\,P_q(S_n = \ins),
+\qquad
+P_q(S_n = \ins_1) = (1 - \pi_n)\,P_q(S_n = \ins),
+\end{equation}
+which sums to $P_q(S_n = \ins)$ by construction, so the split
+conserves insert mass.
+The first column puts all of its insert mass in $\ins_0$, as it must:
+there are no earlier columns for the parent to have occupied.
+The prefix products are obtained in one pass from the cumulative sums
+of $\log P_n^{\state{N}}$, alongside the Ignore cumulants
+of~\eqref{eq:cumulant}, so the split costs $O(L)$ per branch and does
+not change the complexity of
+Section~\ref{sec:varanc-presence-cumulant}.
+
+Equation~\eqref{eq:i0i1-split} is an approximation of the same kind as
+the rest of the bound, and for the same reason.
+The true indicator of ``parent absent at every earlier column'' is a
+single event shared by all columns of the branch, whereas the
+column-factorized $q$ can only supply its marginal probability
+column by column.
+Treating $\ins_0$ and $\ins_1$ as two states whose masses are
+$\pi_n P_q(S_n = \ins)$ and $(1-\pi_n) P_q(S_n = \ins)$ therefore
+replaces a correlated indicator by its mean, which is consistent with
+how $q$ already treats the Ignore runs in~\eqref{eq:W-pair}.
+The alternative, collapsing the two states and applying the emit-state
+divisor $p$ throughout, is not neutral: it underweights every path
+with a leading insert by $(1-\ext)\kappa/p$
+(Section~\ref{sec:wfst92-vs-5x5}).
+At the cherry-trained TKF92 parameters
+($\insrate = 0.0311$, $\delrate = 0.0317$, $\ext = 0.674$, so
+$\kappa = 0.981$ and $p = 0.994$) that factor is $0.32$, suppressing
+an affected path by a factor of about three.
+
 The product factorisation~\eqref{eq:q-factor} makes the per-branch
 expected log-likelihood factor across columns:
 \begin{equation}
@@ -296,8 +384,11 @@ expected log-likelihood factor across columns:
    \log \tkfwfst'_{s s'}\,
    W_{s s'}^{(v \to w)},
 \end{equation}
-where $s$ ranges over $\smide \setminus \{\fin\}$ and $s'$ ranges
-over $\smide \setminus \{\sta\}$ (so $\sta$ enters only as a source
+where, writing
+$\mathcal{S}_6 = \{\sta,\mat,\ins_0,\ins_1,\del,\fin\}$ for the
+WFST state space, $s$ ranges over
+$\mathcal{S}_6 \setminus \{\fin\}$ and $s'$ ranges over
+$\mathcal{S}_6 \setminus \{\sta\}$ (so $\sta$ enters only as a source
 and $\fin$ only as a destination, both via the deterministic boundary
 sentinels), and
 \begin{equation}
@@ -454,9 +545,11 @@ A standard prefix-sum reduces this to $O(L)$.
 
 For brevity drop the branch superscript and write
 $P_n^{\mathsf{Ig}} = P_q(S_n = \mathsf{Ig})$,
-$P_n^{s} = P_q(S_n = s)$ for $s \in \{\sta, \mat, \del, \ins, \fin\}$
+$P_n^{s} = P_q(S_n = s)$ for
+$s \in \{\sta, \mat, \ins_0, \ins_1, \del, \fin\}$
 (with $P_0^{\sta} = 1$, $P_{L+1}^{\fin} = 1$, all other boundary
-values zero).
+values zero), the two insert entries being those
+of~\eqref{eq:i0i1-split}.
 Define the running log-Ignore mass
 \begin{equation}
 \label{eq:cumulant}
@@ -484,9 +577,41 @@ the floor is harmless because the product weights paths that traverse
 many Ignore columns, which contribute negligibly to the expectation.
 
 The total work for the per-branch expected log-likelihood
-is $O(L \cdot |S|^2)$ with $|S| \le 5$ states,
+is $O(L \cdot |S|^2)$ with $|S| \le 6$ states,
 yielding $O(B L)$ overall for $B$ branches.
 This is fully vectorisable across columns and branches.
+
+\paragraph{Sufficient statistics live in Pair HMM space.}
+The tensor $W_{s s'}$ carries the $\ins_0 / \ins_1$ split because the
+ELBO contracts it against $\log \tkfwfst'$, whose two insert rows have
+different divisors.
+A Baum--Welch M-step wants something else: expected counts of
+\emph{Pair HMM} transitions, since the parameter updates of
+Section~\ref{sec:bw-tkf92} resolve fragment self-loops against
+$\tkftrans'$, which has a single insert state and no divisor to
+distinguish the two.
+The counts needed there are therefore the lumped
+\begin{equation}
+\label{eq:W-lumped}
+\widehat W_{s s'} \;=\!\!
+\sum_{\substack{a \in \lambda^{-1}(s) \\ b \in \lambda^{-1}(s')}}\!\!
+  W_{a b},
+\qquad
+\lambda(\ins_0) = \lambda(\ins_1) = \ins,
+\quad
+\lambda(s) = s \text{ otherwise},
+\end{equation}
+summing the two insert rows and the two insert columns.
+Lumping is exact, not a second approximation: it preserves the joint
+distribution (Section~\ref{sec:wfst92-i0i1-split}), and because
+$W_{s s'}$ in~\eqref{eq:W-pair} is linear in the per-column state
+probabilities on each axis separately while
+$P_q(S_n = \ins_0) + P_q(S_n = \ins_1) = P_q(S_n = \ins)$
+by~\eqref{eq:i0i1-split}, $\widehat W$ is identically the tensor a
+five-state pass would compute.
+Splitting the insert state for the bound and lumping it for the
+M-step are thus both correct, and neither is a simplification of the
+other.
 
 \paragraph{Why the inner sum is in probability space.}
 Equation~\eqref{eq:branch-LL} for a fixed deterministic realisation

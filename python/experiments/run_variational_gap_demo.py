@@ -35,11 +35,9 @@ from tkfmixdom.jax.train.tkf92_vbem import (
     fit_family_estep_tkf92_padded,
     _compute_n_trans_per_branch,
 )
-sys.path.insert(0, os.path.dirname(__file__))  # tests live alongside
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'tests',
-                                  'level3_thorough'))
-from test_tkf92_vbem import _caterpillar_tree, _to_binary_tree
-from test_tkf92_vbem_oracle import oracle_n_trans_for_branch
+from tkfmixdom.jax.train.varanc_oracle import (
+    caterpillar_tree, oracle_n_trans_for_branch, to_binary_tree,
+)
 
 
 LABELS = ['S', 'M', 'I', 'D', 'E']
@@ -52,8 +50,8 @@ def run(n_fams: int = 50, root_length_mean: int = 60,
     A = 20
     pi = np.full(A, 1.0 / A)
     Q_aa = np.full((A, A), 1.0 / (A - 1)); np.fill_diagonal(Q_aa, -1.0)
-    tree = _caterpillar_tree(6, 0.3)
-    bt = _to_binary_tree(tree)
+    tree = caterpillar_tree(6, 0.3)
+    bt = to_binary_tree(tree)
 
     out = {
         'n_fams': n_fams, 'root_length_mean': root_length_mean,

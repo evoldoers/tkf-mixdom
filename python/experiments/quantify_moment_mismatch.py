@@ -22,8 +22,6 @@ import json, os, sys, warnings
 warnings.simplefilter("ignore")
 os.environ.setdefault("JAX_ENABLE_X64", "1")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'tests',
-                                  'level3_thorough'))
 
 import numpy as np
 import jax, jax.numpy as jnp, jax.random as jr, optax
@@ -36,8 +34,10 @@ from tkfmixdom.jax.train.tkf92_vbem import (
     fit_family_estep_tkf92_padded, _compute_n_trans_per_branch,
     extract_tkf92_suff_stats, m_step_tkf92, vbem_train_tkf92,
 )
-from test_tkf92_vbem import _caterpillar_tree, _to_binary_tree, _build_family_provider
-from test_tkf92_vbem_oracle import oracle_n_trans_for_branch
+from tkfmixdom.jax.train.varanc_oracle import (
+    build_family_provider, caterpillar_tree, oracle_n_trans_for_branch,
+    to_binary_tree,
+)
 
 
 LABELS = ['S', 'M', 'I', 'D', 'E']
@@ -47,7 +47,7 @@ def experiment_A_L_scaling():
     """For increasing root chain length L, compare E_q[counts] (BP) to
     E_p[counts] (oracle).  Sum across all branches and families."""
     A = 20; pi = np.full(A, 1.0/A); Q = np.full((A,A), 1.0/(A-1)); np.fill_diagonal(Q, -1.0)
-    tree_node = _caterpillar_tree(6, 0.3)
+    tree_node = caterpillar_tree(6, 0.3)
     n_fams = 30
     true_ins, true_del, true_ext = 0.04, 0.05, 0.0  # TKF91
 
@@ -67,7 +67,7 @@ def experiment_A_L_scaling():
             for b in branches:
                 oracle_total += oracle_n_trans_for_branch(
                     b['parent_lineage'], b['child_lineage'], b['child_after'])
-            bt = _to_binary_tree(tree_node)
+            bt = to_binary_tree(tree_node)
             leaf_names = bt.leaf_names
             nc = max(len(s) for s in msa.values())
             lp = np.zeros((len(leaf_names), nc), dtype=np.int32)
@@ -113,7 +113,7 @@ def experiment_B_em_convergence():
     """Run tree-VBEM EM for many iters and track rate trajectory.  Fit
     saturation model to estimate biased fixed point r∞."""
     A = 20; pi = np.full(A, 1.0/A); Q = np.full((A,A), 1.0/(A-1)); np.fill_diagonal(Q, -1.0)
-    tree_node = _caterpillar_tree(6, 0.3)
+    tree_node = caterpillar_tree(6, 0.3)
     n_fams = 30
     true_ins, true_del, true_ext = 0.04, 0.05, 0.0  # TKF91
 
@@ -126,7 +126,7 @@ def experiment_B_em_convergence():
             Q=Q, pi=pi, root_length_mean=80)
         fams.append(res[2])
         trees.append(tree_node)
-    provider = _build_family_provider(fams, trees)
+    provider = build_family_provider(fams, trees)
 
     # Custom EM loop with checkpointing every iter.
     ins, del_, ext = true_ins, true_del, true_ext  # init at TRUTH to check fixed-point dynamics

@@ -1,0 +1,523 @@
+% Top-level composition: build, expand, apply, analyse.
+% Input by mixdom.tex after partition-recon.tex.
+
+\section{TKF91 on a Tree: Build, Expand, Apply, Analyse}
+\label{sec:toplevel-composition}
+
+The partition-conditioned recursion of
+Section~\ref{sec:partition-recon} computes a posterior over domain birth
+nodes from a fixed alignment. This section derives it in four steps,
+each a named operation on weighted machines or grammars: \emph{build}
+the tree machine by phylogenetic intersection of per-branch
+transducers; \emph{expand} its links, first into domains and then into
+fragments, so that the machine becomes a right-bifurcating grammar
+indexed by tree nodes; \emph{apply} Inside, which for such a grammar
+collapses to the recursion of Section~\ref{sec:forward-recursion}; and
+\emph{analyse} which cells are reachable once each alignment column
+carries an ancestral presence set assigned by Dollo parsimony.
+Section~\ref{sec:tc-conformance} checks the first step numerically
+against an independent implementation and records where the implemented
+recursion departs from it.
+
+\subsection{Build: phylogenetic intersection}
+\label{sec:tc-build}
+
+Let $\mathcal{T}$ be a tree with root $\rho$, node set $V$ and edge set
+$E$. Over an alphabet of domain instances, let
+$\tkfwfst_e = \tkfwfst(\insrate_\main, \delrate_\main, \evoltime_e)$ be
+the conditional TKF91 WFST of Section~\ref{sec:tkf91-machines} on edge
+$e$, reading the parent's sequence of domains and writing the child's,
+and let $G$ be the TKF91 singlet generator at the same rates, emitting a
+geometric number of root domains with
+$\kappa_\main = \insrate_\main/\delrate_\main$. Write $\circ$ for
+composition, which unifies the output of its left argument with the
+input of its right, and $\cap$ for intersection, which unifies the
+inputs of its two arguments and emits the pair of their outputs, as
+implemented by Machine Boss \cite{SilvestreRyanEtAl2020}. Then
+\begin{equation}
+  M_v =
+  \begin{cases}
+    \mathcal{I}
+      & v \text{ a leaf}, \\
+    \tkfwfst_{vu} \circ M_u
+      & v \text{ has the single child } u, \\
+    \Bigl( \bigl( \tkfwfst_{vu_1} \circ M_{u_1} \bigr)
+           \cap \cdots \Bigr)
+           \cap \bigl( \tkfwfst_{vu_k} \circ M_{u_k} \bigr)
+      & v \text{ has children } u_1 \ldots u_k,
+  \end{cases}
+  \label{eq:tc-build}
+\end{equation}
+with $\mathcal{I}$ the identity over the domain alphabet, and the tree
+machine is $M_\mathcal{T} = G \circ M_\rho$. The fold is to the left, so
+a node of degree greater than three contributes iterated pairwise
+intersections and nothing below needs a separate case for
+multifurcations. Each machine is converted to waiting form before
+intersection, every state then either consuming an input symbol on all
+of its outgoing transitions or on none, and silent cycles in the product
+are summed as a geometric series rather than enumerated
+\cite{SilvestreRyanEtAl2020}. The same construction, in a Moore normal
+form, is that of \cite{WestessonEtAl2012,BradleyHolmes2007}, and
+descends from \cite{Hein2000,HolmesBruno2001}.
+
+$M_\mathcal{T}$ has no input and emits one token per alignment column,
+each token recording which nodes hold a domain residue in that column.
+It is a generator over column tokens, and its total path weight from
+start to end is one.
+
+\subsection{Expand: links become domains, then fragments}
+\label{sec:tc-expand}
+
+A mortal link of $M_\mathcal{T}$ is one domain instance. Its fate on the
+tree is a connected node set $\sigma \subseteq V$, connected because the
+instance is born at one node and inherited by descendants until deleted.
+The expansion proceeds in two stages.
+
+\paragraph{Stage one, links to domains.}
+Replace each mortal link of $M_\mathcal{T}$ whose fate is $\sigma$ by a
+nonterminal $D_\sigma$ deriving that instance's columns. The instance
+exists only where $\sigma$ does, so the machine for $D_\sigma$ is
+\Cref{eq:tc-build} applied a second time, with the domain-level branch
+transducer in place of $\tkfwfst_e$ and with $\mathcal{T}$ replaced by
+the subtree that $\sigma$ induces, rooted at $\sigma$'s own root.
+Instances at distinct top-level links evolve independently given their
+fates, so the top-level machine carries no residue content of its own
+and its rules are
+\begin{equation}
+  X_c \;\to\; D_\sigma \; X_{c'},
+  \qquad
+  X_c \;\to\; \epsilon ,
+  \label{eq:tc-rules}
+\end{equation}
+where $c$ is the per-branch state carried between consecutive instances
+and $c'$ is its image under $\sigma$. These rules are
+right-bifurcating: each binary rule has two nonterminals, and the
+recursive one is the rightmost symbol.
+
+\paragraph{Weights and the carry.}
+For an edge $e = (p,q)$ let $[p \in \sigma]$ and $[q \in \sigma]$ record
+whether the instance is present at its two ends, and set
+\begin{equation}
+  S_e(\sigma) =
+  \begin{cases}
+    \mat & ([p \in \sigma],[q \in \sigma]) = (1,1), \\
+    \del & (1,0), \\
+    \ins & (0,1), \\
+    \varnothing & (0,0) \quad \text{(the instance leaves $e$ untouched)} .
+  \end{cases}
+  \label{eq:tc-edgestate}
+\end{equation}
+Then the rule weights and the carry update are
+\begin{align}
+  W(c \to \sigma \to c')
+  &= \kappa_\main^{\,[\rho \in \sigma]}
+     \prod_{e \,:\, S_e(\sigma) \ne \varnothing}
+       \tkfwfst_e\bigl(c_e,\, S_e(\sigma)\bigr),
+  \label{eq:tc-weight} \\
+  c'_e &=
+  \begin{cases}
+    \mat & S_e(\sigma) \in \{\mat, \ins\}, \\
+    \del & S_e(\sigma) = \del, \\
+    c_e  & S_e(\sigma) = \varnothing ,
+  \end{cases}
+  \label{eq:tc-carry} \\
+  W(X_c \to \epsilon)
+  &= (1 - \kappa_\main) \prod_{e \in E} \tkfwfst_e(c_e, \mathtt{E}) .
+  \label{eq:tc-close}
+\end{align}
+One bit per branch suffices in \Cref{eq:tc-weight} because rows $\sta$,
+$\mat$ and $\ins$ of $\tkfwfst$ coincide, so $c_e$ need only distinguish
+whether branch $e$ was last left in $\del$. The factor
+$\kappa_\main^{[\rho \in \sigma]}$ charges the root generator once per
+instance that is present at the root, and not once per instance: an
+instance born below the root enters through an $\ins$ transition on the
+branch into its birth node and is charged there. An untouched branch
+contributes no factor and keeps its carry.
+
+\paragraph{Canonical order.}
+Write $\mathcal{E}(\sigma) = \{ e : S_e(\sigma) \ne \varnothing \}$ for
+the edges an instance touches. Two instances with
+$\mathcal{E}(\sigma) \cap \mathcal{E}(\sigma') = \varnothing$ appear in no
+common node's sequence, so the model determines no order between them,
+and a grammar deriving them in either order derives one history twice.
+\Cref{eq:tc-rules} is therefore restricted: a block with fate $\sigma'$
+may follow a block with fate $\sigma$ only if
+$\mathcal{E}(\sigma) \cap \mathcal{E}(\sigma') \ne \varnothing$ or
+$\mathrm{root}(\sigma')$ does not precede $\mathrm{root}(\sigma)$ in a
+fixed preorder of $V$, which costs one extra component in the nonterminal
+index, the preceding block's fate. This local rule is exact when
+incomparability is transitive and not otherwise: three instances with
+$\mathcal{E}(\sigma_1) \cap \mathcal{E}(\sigma_2) = \varnothing$,
+$\mathcal{E}(\sigma_2) \cap \mathcal{E}(\sigma_3) = \varnothing$ and
+$\mathcal{E}(\sigma_1) \cap \mathcal{E}(\sigma_3) \ne \varnothing$ admit
+three linear extensions, and a rule reading only adjacent pairs admits
+more than one. In \Cref{eq:tc-build} the restriction is supplied in full
+by waiting form, which advances one branch at a time.
+Section~\ref{sec:tc-conformance} measures both the residual and what
+omitting the rule entirely costs. Conditioning on a fixed alignment
+removes the difficulty for every fate holding a leaf, since such a fate
+occupies particular columns and the column order is given; the only
+instances whose order is then undetermined are the leafless ones, which
+\Cref{eq:tc-leafless} bounds.
+
+\paragraph{Stage two, links to fragments.}
+A mortal link of $D_\sigma$ is one fragment. Under MixFrag
+(Section~\ref{sec:mixfrag}) the fragment draws a fragtype $\frag$ with
+weight $\fragdist_\frag$ and extends with probability $\ext_\frag$, so
+the link derives a geometric run of columns sharing that fragment's
+presence pattern. Within a fragment the grammar is right-linear, one
+nonterminal per per-branch state, which is the intra-block recursion of
+Section~\ref{sec:intra-block-forward}.
+
+\paragraph{Empty domains, and their elimination.}
+A fate containing no leaf derives the empty string: the instance is born
+and dies without reaching any observed sequence, so it occupies no
+alignment column. Those $D_\sigma$ are $\epsilon$-producing
+nonterminals. Partition the fates into the leafless $\mathcal{L}_0$ and
+the leafy $\mathcal{L}_1$, and collect the leafless rules into a matrix
+over carries,
+\begin{equation}
+  U_{c c'} \;=\; \sum_{\sigma \in \mathcal{L}_0 \,:\, c \to \sigma \to c'}
+                  W(c \to \sigma \to c') .
+  \label{eq:tc-nullblock}
+\end{equation}
+Since every leafless rule consumes no column, $U$ is substochastic and
+$R = (\mathbb{I} - U)^{-1}$ converges. Null elimination replaces the
+surviving rules by
+\begin{equation}
+  \widetilde{W}(c \to \sigma \to c')
+    = \sum_{c_1} R_{c c_1} \, W(c_1 \to \sigma \to c')
+    \quad (\sigma \in \mathcal{L}_1),
+  \qquad
+  \widetilde{W}(X_c \to \epsilon)
+    = \sum_{c_1} R_{c c_1} \, W(X_{c_1} \to \epsilon) ,
+  \label{eq:tc-nullelim}
+\end{equation}
+which is the $(\mathbb{I} - T_{NN})^{-1}$ closure of
+Section~\ref{sec:tc-build} taken over fates rather than over the states
+of a single machine.\ifdefined\HASGRAMMARELAB{} The general treatment,
+for an arbitrary weighted grammar, is
+Section~\ref{sec:null-removal-appendix}.\fi{} The elimination is
+mass-preserving, and this is worth checking rather than assuming: on each
+of the trees of Section~\ref{sec:tc-conformance} the total weight under
+\Cref{eq:tc-nullelim} agrees to twelve digits with the sum taken over all
+fates, leafless ones included. Discarding the leafless fates instead of
+eliminating them is not the same operation and loses their mass; this is
+the difference between $1.000$ and $0.803$ on the two-edge chain.
+
+\paragraph{When the elimination may be skipped, and by how much.}
+\Cref{eq:tc-nullelim} is a closure over the carry space, which is
+$\{\mat,\del\}^{|E|}$. The alignment constrains that space only through
+the fates it pins, and a leafless fate is pinned by no column, so
+admitting leafless fates reopens the full space and the inversion grows
+with the tree. The omission is nevertheless bounded without performing
+it. Let $q_v$ be the probability that an instance present at $v$ has no
+residue at any leaf at or below $v$. Then
+\begin{equation}
+  q_v =
+  \begin{cases}
+    0 & v \text{ a leaf}, \\[2pt]
+    \displaystyle\prod_{u \,\text{a child of}\, v}
+      \bigl[\, (1 - \alpha_{vu}) + \alpha_{vu} \, q_u \,\bigr]
+      & \text{otherwise},
+  \end{cases}
+  \qquad
+  \alpha_{vu} = e^{-\delrate_\main \evoltime_{vu}} ,
+  \label{eq:tc-leafless}
+\end{equation}
+computable in $O(|V|)$ by one postorder sweep. An instance born at $v$
+is leafless with probability $q_v$, so the mass that
+\Cref{eq:tc-nullelim} would restore is at most the expected number of
+instances times $\max_v q_v$. The quantity collapses as leaves are
+added, since an instance must die on every lineage below its birth node.
+On the four $32$-leaf protein trees of
+Section~\ref{sec:partition-recon}, at the trained top-level rates
+$\insrate_\main = 0.01106$ and $\delrate_\main = 0.01167$, the root value
+$q_\rho$ lies between $1.4 \times 10^{-12}$ and
+$8.5 \times 10^{-11}$ and $\max_v q_v$ does not exceed
+$4.9 \times 10^{-6}$; against the $\kappa_\main/(1-\kappa_\main) = 18.2$
+expected top-level instances this bounds the omitted mass below
+$10^{-4}$. An implementation may therefore skip the elimination, and
+should report \Cref{eq:tc-leafless} for the tree at hand rather than
+assume the bound holds.
+
+\subsection{Apply: Inside, Outside and the posteriors}
+\label{sec:tc-inside}
+
+Fix the convention that $\mathrm{In}[X_c](i)$ is the total weight of all
+derivations of columns $i \ldots L$ from $X_c$, so that the block
+starting at $i$ occupies columns $i \ldots k-1$ and the continuation
+resumes at $k$. For a general binary grammar, Inside over spans is
+\begin{equation}
+  \mathrm{In}[X](i,j)
+  = \sum_{X \to YZ} \; \sum_{i < k \le j}
+      \widetilde{W}(X \to YZ) \,
+      \mathrm{In}[Y](i,k) \, \mathrm{In}[Z](k,j),
+  \label{eq:tc-inside-general}
+\end{equation}
+costing $O(|R|L^3)$ for $|R|$ binary rules, with $|R|$ here the number of
+triples $(c,\sigma,c')$. Under \Cref{eq:tc-rules} the recursion is
+confined to the right child, so every derivation of $X_c$ runs to the
+last column and $\mathrm{In}[X_c](i,j)$ is needed only at $j = L$.
+Writing $\mathrm{In}[X_c](i)$ for that value, and $\sigma = \sigma(i,k-1)$
+for the fate of the block by \Cref{eq:tc-hull},
+\begin{align}
+  \mathrm{In}[X_c](L+1) &= \widetilde{W}(X_c \to \epsilon),
+  \label{eq:tc-inside-base} \\
+  \mathrm{In}[X_c](i)
+  &= \sum_{k = i+1}^{\min(i+B,\,L+1)}
+      \widetilde{W}(c \to \sigma \to c') \,
+      \mathrm{In}[D_{\sigma}](i,k-1) \,
+      \mathrm{In}[X_{c'}](k) ,
+  \label{eq:tc-inside-right}
+\end{align}
+evaluated for $i$ descending from $L+1$, with $B$ a cap on block length
+and $c'$ given by \Cref{eq:tc-carry}. The total is
+$Z = \mathrm{In}[X_{c_0}](1)$ at the initial carry
+$c_0 = (\mat, \ldots, \mat)$, which represents every branch untouched:
+rows $\sta$ and $\mat$ of $\tkfwfst$ coincide, so no separate start value
+is needed. Truncating at $B$ discards the tail of the geometric
+block-length distribution rather than renormalising it, so $Z$ is a lower
+bound on the untruncated sum. Under \Cref{eq:tc-hull} the fate is a
+function of the span, so no sum over $\sigma$ appears; the construction
+itself does not require the fate to be pinned, and marginalising it would
+restore that sum.
+
+One index has gone, and \Cref{eq:tc-inside-right} is
+\Cref{eq:forward-compact} with the direction of the index reversed.
+
+Outside is the matching pass. Let $\mathrm{Out}[X_c](i)$ be the total
+weight of all derivations from the start symbol that yield columns
+$1 \ldots i-1$ and leave $X_c$ to derive the rest. Then
+\begin{align}
+  \mathrm{Out}[X_{c_0}](1) &= 1,
+  \label{eq:tc-outside-base} \\
+  \mathrm{Out}[X_{c'}](k)
+  &= \sum_{i = \max(1,\,k-B)}^{k-1} \;
+     \sum_{c \,:\, c \to \sigma(i,k-1) \to c'}
+       \mathrm{Out}[X_c](i) \,
+       \widetilde{W}\bigl(c \to \sigma(i,k-1) \to c'\bigr) \,
+       \mathrm{In}\bigl[D_{\sigma(i,k-1)}\bigr](i,k-1) ,
+  \label{eq:tc-outside}
+\end{align}
+evaluated for $k$ ascending from $1$. The inner sum runs over those
+carries $c$ that \Cref{eq:tc-carry} maps to $c'$ under that fate, which
+is every $c$ agreeing with $c'$ on the branches the fate leaves
+untouched. Each pass costs $O(LB|C|)$ for $|C|$ reachable carries, given
+the inner tables $\mathrm{In}[D_\sigma]$, which are the intra-block
+recursions of Sections~\ref{sec:intra-block-forward}
+and~\ref{sec:backward-recursion}.
+
+The posterior weight of a single block, occupying columns
+$i \ldots k-1$ with fate $\sigma = \sigma(i,k-1)$ and entering carry $c$,
+is then
+\begin{equation}
+  \Pr(i,k,c)
+  = \frac{1}{Z} \,
+    \mathrm{Out}[X_c](i) \,
+    \widetilde{W}(c \to \sigma \to c') \,
+    \mathrm{In}[D_{\sigma}](i,k-1) \,
+    \mathrm{In}[X_{c'}](k) ,
+  \label{eq:tc-blockpost}
+\end{equation}
+and the expected number of instances born at a node $v$, which is the
+quantity Section~\ref{sec:posterior} reports, is obtained by summing
+\Cref{eq:tc-blockpost} over the blocks whose fate is rooted there,
+\begin{equation}
+  \mathbb{E}[\,\#\text{births at } v\,]
+  = \sum_{\substack{1 \le i < k \le L+1 \\ \mathrm{root}(\sigma(i,k-1)) \,=\, v}}
+    \;\sum_{c} \Pr(i,k,c) .
+  \label{eq:tc-birthpost}
+\end{equation}
+Per-column quantities follow by restricting the outer sum to blocks
+covering a given column. Both passes must use the eliminated weights
+$\widetilde{W}$ of \Cref{eq:tc-nullelim}; using $W$ in one pass and
+$\widetilde{W}$ in the other gives posteriors that do not sum correctly.
+
+\subsection{Analyse: reachable cells under Dollo presence}
+\label{sec:tc-analyse}
+
+Let $A(j)$ be the presence set of column $j$, the smallest connected set
+of nodes containing every leaf that holds a residue in that column,
+which is the hull assigned by Dollo parsimony. An instance present at a
+node all of whose fragments are deleted there contributes no residue to
+any column, so what follows is a lower bound on the instance's true fate,
+and pinning the fate to it is the approximation that
+Section~\ref{sec:toplevel-dollo} records. A block spanning columns $i$ to
+$j$ then has fate
+\begin{equation}
+  \sigma(i,j) \;=\; \mathrm{hull}\Bigl( \bigcup_{k=i}^{j} A(k) \Bigr).
+  \label{eq:tc-hull}
+\end{equation}
+
+\begin{lemma}[Monotone fate]
+\label{lem:tc-monotone}
+$\sigma(i,j) \subseteq \sigma(i,j+1)$, and where the containment is
+strict it adds at least one node.
+\end{lemma}
+
+\begin{proof}
+The hull is monotone in its argument and the union in
+\Cref{eq:tc-hull} grows weakly with $j$. A strict containment of finite
+node sets adds at least one node.
+\end{proof}
+
+For fixed $i$ the fates
+$\sigma(i,i) \subseteq \sigma(i,i+1) \subseteq \cdots$ form a chain,
+which by \Cref{lem:tc-monotone} takes at most $\min(|V|, B)$ distinct
+values. The cells of \Cref{eq:tc-inside-right} still number $\Theta(LB)$,
+since $\sigma$ is a function of $(i,k)$ and a block of a given fate has a
+weight that depends on its length. What the chain bounds is the number of
+distinct fates, hence the number of distinct $D_\sigma$ to instantiate and
+the number of distinct inner tables to fill, at $O\bigl(L\min(|V|,B)\bigr)$
+over the alignment and far fewer than the $2^{|V|}$ node subsets or even
+than the connected ones. On a $50$-sequence epidermal growth
+factor receptor alignment of $1399$ columns, over $99$ nodes, $104$
+distinct fates occur, of which exactly one is the whole tree; that one
+carries $70.8\%$ of the weight by column. The per-branch carry $c$
+ranges over $\{\mat,\del\}^{|E|}$, of which $107$ states are reachable on
+that alignment.
+
+\subsection{Conformance: the two conventions that make it exact}
+\label{sec:tc-conformance}
+
+\Cref{eq:tc-build} can be built and solved independently, which makes
+the construction testable rather than asserted. Taking the branch and
+root TKF91 presets of Machine Boss \cite{SilvestreRyanEtAl2020},
+composing per \Cref{eq:tc-build}, substituting
+$\insrate_\main = 0.0098$ and $\delrate_\main = 0.01$, and solving
+$z = (\mathbb{I} - A)^{-1} b$ for the total path weight over the
+composite's own states returns one to within $1.5 \times 10^{-13}$ on
+\verb|(a:0.3)root;|, \verb|((a:0.3)x:0.2)root;|,
+\verb|(a:0.3,b:0.3)root;| and
+\verb|((a:0.3,b:0.3)x:0.2,c:0.4)root;|. On a single-leaf tree the
+composite also reproduces the exact generating function
+$(1-\kappa_\main)/(1-\kappa_\main s)$ for the number of domains at the
+leaf, to ten digits and independently of the branch lengths, which is
+the TKF91 stationary length distribution.
+
+Reproducing this with the block grammar of
+\Crefrange{eq:tc-rules}{eq:tc-close} requires both of the conventions
+above, and each is easy to omit. Omitting either leaves a machine whose
+total weight is not one, and the two errors have opposite signs:
+
+\begin{center}
+\begin{tabular}{lccc}
+\hline
+tree & both conventions & elimination omitted & ordering omitted \\
+\hline
+\verb|(a)root;|            & $1.000000000000$ & $0.872007$ & $1.000000$ \\
+\verb|((a)x)root;|         & $1.000000000000$ & $0.803418$ & $1.000287$ \\
+\verb|(a,b)root;|          & $1.000000000000$ & $0.999561$ & $1.000431$ \\
+\verb|((a,b)x)root;|       & $1.000000000000$ & $0.910463$ & $1.001008$ \\
+\hline
+\end{tabular}
+\end{center}
+
+\emph{Elimination omitted} discards the leafless fates instead of
+applying \Cref{eq:tc-nullelim}, losing their mass. \emph{Ordering
+omitted} drops the canonical order and counts an instance twice.
+
+\paragraph{Why the order is determined.}
+Call the \emph{events} of a history $H$ the per-edge transitions it
+induces: for each edge $e$, one $\mat$ or $\del$ per link of its parent
+node's sequence, in that sequence's order, and one $\ins$ per link of the
+child's sequence with no parent. Order the events of $H$ by
+
+\begin{enumerate}
+\item[(i)] on one edge, the order of the parent sequence;
+\item[(ii)] an event of $e$ consuming a parent link $\ell$ follows the
+  event of $e$'s parent edge that produced $\ell$;
+\item[(iii)] all $\ins$ events of $e$ at a given parent position precede
+  $e$'s consumption of the next parent link (waiting form);
+\item[(iv)] for sibling edges $e < f$ in a fixed child order, events of
+  $e$ at a given parent position precede those of $f$.
+\end{enumerate}
+
+\begin{lemma}[Unique interleaving]
+\label{lem:tc-order}
+Rules (i)--(iv) totally order the events of $H$, so $H$ has exactly one
+path through $M_\mathcal{T}$.
+\end{lemma}
+
+\begin{proof}
+Take distinct events $u$ on $e$ and $v$ on $f$. Trace each to its
+\emph{anchor} at a node $w$: the link of $w$'s sequence from which it
+descends, or, for an event with no surviving ancestor link at $w$, the
+gap of $w$'s sequence into which it was inserted. Let $w$ be the deepest
+node that is an ancestor of the child ends of both $e$ and $f$. If the
+anchors of $u$ and $v$ at $w$ differ, they are distinct links or gaps of
+one sequence and (i) with (ii) orders them. If the anchors coincide and
+$e = f$, (i) and (iii) order them. If they coincide and $e \ne f$, then
+$e$ and $f$ leave $w$ by different children, or one is the edge out of
+$w$ and the other lies below it; the first case is settled by (iv), the
+second by (ii) and (iii). Every pair is therefore ordered, and the order
+is a total order because (i)--(iv) refine the partial order of data
+dependence, which is acyclic. A path through $M_\mathcal{T}$ is an
+interleaving of the per-edge event sequences respecting that dependence,
+so $H$ has exactly one.
+\end{proof}
+
+Without (iv) the composite admits more than one path per history and its
+total weight exceeds one. This is what the table measures, and
+Section~\ref{sec:tc-expand}'s local rule is an incomplete substitute for
+(iv): it compares adjacent blocks only, and the relation ``shares an
+edge'' has no transitivity for it to exploit.
+
+\begin{proposition}[Conditioning determines the order]
+\label{prop:tc-conditioned}
+Fix an alignment of $L$ columns. If every block spans at least one
+column, then distinct derivations under
+\Crefrange{eq:tc-rules}{eq:tc-close} of that column sequence correspond
+to distinct histories, whether or not (iv) is imposed.
+\end{proposition}
+
+\begin{proof}
+A derivation is a sequence of blocks whose spans partition
+$1 \ldots L$, so the spans are determined by the block lengths and the
+blocks are totally ordered by them. Suppose two derivations use the same
+blocks in a different order. Then some column $j$ is covered by a block
+of fate $\sigma$ in one and of fate $\sigma' \ne \sigma$ in the other. By
+\Cref{eq:tc-hull} the fate of a block determines the presence set of
+every column it covers, so column $j$ has different presence sets in the
+two, contradicting that both derive the same column sequence. Hence the
+order of the blocks is fixed by the alignment, and derivations differ
+only by differing in some block's fate or carry, which is a difference of
+history.
+\end{proof}
+
+\begin{corollary}
+\label{cor:tc-exact}
+For a fixed alignment, \Cref{eq:tc-blockpost} and
+\Cref{eq:tc-birthpost} are the exact conditional posteriors of the
+grammar, up to the leafless fates omitted by skipping
+\Cref{eq:tc-nullelim}, whose mass \Cref{eq:tc-leafless} bounds.
+\end{corollary}
+
+\begin{proof}
+A leafless fate is the only fate spanning no column, so with those
+omitted every block spans at least one column and
+\Cref{prop:tc-conditioned} applies: the derivations summed by
+\Cref{eq:tc-inside-right} are in bijection with the histories consistent
+with the alignment. Inside and Outside then compute, for each block, the
+total weight of the derivations through it, and \Cref{eq:tc-blockpost}
+divides by their total.
+\end{proof}
+
+The residuals of the table are therefore statements about the
+unconditioned generator, where rule (iv) is needed because a history must
+map to one alignment, and not about the posteriors, which are conditioned
+on one alignment and need only
+\Cref{prop:tc-conditioned}.
+
+Conditioning on a fixed alignment supplies the ordering convention for
+free, because blocks are then ordered by the columns they occupy and that
+order is part of the data. It does not supply
+\Cref{eq:tc-nullelim}: a leafless instance occupies no column, so an
+implementation that enumerates only blocks spanning at least one column
+omits those histories rather than eliminating them. The omission is not a
+constant, since $R = (\mathbb{I}-U)^{-1}$ depends on the carry and the
+carry is correlated with the surrounding fates, so it bears on the
+birth-node posterior and not only on the total. It is bounded by
+\Cref{eq:tc-leafless}, and on the trees used here that bound is below
+$10^{-4}$.

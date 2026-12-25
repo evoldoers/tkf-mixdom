@@ -23,15 +23,16 @@ include = ["tkfmixdom*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "--ignore=tests/level5_gpu --ignore=tests/level6_stochastic_fail"
+addopts = "--ignore=tests/level5_gpu --ignore=tests/level6_stochastic_fail -m 'not glacial'"
 markers = [
     "fast: completes in <5s per file — routine CI",
     "medium: completes in 5-30s per file — per-commit",
     "slow: completes in 30-120s per file — per-PR",
-    "glacial: completes in >120s per file — nightly only",
+    "glacial: completes in >120s per file — deselected by default, run with -m glacial",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=9.0.2",
+    "mpmath",        # 2F1 form in tests/test_model_reductions.py
 ]

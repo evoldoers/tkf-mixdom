@@ -1,0 +1,11 @@
+# Derived: rebuilt by run.sh from config.json and msa/.
+g_*.png
+ms_*.pdb
+mixdom_structures.pdf
+mixdom_structures_grey.png
+panels_*.png
+# Public structure files, fetched (see run.sh); about 55 MB.
+pdb2
+pdb2/
+pdb
+pdb/

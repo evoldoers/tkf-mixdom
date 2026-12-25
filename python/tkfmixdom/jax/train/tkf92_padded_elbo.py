@@ -1,9 +1,9 @@
 """Padded ELBO for plain TKF92 svi-VarAnc (GPU-friendly, JIT cache reuse).
 
-Mirrors the MixDom2 padding infrastructure in tree_vbem.py
-(_bp_pair_marginals_jax, _expected_branch_LL_mixdom_masked,
-_entropy_per_column_masked_argonly, _singlet_root_log_prior_mixdom_masked)
-but for the plain TKF92 ELBO (no domain/fragment/class hierarchy).
+Builds on the shared padding infrastructure in varanc_padding.py
+(_pad_to_bin, _pad_tree_with_ghosts, _bp_pair_marginals_jax_log,
+_entropy_per_column_masked_argonly) and adds the plain TKF92 ELBO
+(no domain/fragment/class hierarchy).
 
 Cache-key strategy: tree topology arrays are passed as JIT arguments,
 not closure-captured, so the cache reuses across all families with the
@@ -31,7 +31,7 @@ from ..tree.varanc_presence import (
     make_root_dist,
     tkf92_wfst_log_T,
 )
-from .tree_vbem import (
+from .varanc_padding import (
     _pad_to_bin, _pad_tree_with_ghosts,
     _bp_pair_marginals_jax_log as _bp_pair_marginals_jax,
     _entropy_per_column_masked_argonly,

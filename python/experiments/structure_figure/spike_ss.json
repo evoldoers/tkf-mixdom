@@ -1,0 +1,402 @@
+[
+ {
+  "kind": "strand",
+  "beg": 27,
+  "end": 30
+ },
+ {
+  "kind": "strand",
+  "beg": 47,
+  "end": 55
+ },
+ {
+  "kind": "strand",
+  "beg": 61,
+  "end": 67
+ },
+ {
+  "kind": "strand",
+  "beg": 83,
+  "end": 85
+ },
+ {
+  "kind": "strand",
+  "beg": 90,
+  "end": 96
+ },
+ {
+  "kind": "strand",
+  "beg": 103,
+  "end": 107
+ },
+ {
+  "kind": "strand",
+  "beg": 116,
+  "end": 121
+ },
+ {
+  "kind": "strand",
+  "beg": 126,
+  "end": 131
+ },
+ {
+  "kind": "strand",
+  "beg": 133,
+  "end": 146
+ },
+ {
+  "kind": "strand",
+  "beg": 151,
+  "end": 163
+ },
+ {
+  "kind": "strand",
+  "beg": 168,
+  "end": 171
+ },
+ {
+  "kind": "strand",
+  "beg": 186,
+  "end": 197
+ },
+ {
+  "kind": "strand",
+  "beg": 200,
+  "end": 212
+ },
+ {
+  "kind": "strand",
+  "beg": 224,
+  "end": 230
+ },
+ {
+  "kind": "strand",
+  "beg": 237,
+  "end": 241
+ },
+ {
+  "kind": "strand",
+  "beg": 243,
+  "end": 246
+ },
+ {
+  "kind": "strand",
+  "beg": 263,
+  "end": 269
+ },
+ {
+  "kind": "strand",
+  "beg": 271,
+  "end": 279
+ },
+ {
+  "kind": "strand",
+  "beg": 285,
+  "end": 290
+ },
+ {
+  "kind": "helix",
+  "beg": 294,
+  "end": 304
+ },
+ {
+  "kind": "strand",
+  "beg": 311,
+  "end": 314
+ },
+ {
+  "kind": "strand",
+  "beg": 324,
+  "end": 328
+ },
+ {
+  "kind": "strand",
+  "beg": 354,
+  "end": 358
+ },
+ {
+  "kind": "helix",
+  "beg": 364,
+  "end": 369
+ },
+ {
+  "kind": "strand",
+  "beg": 376,
+  "end": 380
+ },
+ {
+  "kind": "helix",
+  "beg": 383,
+  "end": 390
+ },
+ {
+  "kind": "strand",
+  "beg": 393,
+  "end": 403
+ },
+ {
+  "kind": "helix",
+  "beg": 405,
+  "end": 410
+ },
+ {
+  "kind": "helix",
+  "beg": 416,
+  "end": 422
+ },
+ {
+  "kind": "strand",
+  "beg": 431,
+  "end": 437
+ },
+ {
+  "kind": "helix",
+  "beg": 438,
+  "end": 443
+ },
+ {
+  "kind": "strand",
+  "beg": 452,
+  "end": 454
+ },
+ {
+  "kind": "strand",
+  "beg": 473,
+  "end": 474
+ },
+ {
+  "kind": "strand",
+  "beg": 488,
+  "end": 489
+ },
+ {
+  "kind": "strand",
+  "beg": 492,
+  "end": 494
+ },
+ {
+  "kind": "helix",
+  "beg": 502,
+  "end": 505
+ },
+ {
+  "kind": "strand",
+  "beg": 507,
+  "end": 516
+ },
+ {
+  "kind": "strand",
+  "beg": 538,
+  "end": 543
+ },
+ {
+  "kind": "strand",
+  "beg": 546,
+  "end": 554
+ },
+ {
+  "kind": "strand",
+  "beg": 565,
+  "end": 567
+ },
+ {
+  "kind": "strand",
+  "beg": 573,
+  "end": 577
+ },
+ {
+  "kind": "strand",
+  "beg": 584,
+  "end": 588
+ },
+ {
+  "kind": "strand",
+  "beg": 595,
+  "end": 599
+ },
+ {
+  "kind": "strand",
+  "beg": 609,
+  "end": 612
+ },
+ {
+  "kind": "strand",
+  "beg": 643,
+  "end": 645
+ },
+ {
+  "kind": "strand",
+  "beg": 648,
+  "end": 651
+ },
+ {
+  "kind": "strand",
+  "beg": 654,
+  "end": 655
+ },
+ {
+  "kind": "strand",
+  "beg": 664,
+  "end": 667
+ },
+ {
+  "kind": "strand",
+  "beg": 670,
+  "end": 675
+ },
+ {
+  "kind": "strand",
+  "beg": 691,
+  "end": 696
+ },
+ {
+  "kind": "strand",
+  "beg": 712,
+  "end": 715
+ },
+ {
+  "kind": "strand",
+  "beg": 718,
+  "end": 728
+ },
+ {
+  "kind": "strand",
+  "beg": 733,
+  "end": 736
+ },
+ {
+  "kind": "helix",
+  "beg": 737,
+  "end": 743
+ },
+ {
+  "kind": "helix",
+  "beg": 746,
+  "end": 754
+ },
+ {
+  "kind": "helix",
+  "beg": 756,
+  "end": 783
+ },
+ {
+  "kind": "helix",
+  "beg": 816,
+  "end": 824
+ },
+ {
+  "kind": "helix",
+  "beg": 836,
+  "end": 840
+ },
+ {
+  "kind": "helix",
+  "beg": 848,
+  "end": 855
+ },
+ {
+  "kind": "strand",
+  "beg": 858,
+  "end": 861
+ },
+ {
+  "kind": "helix",
+  "beg": 866,
+  "end": 885
+ },
+ {
+  "kind": "helix",
+  "beg": 886,
+  "end": 890
+ },
+ {
+  "kind": "helix",
+  "beg": 897,
+  "end": 908
+ },
+ {
+  "kind": "helix",
+  "beg": 912,
+  "end": 919
+ },
+ {
+  "kind": "helix",
+  "beg": 919,
+  "end": 939
+ },
+ {
+  "kind": "helix",
+  "beg": 945,
+  "end": 965
+ },
+ {
+  "kind": "helix",
+  "beg": 966,
+  "end": 968
+ },
+ {
+  "kind": "helix",
+  "beg": 976,
+  "end": 982
+ },
+ {
+  "kind": "helix",
+  "beg": 985,
+  "end": 1033
+ },
+ {
+  "kind": "strand",
+  "beg": 1047,
+  "end": 1056
+ },
+ {
+  "kind": "strand",
+  "beg": 1059,
+  "end": 1069
+ },
+ {
+  "kind": "strand",
+  "beg": 1072,
+  "end": 1078
+ },
+ {
+  "kind": "strand",
+  "beg": 1081,
+  "end": 1082
+ },
+ {
+  "kind": "strand",
+  "beg": 1087,
+  "end": 1090
+ },
+ {
+  "kind": "strand",
+  "beg": 1094,
+  "end": 1097
+ },
+ {
+  "kind": "strand",
+  "beg": 1102,
+  "end": 1106
+ },
+ {
+  "kind": "strand",
+  "beg": 1109,
+  "end": 1113
+ },
+ {
+  "kind": "strand",
+  "beg": 1120,
+  "end": 1122
+ },
+ {
+  "kind": "strand",
+  "beg": 1133,
+  "end": 1134
+ },
+ {
+  "kind": "helix",
+  "beg": 1141,
+  "end": 1146
+ }
+]

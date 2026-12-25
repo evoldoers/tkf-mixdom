@@ -41,6 +41,7 @@ from ..tree.varanc_presence import (
     NYI, PRESENT, DELETED,
     elbo as varanc_elbo,
     bp_pair_marginals, make_q_conditionals, make_root_dist, leaf_clamp_to_beta,
+    branch_W_tensor, lump_ins0_ins1,
 )
 
 
@@ -162,21 +163,25 @@ def fit_family_estep_tkf92_padded(binary_tree, leaf_present, ins_rate,
 
 
 def _compute_n_trans_per_branch(pair_marg_branch):
-    """Compute the expected (5, 5) WFST transition count matrix on one branch.
+    """Expected (5, 5) PAIR HMM transition count matrix on one branch.
 
-    Reuses the JAX cumulant-trick implementation from
-    tree_vbem._compute_W_tensor with τ=1 (single trivial tuple).
+    The cumulant trick runs on the 6-state conditional WFST, with the
+    leading-insert (Ins0) and post-immortal-link (Ins1) mass separated,
+    because that is the space the ELBO scores in. The counts are then
+    lumped back to the 5-state Pair HMM space, which is where BDI
+    sufficient statistics live: ``tkf92_stats_from_counts`` decomposes
+    self-loops against ``tkf92_trans``, the 5x5 Pair HMM, and the Pair
+    HMM carries no kappa-vs-p divisor to distinguish Ins0 from Ins1.
+    Lumping preserves the joint (tkf92-wfst-derivation.tex
+    sec:wfst92-i0i1-split), so the 5x5 handed to the M-step is exact,
+    not an approximation.
 
     pair_marg_branch: (L, 3, 3) — pair_marg[col, parent_state, child_state]
     Returns: (5, 5) np.ndarray — expected counts of (s_prev → s_next)
         with rows/cols indexed by (S=0, M=1, I=2, D=3, E=4).
     """
-    from .tree_vbem import _compute_W_tensor
-    L = pair_marg_branch.shape[0]
-    q_tau = jnp.ones((L, 1), dtype=jnp.float64)
-    W = np.asarray(
-        _compute_W_tensor(jnp.asarray(pair_marg_branch), q_tau, 1))
-    return W[:, 0, :, 0]
+    W6 = branch_W_tensor(jnp.asarray(pair_marg_branch))
+    return np.asarray(lump_ins0_ins1(W6))
 
 
 def extract_tkf92_suff_stats(stats_list, ins_rate, del_rate, ext):

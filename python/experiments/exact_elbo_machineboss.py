@@ -39,14 +39,12 @@ import jax.random as jr
 import optax
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
-sys.path.insert(0, os.path.join(os.path.dirname(__file__),
-                                  '..', 'tests', 'level3_thorough'))
 
 from tkfmixdom.jax.tree.varanc_presence import (
     edge_lookup, parse_binary_tree,
     elbo as varanc_elbo, leaf_clamp_to_beta,
 )
-from test_tkf92_vbem import _to_binary_tree
+from tkfmixdom.jax.train.varanc_oracle import to_binary_tree
 from tkfmixdom.jax.util.io import parse_newick
 
 
@@ -109,7 +107,7 @@ def boss_exact_log_p(tree_string, params, columns_pair_tokens):
 def variational_elbo_at_truth(tree_node, leaf_present, ins, del_, ext,
                                  n_iter=200, lr=0.05, seed=0):
     """Run varanc_presence Adam from Fitch-low init, return final ELBO."""
-    bt = _to_binary_tree(tree_node)
+    bt = to_binary_tree(tree_node)
     L = leaf_present.shape[1]
     le, re = edge_lookup(bt)
     edge_lengths = np.maximum(np.asarray(bt.edge_length), 1e-3)

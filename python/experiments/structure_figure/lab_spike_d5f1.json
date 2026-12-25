@@ -1,0 +1,14 @@
+{
+ "NTD antigenic supersite": {
+  "fx": 0.3506075401730531,
+  "fy": 0.31314060568603214,
+  "pixels": 8090,
+  "chain": "C"
+ },
+ "Receptor-binding motif": {
+  "fx": 0.4972774772970085,
+  "fy": 0.2303270232371795,
+  "pixels": 7488,
+  "chain": "B"
+ }
+}

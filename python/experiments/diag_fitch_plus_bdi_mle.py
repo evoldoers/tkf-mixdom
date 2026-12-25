@@ -27,12 +27,10 @@ import numpy as np
 import jax.random as jr
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'tests',
-                                  'level3_thorough'))
 
-from test_tkf92_vbem import _to_binary_tree, _caterpillar_tree
-from test_tkf92_vbem_oracle import (
-    oracle_n_trans_for_branch, oracle_suff_stats_from_branches,
+from tkfmixdom.jax.train.varanc_oracle import (
+    caterpillar_tree, oracle_n_trans_for_branch,
+    oracle_suff_stats_from_branches, to_binary_tree,
 )
 from tkfmixdom.jax.simulate.tree_mixdom import simulate_tkf92_tree
 from tkfmixdom.jax.train.tkf92_vbem import m_step_tkf92
@@ -199,7 +197,7 @@ def main():
     pi = np.full(A, 1.0 / A)
     Q = np.full((A, A), 1.0 / (A - 1))
     np.fill_diagonal(Q, -1.0)
-    tree_node = _caterpillar_tree(6, 0.3)
+    tree_node = caterpillar_tree(6, 0.3)
     ins, del_, ext = 0.04, 0.05, 0.0
     L = 240
     n_fams = 30
@@ -215,7 +213,7 @@ def main():
             Q=Q, pi=pi, root_length_mean=L)
         _, _, msa, n_cols, branches = res
         actual_n_cols.append(n_cols)
-        bt = _to_binary_tree(tree_node)
+        bt = to_binary_tree(tree_node)
         leaf_names = bt.leaf_names
         nc = max(len(s) for s in msa.values())
         # Build leaf_presence dict: name -> (nc,) bool.
