@@ -2385,47 +2385,60 @@ def elbo_decomposition(precomp, state, factor_tables):
 
 
 # ======================================================================
-# Utility: internal presence inference (Fitch parsimony)
+# Utility: internal presence inference (Dollo parsimony)
 # ======================================================================
 
 def infer_internal_presence(tree, leaf_presence):
-    """Infer internal node presence using Fitch parsimony.
+    """Infer internal node presence by Dollo parsimony.
 
-    Postorder: intersection (present if both children present)
-    Preorder: union with parent (if parent present, child present)
+    A TKF character is born once and thereafter only lost, so the set of
+    nodes holding it is a connected subtree: the minimal one spanning the
+    leaves that carry it (its Steiner hull), rooted at their most recent
+    common ancestor. This is the rule `sec:toplevel-dollo` assumes, and
+    the one `partition_recon_toplevel.dollo_profile` already applies one
+    level up to a block's presence profile.
+
+    Dollo is required here. Avoid Fitch, which can return a disconnected
+    presence set that no TKF character can occupy.
+
+    Let ``below[v]`` be true when some leaf at or below ``v`` carries the
+    character, and ``nkids[v]`` the number of children ``c`` with
+    ``below[c]``. Walking down from the root, the most recent common
+    ancestor is the first node with ``below`` set and ``nkids != 1``, so
+
+        hull[v] = below[v] and (hull[parent(v)] or nkids[v] != 1)
+
+    with ``hull[parent(root)]`` read as false. Everything with ``below``
+    set at or below the common ancestor is on a path between two carrying
+    leaves, and nothing above it is.
 
     Args:
-        tree: TreeNode root
-        leaf_presence: dict {leaf_name: (L,) bool array}
+        tree: TreeNode root.
+        leaf_presence: dict {leaf_name: (L,) bool array}.
 
     Returns:
-        presence: dict {node_name: (L,) bool array} for ALL nodes
+        presence: dict {node_name: (L,) bool array} for ALL nodes.
     """
-    presence = dict(leaf_presence)
     L = next(iter(leaf_presence.values())).shape[0]
 
-    # Postorder: internal = intersection of children
+    below = {}
     for node in tree.postorder():
         if node.is_leaf:
-            continue
-        children = node.children
-        if len(children) == 2:
-            left, right = children
-            presence[node.name] = presence[left.name] & presence[right.name]
-        elif len(children) == 1:
-            presence[node.name] = presence[children[0].name].copy()
+            below[node.name] = np.asarray(leaf_presence[node.name], dtype=bool)
         else:
-            # Multi-way: intersection of all
-            p = np.ones(L, dtype=bool)
-            for child in children:
-                p &= presence[child.name]
-            presence[node.name] = p
+            p = np.zeros(L, dtype=bool)
+            for child in node.children:
+                p |= below[child.name]
+            below[node.name] = p
 
-    # Preorder: propagate parent presence down
+    presence = {}
     for node in tree.preorder():
-        if node.is_root:
-            continue
-        presence[node.name] = presence[node.name] | presence[node.parent.name]
+        nkids = np.zeros(L, dtype=np.int32)
+        for child in node.children:
+            nkids += below[child.name].astype(np.int32)
+        up = (np.zeros(L, dtype=bool) if node.is_root
+              else presence[node.parent.name])
+        presence[node.name] = below[node.name] & (up | (nkids != 1))
 
     return presence
 

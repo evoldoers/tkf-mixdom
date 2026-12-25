@@ -13,11 +13,16 @@ math derivation. This module implements:
 - ``bp_pair_marginals``: vmapped Felsenstein-style up-down BP that
   returns pairwise (parent_state, child_state) marginals at every
   (edge, column).
-- ``expected_branch_LL``: cumulant-trick computation of E_q[L_branch]
-  per branch (eq:E-branch-LL + eq:W-prefix). Splits the I-column
-  probability into an Ins0 (leading-insert, divisor kappa) and Ins1
+- ``branch_W_tensor``: cumulant-trick expected WFST transition counts
+  W[s, s'] per branch (eq:W-prefix). Splits the I-column probability
+  into an Ins0 (leading-insert, divisor kappa) and Ins1
   (post-immortal-link, divisor p) contribution per the corrected
-  6x6 WFST.
+  6x6 WFST, using the prefix product of eq:nyi-prefix.
+- ``expected_branch_LL``: E_q[L_branch] = sum_{s,s'} log_T * W
+  (eq:E-branch-LL), contracting the above against the 6x6 WFST.
+- ``lump_ins0_ins1``: collapse W back to the 5-state Pair HMM space
+  (eq:W-lumped), which is where BDI sufficient statistics live. Exact,
+  not an approximation; see the function docstring.
 - ``elbo``: total ELBO = sum branches E[LL] + entropy + log P(root).
 
 State conventions:
@@ -512,18 +517,23 @@ def bp_pair_marginals(q_cond, root_dist, leaf_clamp, tree,
 # Per-branch expected log-likelihood (cumulant trick, eq:W-prefix).
 # ---------------------------------------------------------------------------
 
-def expected_branch_LL(pair_marg_branch, log_T_branch, eps=1e-30):
-    """Compute E_q[L_branch] for a single branch via the cumulant trick.
+def branch_W_tensor(pair_marg_branch, eps=1e-30):
+    """Expected WFST transition counts W[s, s'] on one branch.
+
+    The cumulant trick of ``eq:W-prefix``: W[s, s'] is the expected
+    number of times the branch's WFST path steps from state s to state
+    s', summed over MSA column pairs with all intervening columns in
+    Ignore. Contracting W against ``log_T`` gives E_q[L_branch], which
+    is what ``expected_branch_LL`` does.
 
     Args:
         pair_marg_branch: (L, 3, 3) pairwise marginals q_n(z_p, z_c)
             for this branch over the L MSA columns.
-        log_T_branch: (6, 6) log of TKF92 conditional WFST. State order
-            S=0, M=1, I=I1=2, D=3, E=4, I0=5; see ``tkf92_wfst_T``.
         eps: floor for P(Ig) to avoid -inf cumulants.
 
     Returns:
-        E[L_branch] scalar.
+        (6, 6) array of expected counts, state order
+        S=0, M=1, I=I1=2, D=3, E=4, I0=5; see ``tkf92_wfst_T``.
     """
     # Map pairwise (z_p, z_c) -> WFST state probabilities at each column.
     # P(M)   = q(P, P)
@@ -599,9 +609,58 @@ def expected_branch_LL(pair_marg_branch, log_T_branch, eps=1e-30):
     inner = jnp.exp(cum_log_v_prev + C_prev[:, None])          # (L+2, 5)
 
     # W[s, s'] = sum_{N >= 1} P_state[N, s'] * inner[N, s]
-    W = jnp.einsum('ns,nt->st', inner[1:], P_state[1:])
+    return jnp.einsum('ns,nt->st', inner[1:], P_state[1:])
 
-    return jnp.sum(log_T_branch * W)
+
+def expected_branch_LL(pair_marg_branch, log_T_branch, eps=1e-30):
+    """Compute E_q[L_branch] for a single branch via the cumulant trick.
+
+    Args:
+        pair_marg_branch: (L, 3, 3) pairwise marginals q_n(z_p, z_c)
+            for this branch over the L MSA columns.
+        log_T_branch: (6, 6) log of TKF92 conditional WFST. State order
+            S=0, M=1, I=I1=2, D=3, E=4, I0=5; see ``tkf92_wfst_T``.
+        eps: floor for P(Ig) to avoid -inf cumulants.
+
+    Returns:
+        E[L_branch] scalar.
+    """
+    return jnp.sum(
+        log_T_branch * branch_W_tensor(pair_marg_branch, eps=eps))
+
+
+def lump_ins0_ins1(W):
+    """Collapse the (6, 6) WFST count tensor to (5, 5) Pair HMM counts.
+
+    The Ins0 / Ins1 split is a property of the *conditional* WFST: the
+    two rows exist because the singlet's outgoing-emission weight is
+    kappa from Sta but p = ext + (1-ext)*kappa from an emitting state,
+    so the divisor on an ancestor-consuming exit depends on whether any
+    ancestor character has been consumed yet
+    (``tkf/tkf92-wfst-derivation.tex`` sec:wfst92-i0i1-split).
+
+    The Pair HMM carries no such divisor, and lumping Ins0 into Ins1
+    preserves the joint distribution. Sufficient statistics for the BDI
+    M-step live in Pair HMM space, so they want the lumped (5, 5)
+    counts, NOT the split ones: see ``core/bdi.tkf92_stats_from_counts``,
+    whose self-loop decomposition is defined against ``tkf92_trans``.
+
+    Because W is linear in the per-column state probabilities on both
+    axes, and P(I0) + P(I1) = P(I) by construction, the lumped tensor is
+    exactly the one a 5-state cumulant pass would produce. That identity
+    is pinned by ``test_varanc_presence.test_lump_ins0_ins1_matches_5state``.
+
+    Args:
+        W: (6, 6) counts from ``branch_W_tensor``.
+
+    Returns:
+        (5, 5) counts indexed S=0, M=1, I=2, D=3, E=4, matching
+        ``core.params``' Pair HMM state order.
+    """
+    W = jnp.asarray(W)
+    W = W.at[WFST_I, :].add(W[WFST_I0, :])
+    W = W.at[:, WFST_I].add(W[:, WFST_I0])
+    return W[:5, :5]
 
 
 def expected_branch_LL_naive(pair_marg_branch, log_T_branch, eps=1e-30):

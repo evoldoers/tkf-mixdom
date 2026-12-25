@@ -863,6 +863,7 @@ def _precompute_felsenstein_np(inputs: PartitionReconInputs,
 def partition_recon_forward_backward_jax(inputs: PartitionReconInputs,
                                           model: PartitionReconModel,
                                           padded_L: Optional[int] = None,
+                                          compute_frag_posteriors: bool = True,
                                           ) -> PartitionReconResult:
     """JAX-backed partition-conditioned Forward-Backward.
 
@@ -875,6 +876,12 @@ def partition_recon_forward_backward_jax(inputs: PartitionReconInputs,
         inputs: PartitionReconInputs.
         model: PartitionReconModel.
         padded_L: optional override. If None, uses `dp.hmm._pad_to_bin(L)`.
+        compute_frag_posteriors: run the intra-block backward that yields
+            `frag_posterior` and `site_class_posterior`. This step is
+            O(L^3 F^2 N) and is pure Python, so it dominates the runtime
+            on long alignments. Pass False when only `class_posterior`,
+            `log_Z` and the root reconstruction are needed; the two
+            fragment-level fields are then None.
 
     Returns:
         PartitionReconResult (same shape as the Python reference).
@@ -977,7 +984,7 @@ def partition_recon_forward_backward_jax(inputs: PartitionReconInputs,
     # consistent with the reference.
     site_class_post = None
     frag_post = None
-    if model.n_frag >= 1:
+    if compute_frag_posteriors and model.n_frag >= 1:
         from .partition_recon import (
             _compute_intra_block_forward,
             _compute_intra_block_backward,

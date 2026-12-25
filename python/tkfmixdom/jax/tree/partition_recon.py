@@ -47,7 +47,8 @@ from ..core.params import tkf92_trans, tkf91_trans_cond, tkf91_trans, S, M, I, D
 from ..core.bdi import tkf_kappa
 from ..core.ctmc import transition_matrix
 from ..util.io import TreeNode
-from .tree_varanc import infer_internal_presence, name_internal_nodes
+from .tree_varanc import (infer_internal_presence,
+                          name_internal_nodes)
 
 
 NEG_INF = -1e30
@@ -148,6 +149,7 @@ class PartitionReconModel:
     ext_rates: np.ndarray
     Q: np.ndarray
     pi: np.ndarray
+    del_rate_top: Optional[float] = None
     ext_matrix: Optional[np.ndarray] = None
     frag_weights: Optional[np.ndarray] = None
     class_Q: Optional[np.ndarray] = None
@@ -239,6 +241,10 @@ class PartitionReconModel:
 
         lam0 = float(params['lam0'])
         mu0 = float(params['mu0'])
+        # The checkpoint's own top-level rates. These are what the model was
+        # trained with, and the annotation uses them as they stand rather
+        # than re-fitting anything to the alignment.
+        del_rate_top = mu0
         if kappa_top is None:
             kappa_top = lam0 / mu0
         kappa_top = float(kappa_top)
@@ -316,6 +322,7 @@ class PartitionReconModel:
 
         return cls(
             kappa_top=kappa_top,
+            del_rate_top=del_rate_top,
             dom_weights=dom_weights,
             dom_ins_rates=dom_ins_rates,
             dom_del_rates=dom_del_rates,
@@ -425,9 +432,11 @@ def build_inputs(tree: TreeNode,
                  ) -> PartitionReconInputs:
     """Build a `PartitionReconInputs` given a tree and aligned leaf sequences.
 
-    If `presence` is not supplied, it is computed by Fitch parsimony on
-    gaps (leaves present iff non-gap; internals inferred via
-    `tree_varanc.infer_internal_presence`).
+    If `presence` is not supplied it is inferred from the gaps, leaves
+    present iff non-gap, by Dollo parsimony
+    (`tree_varanc.infer_internal_presence`): the minimal connected
+    subtree spanning the carrying leaves, which is what the model
+    requires.
 
     Internal nodes of the tree are named in-place if they lack names.
     """
@@ -1330,6 +1339,7 @@ def _mix_root_posterior(class_posterior: np.ndarray,
 
 def partition_recon_forward_backward(inputs: PartitionReconInputs,
                                      model: PartitionReconModel,
+                                     compute_frag_posteriors: bool = True,
                                      ) -> PartitionReconResult:
     """Run the full partition-conditioned Forward-Backward reconstruction.
 
@@ -1342,6 +1352,9 @@ def partition_recon_forward_backward(inputs: PartitionReconInputs,
     Args:
         inputs: PartitionReconInputs (tree, leaf sequences, presence).
         model: PartitionReconModel (the restricted MixDom parameters).
+        compute_frag_posteriors: run the O(L^3) intra-block backward for
+            `frag_posterior` and `site_class_posterior`. Pass False to
+            skip it; both fields are then None.
 
     Returns:
         PartitionReconResult with log-likelihoods, posteriors, and
@@ -1377,7 +1390,7 @@ def partition_recon_forward_backward(inputs: PartitionReconInputs,
     frag_post = None
     site_class_post = None
     F_fwd = model.n_frag
-    if F_fwd >= 1:
+    if compute_frag_posteriors and F_fwd >= 1:
         F_table, log_branch_inc_table, last_state_table, profile_ids = \
             _compute_intra_block_forward(inputs, model, log_emission)
         B_table = _compute_intra_block_backward(
