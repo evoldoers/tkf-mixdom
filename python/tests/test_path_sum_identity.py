@@ -66,7 +66,7 @@ if PY not in sys.path:
     sys.path.insert(0, PY)
 _argv = sys.argv
 sys.argv = ['x']
-import train_pfam  # noqa: E402  (parses argv at import in some code paths)
+from tkfmixdom.scripts import train_pfam  # noqa: E402  (parses argv at import in some code paths)
 sys.argv = _argv
 
 from tkfmixdom.jax.core.params import S, M, I, D, E  # noqa: E402

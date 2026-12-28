@@ -219,7 +219,7 @@ class TestPrecompileAndLoad:
         """Get pairs the same way train_pfam does, for comparison."""
         import sys
         sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
-        from precompile_pairs import (
+        from tkfmixdom.scripts.precompile_pairs import (
             parse_stockholm, _aligned_pair_to_int_arrays,
             alignment_to_states_pure, select_cherries, p_distance,
             pdist_to_evo_time, _aa_composition, ungap, AA_TO_IDX

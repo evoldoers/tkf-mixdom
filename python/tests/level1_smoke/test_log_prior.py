@@ -13,7 +13,7 @@ import sys
 import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from train_pfam import _log_prior
+from tkfmixdom.scripts.train_pfam import _log_prior
 
 
 AA = 20

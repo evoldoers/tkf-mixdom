@@ -1,5 +1,5 @@
 {
-  "title": "tkfmixdom: closed-form Baum-Welch for TKF-family models of sequence evolution",
+  "title": "tkf-mixdom: closed-form Baum-Welch for TKF-family models of sequence evolution",
   "description": "<p>Reference implementation of closed-form expectation-maximization for the indel component of TKF91, TKF92, MixFrag and MixDom models of molecular sequence evolution. Includes pair-HMM alignment with progressive maximum-expected-accuracy decoding, imputation of local indel rate onto a multiple alignment, and the trained models released with the accompanying paper.</p><p>Accompanies Holmes and Large, <i>Statistical inference in evolutionary models of insertion, deletion, and substitution</i>, Molecular Biology and Evolution.</p>",
   "upload_type": "software",
   "license": "mit",

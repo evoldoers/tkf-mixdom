@@ -162,7 +162,7 @@ def _single_pair_ll(params, states, anc_chars, desc_chars, t, Q_lg, pi_lg,
 def _batch_1d_ll(params, pairs, Q_lg, pi_lg, n_dom=2, n_frag=1):
     """Run 1D batched forward per-pair-chi (the FIXED path) and return per-pair LLs."""
     import importlib
-    tp = importlib.import_module('train_pfam')
+    tp = importlib.import_module('tkfmixdom.scripts.train_pfam')
 
     N = mixdom_n_states(n_dom, n_frag)
     st = mixdom_state_types(n_dom, n_frag)
@@ -451,7 +451,7 @@ class TestCoherenceValEval1D:
         the 1D branch of _evaluate_on_split.
         """
         import importlib
-        tp = importlib.import_module('train_pfam')
+        tp = importlib.import_module('tkfmixdom.scripts.train_pfam')
 
         t0, t1 = 0.1, 2.0
         states0, anc0, desc0 = _build_pair(seq_length=8, n_dom=self.n_dom, seed=50)
@@ -601,7 +601,7 @@ class TestCoherence2D:
         A buggy global-chi at t_rep would give a different total LL.
         """
         import importlib
-        tp = importlib.import_module('train_pfam')
+        tp = importlib.import_module('tkfmixdom.scripts.train_pfam')
 
         t0, t1 = 0.1, 2.0
         pair0, pair1 = self._build_2d_pairs(t0, t1, seed=60)
@@ -637,7 +637,7 @@ class TestCoherence2D:
         AND that the 2D batch total matches the per-pair correct sum.
         """
         import importlib
-        tp = importlib.import_module('train_pfam')
+        tp = importlib.import_module('tkfmixdom.scripts.train_pfam')
 
         t0, t1 = 0.1, 2.0
         t_median = (t0 + t1) / 2.0
@@ -792,7 +792,7 @@ class TestCoherenceMatchAligned:
         (unconstrained 2D DP would give a different LL and is not the right reference).
         """
         import importlib
-        tp = importlib.import_module('train_pfam')
+        tp = importlib.import_module('tkfmixdom.scripts.train_pfam')
 
         t0, t1 = 0.1, 2.0
         pair0, pair1 = self._build_match_pairs(t0, t1, seed=70)
@@ -828,7 +828,7 @@ class TestCoherenceMatchAligned:
         match-aligned batch total matches the per-pair correct sum.
         """
         import importlib
-        tp = importlib.import_module('train_pfam')
+        tp = importlib.import_module('tkfmixdom.scripts.train_pfam')
 
         t0, t1 = 0.1, 2.0
         t_median = (t0 + t1) / 2.0

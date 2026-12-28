@@ -9,11 +9,11 @@ import numpy as np
 import jax
 import pytest
 
-import build_mixfrag_cherry_counts as B
-from build_mixfrag_cherry_counts import geom_bin_edges, discretize_tau
-from build_tkf92_cherry_counts import AA, TAU_MIN, TAU_MAX
+from tkfmixdom.scripts import build_mixfrag_cherry_counts as B
+from tkfmixdom.scripts.build_mixfrag_cherry_counts import geom_bin_edges, discretize_tau
+from tkfmixdom.scripts.build_tkf92_cherry_counts import AA, TAU_MIN, TAU_MAX
 from tkfmixdom.jax.simulate.mixfrag_sim import simulate_mixfrag_cherries
-import train_mixfrag_cherry_em as T
+from tkfmixdom.scripts import train_mixfrag_cherry_em as T
 
 
 @pytest.fixture(autouse=True)

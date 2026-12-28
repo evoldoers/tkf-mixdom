@@ -28,14 +28,14 @@ def _make_args(fb_scan_mode='auto'):
 
 
 def test_resolve_explicit_associative():
-    from train_pfam import _resolve_fb_scan_mode
+    from tkfmixdom.scripts.train_pfam import _resolve_fb_scan_mode
     args = _make_args('associative')
     # Even at huge n_states · L, explicit user choice wins.
     assert _resolve_fb_scan_mode(args, n_states=100, padded_L_max=10000) == 'associative'
 
 
 def test_resolve_explicit_sequential():
-    from train_pfam import _resolve_fb_scan_mode
+    from tkfmixdom.scripts.train_pfam import _resolve_fb_scan_mode
     args = _make_args('sequential')
     # Even at tiny n_states · L, explicit user choice wins.
     assert _resolve_fb_scan_mode(args, n_states=5, padded_L_max=64) == 'sequential'
@@ -44,7 +44,7 @@ def test_resolve_explicit_sequential():
 def test_resolve_auto_small_picks_associative():
     """TKF91-scale (ns=5, L=1024 → 5*1024 ≈ 5k < 16k threshold) →
     associative."""
-    from train_pfam import _resolve_fb_scan_mode
+    from tkfmixdom.scripts.train_pfam import _resolve_fb_scan_mode
     args = _make_args('auto')
     assert _resolve_fb_scan_mode(args, n_states=5, padded_L_max=1024) == 'associative'
 
@@ -52,7 +52,7 @@ def test_resolve_auto_small_picks_associative():
 def test_resolve_auto_large_picks_sequential():
     """d3f3-scale (ns=47, L=1024 → 47*1024 ≈ 48k ≥ 16k threshold) →
     sequential."""
-    from train_pfam import _resolve_fb_scan_mode
+    from tkfmixdom.scripts.train_pfam import _resolve_fb_scan_mode
     args = _make_args('auto')
     assert _resolve_fb_scan_mode(args, n_states=47, padded_L_max=1024) == 'sequential'
 
@@ -61,14 +61,14 @@ def test_resolve_auto_default_padded_L():
     """When padded_L_max is None, falls back to L=1024 default. Boundary
     check at ns=16: 16*1024 = 16384 → exactly at threshold (sequential).
     """
-    from train_pfam import _resolve_fb_scan_mode
+    from tkfmixdom.scripts.train_pfam import _resolve_fb_scan_mode
     args = _make_args('auto')
     assert _resolve_fb_scan_mode(args, n_states=16) == 'sequential'
     assert _resolve_fb_scan_mode(args, n_states=15) == 'associative'
 
 
 def test_resolve_unknown_mode_errors():
-    from train_pfam import _resolve_fb_scan_mode
+    from tkfmixdom.scripts.train_pfam import _resolve_fb_scan_mode
     args = _make_args('quantum')
     with pytest.raises(ValueError, match='Unknown fb_scan_mode'):
         _resolve_fb_scan_mode(args, n_states=5)

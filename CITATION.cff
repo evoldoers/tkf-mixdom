@@ -27,6 +27,9 @@ repository-code: "https://github.com/evoldoers/tkf-mixdom"
 url: "https://github.com/evoldoers/tkf-mixdom"
 version: 0.1.0
 date-released: "2026-12-28"
+# The concept DOI, which always resolves to the newest release. The DOI of
+# v0.1.0 alone is 10.5281/zenodo.25728508.
+doi: 10.5281/zenodo.25728507
 keywords:
   - phylogenetics
   - sequence alignment

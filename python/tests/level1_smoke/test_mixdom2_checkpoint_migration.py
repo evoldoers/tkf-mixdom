@@ -16,7 +16,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from train_pfam import _save_checkpoint, _load_checkpoint
+from tkfmixdom.scripts.train_pfam import _save_checkpoint, _load_checkpoint
 
 
 def _fake_params_v1(n_dom=2, n_frag=1, n_classes=3, seed=0):

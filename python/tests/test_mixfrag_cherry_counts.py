@@ -8,11 +8,11 @@ round-trip.
 import numpy as np
 import pytest
 
-from build_mixfrag_cherry_counts import (
+from tkfmixdom.scripts.build_mixfrag_cherry_counts import (
     count_cherry_mixfrag, _dict_to_coords, aggregate_counts,
     SC_START, SC_END, SC_EMPTY,
 )
-from build_tkf92_cherry_counts import AA, count_cherry as count_cherry_tkf92
+from tkfmixdom.scripts.build_tkf92_cherry_counts import AA, count_cherry as count_cherry_tkf92
 
 
 def _run(seq_a, seq_b, n_bins=1, tb=0):
@@ -165,7 +165,7 @@ def test_nmid_matches_tkf92_builder():
 
 def test_sparse_roundtrip_and_aggregate(tmp_path):
     # Build two "families" by direct counting, save sparse, reload, aggregate.
-    import build_mixfrag_cherry_counts as B
+    from tkfmixdom.scripts import build_mixfrag_cherry_counts as B
     fams = [("A-C", "AEC"), ("AC-G-T", "ACE-FT")]
     paths = []
     agg_ref = {"mr": {}, "gm": {}, "ge": {}}
@@ -200,7 +200,7 @@ def test_sparse_roundtrip_and_aggregate(tmp_path):
 
 def test_process_family_end_to_end(tmp_path):
     """Full script path: synthetic Stockholm + Newick -> cherry -> .npz."""
-    import build_mixfrag_cherry_counts as B
+    from tkfmixdom.scripts import build_mixfrag_cherry_counts as B
     msa_dir, tree_dir, out_dir = tmp_path / "msa", tmp_path / "tree", tmp_path / "out"
     for d in (msa_dir, tree_dir, out_dir):
         d.mkdir()

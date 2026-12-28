@@ -34,7 +34,7 @@ from tkfmixdom.jax.distill.maraschino import (
 import sys as _sys
 _sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve()
                         .parent.parent.parent))
-from maraschino import geom_bin_edges, TAU_MIN, TAU_MAX  # noqa: E402
+from tkfmixdom.scripts.maraschino import geom_bin_edges, TAU_MIN, TAU_MAX  # noqa: E402
 from tkfmixdom.jax.distill.tkf92_mixture import (
     CherryStack, fit_mixture, tkf92_pair_trans,
 )

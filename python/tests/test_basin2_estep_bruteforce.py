@@ -32,7 +32,7 @@ def _setup():
     _argv = sys.argv; sys.argv = ['x']
     import jax, jax.numpy as jnp
     jax.config.update("jax_enable_x64", True)
-    import train_pfam
+    from tkfmixdom.scripts import train_pfam
     from tkfmixdom.jax.models.mixdom import state_types as mixdom_state_types
     from tkfmixdom.jax.core.protein import rate_matrix_lg
     sys.argv = _argv

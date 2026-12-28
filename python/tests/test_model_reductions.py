@@ -57,7 +57,7 @@ if PY not in sys.path:
 # (module import only: pulling its test_* names in would re-collect them here).
 from tests import test_path_sum_identity as psi  # noqa: E402
 
-import train_pfam  # noqa: E402  (psi already neutralised argv for the import)
+from tkfmixdom.scripts import train_pfam  # noqa: E402  (psi already neutralised argv for the import)
 from tkfmixdom.jax.core.params import S, M, I, D, E, tkf92_trans  # noqa: E402
 from tkfmixdom.jax.core.protein import rate_matrix_lg  # noqa: E402
 from tkfmixdom.jax.core.ctmc import transition_matrix  # noqa: E402

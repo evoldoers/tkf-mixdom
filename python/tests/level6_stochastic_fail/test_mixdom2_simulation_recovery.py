@@ -156,7 +156,7 @@ def _run_estep_1d(batch_pairs, params, n_dom, n_frag,
     exact_ss, ...).
     """
     import importlib
-    tp = importlib.import_module('train_pfam')
+    tp = importlib.import_module('tkfmixdom.scripts.train_pfam')
 
     if Q_lg is None or pi_lg is None:
         Q_lg, pi_lg = rate_matrix_lg()
@@ -709,7 +709,7 @@ def test_2d_path_per_pair_t():
     stability for 2D DP on short sequences).
     """
     import importlib
-    tp = importlib.import_module('train_pfam')
+    tp = importlib.import_module('tkfmixdom.scripts.train_pfam')
 
     n_dom, n_frag = 1, 1
     # Use fixed numerically stable params (matches test_per_pair_t_coherence convention).
@@ -803,7 +803,7 @@ def test_match_aligned_path_per_pair_t():
     2D path. Uses match-aligned constraint via `mask_emissions_match_aligned`.
     """
     import importlib
-    tp = importlib.import_module('train_pfam')
+    tp = importlib.import_module('tkfmixdom.scripts.train_pfam')
 
     n_dom, n_frag = 1, 1
     truth = {

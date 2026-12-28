@@ -67,7 +67,7 @@ def test_load_maraschino_forwards_mixdom2_class_params(fake_mixdom2_maraschino_n
     Without this, downstream training writes a checkpoint with no
     classdist field and silently runs as MixDom1.
     """
-    from train_pfam import _load_maraschino_as_train_params
+    from tkfmixdom.scripts.train_pfam import _load_maraschino_as_train_params
 
     (path, n_dom, n_frag, n_classes, A,
      pis_in, S_in, cd_in) = fake_mixdom2_maraschino_npz
@@ -97,7 +97,7 @@ def test_save_checkpoint_persists_classdist_for_mixdom2_warm_init(
     Reproduces the d3f2c3_diag bug where the checkpoint dropped the
     class block on save.
     """
-    from train_pfam import (_load_maraschino_as_train_params,
+    from tkfmixdom.scripts.train_pfam import (_load_maraschino_as_train_params,
                               _save_checkpoint, _load_checkpoint)
 
     path, n_dom, n_frag, n_classes, A, _, _, _ = fake_mixdom2_maraschino_npz

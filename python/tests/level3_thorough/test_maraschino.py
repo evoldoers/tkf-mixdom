@@ -20,16 +20,11 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 
-# Add parent dir so we can import maraschino.py
+# maraschino moved into the package in December 2026, so it is a plain
+# import now rather than a load from a path next to the tests.
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
 
-# Import from the main script
-import importlib.util
-spec = importlib.util.spec_from_file_location(
-    "maraschino",
-    os.path.join(os.path.dirname(__file__), '..', '..', 'maraschino.py'))
-dm = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(dm)
+from tkfmixdom.scripts import maraschino as dm
 
 # Import from the repo's MixDom implementation
 from tkfmixdom.jax.models.mixdom import (

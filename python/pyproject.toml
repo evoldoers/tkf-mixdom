@@ -23,7 +23,6 @@ keywords = [
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Topic :: Scientific/Engineering :: Bio-Informatics",
 ]
@@ -64,8 +63,18 @@ Homepage = "https://github.com/evoldoers/tkf-mixdom"
 Repository = "https://github.com/evoldoers/tkf-mixdom"
 Issues = "https://github.com/evoldoers/tkf-mixdom/issues"
 
+[project.scripts]
+tkf = "tkfmixdom.cli:main"
+
 [tool.setuptools.packages.find]
 include = ["tkfmixdom*"]
+
+[tool.setuptools.package-data]
+# The two inference-only model cards, so `tkf align --model d2f1` works
+# offline with nothing to download. Built by
+# tkfmixdom.scripts.make_model_card from the release checkpoints; 35 KB for
+# the pair, against 100 KB for the checkpoints they come from.
+"tkfmixdom.models" = ["*.npz"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

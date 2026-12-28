@@ -250,7 +250,7 @@ def test_ll_consistency_train_vs_val_path():
     # Mock out just enough of train_pfam._evaluate_on_split's 1D-forward
     # inner loop to call it directly on one constructed pair.
     import importlib
-    tp = importlib.import_module('train_pfam')
+    tp = importlib.import_module('tkfmixdom.scripts.train_pfam')
 
     params = _fresh_mixdom_params(n_dom=2, n_frag=1, n_classes=3, seed=4)
     states, anc, desc = _canonical_pair(seq_length=16, seed=5)
