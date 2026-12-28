@@ -1,0 +1,689 @@
+% =============================================================
+% tkf-mixdom-whitepaper.tex
+%
+% The TKF-MixDom White Paper: the single document describing the
+% models, algorithms and sufficient statistics implemented in this
+% repository.
+%
+% It holds everything in the corpus that is not about the TKF
+% Dirichlet process. The TKF-DP material lives in its own document,
+% ../../tkf-dp/math-paper/supplement.tex. Until 2026-12-28 both were
+% one file and this repository had no document of its own, which is
+% why its fragments used to refer to "the paper" and "the supplement".
+% They now refer to this.
+%
+% Build:  ./build.sh
+% =============================================================
+
+\documentclass[11pt]{article}
+
+\usepackage{authblk}
+
+% Force UTF-8 input handling so that body files with non-ASCII
+% cite keys (e.g. ``bouchardc\^ot\'e2013...'') parse cleanly under
+% natbib. pdfTeX needs this for citation tokenisation; LuaTeX /
+% XeTeX would not.
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+
+% ---- Geometry & graphics --------------------------------------
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage[dvipsnames,svgnames]{xcolor}
+% microtype is finicky with UTF-8 cite keys in some body files
+% (e.g. bouchardc\^ot\'e citation in tkf-mixdom). Disable here.
+% \usepackage{microtype}
+
+% Graphics paths: same as main.tex so figures in the submodule
+% resolve.
+\graphicspath{%
+  {./}%
+  {../python/experiments/figures/}%
+}
+
+% ---- Math, fonts, theorems (must precede preamble-shared) -----
+\usepackage{amsmath,amssymb,amsthm,bm}
+\usepackage{mathtools}
+\usepackage{stmaryrd}
+
+% ---- Citation style ------------------------------------------
+% We use natbib in numerical mode here (the main paper uses the
+% same style). The shared preamble's biblatex line is overridden
+% via a stub below: we deliberately do NOT \input preamble-shared
+% directly because biblatex+natbib clash. Instead we replicate
+% the macros from preamble-shared.tex inline (see "preamble
+% replica" block below) and rely on the local refs.bib.
+\usepackage[round,numbers,sort&compress]{natbib}
+
+% ---- Algorithms ------------------------------------------------
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{enumitem}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{multirow}
+
+% hyperref/cleveref last
+\usepackage[pdfencoding=auto,psdextra]{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black}
+\usepackage[capitalize]{cleveref}
+
+% This document stands alone, so there is no companion main paper to
+% cross-reference. \mainref is kept as a no-op shim: a fragment shared
+% with another build may still call it, and it should degrade to plain
+% text rather than an undefined control sequence.
+\providecommand{\E}{\mathbb{E}}
+\providecommand{\Pfam}{\textsc{Pfam}}
+\providecommand\mainref[1]{the main text}
+
+% algpseudocode + hyperref compatibility (see preamble-shared.tex)
+\makeatletter
+\providecommand\theHALG@line{ALG.\thealgorithm.\arabic{ALG@line}}
+\makeatother
+
+% ---- Theorem environments (replicated from preamble-shared) ---
+\newtheorem{definition}{Definition}[section]
+\newtheorem{proposition}{Proposition}[section]
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{lemma}[proposition]{Lemma}
+\newtheorem{corollary}[proposition]{Corollary}
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}[section]
+\newtheorem{example}{Example}[section]
+
+% ---- Preamble macros (verbatim copy from
+% tkf-mixdom/tkf/preamble-shared.tex, minus its biblatex line)
+% so the shared body files render unchanged.
+% =============================================================
+\newcommand\expect{\mathbb{E}}
+\newcommand\Var{\mathrm{Var}}
+\newcommand\Cov{\mathrm{Cov}}
+
+\newcommand\gamclass{g}
+\newcommand\ngamclass{G}
+\newcommand\ratemult{\rho}
+
+\newcommand\xpath{\mathbb{X}}
+\newcommand\emcount{\mathcal{C}}
+\newcommand\agecorrection{\mathcal{G}}
+
+\newcommand\seq{\mathcal{S}}
+\newcommand\state{x}
+
+\newcommand\insrate{\lambda}
+\newcommand\delrate{\mu}
+\newcommand\immrate{\nu}
+
+\newcommand\ext{r}
+\newcommand\notext{\rho}
+\newcommand\notkappa{\varphi}
+\newcommand\hmmproc{{\mbox{HMM}}}
+\newcommand\nclasses{C}
+
+\newcommand\main{0}
+
+\newcommand\diag{{\mbox{diag}}}
+
+\newcommand\geomdist{{\mbox{Geometric}}}
+\newcommand\catdist{{\mbox{Categorical}}}
+\newcommand\mixture{{\mbox{Mix}}}
+\newcommand\berndist{{\mbox{Bernoulli}}}
+\newcommand\fragproc{{\mbox{Frag}}}
+\newcommand\subproc{{\mbox{Subst}}}
+\newcommand\tkflinks{{\mbox{Links}}}
+\newcommand\tkffrags{{\mbox{TKF92}}}
+\newcommand\mixfrag{{\mbox{MixFrag}}}
+
+\newcommand\dom{n}
+\newcommand\ndom{\mathcal{N}}
+\newcommand\srcdom{l}
+\newcommand\destdom{m}
+\newcommand\domdist{v}
+\newcommand\bifdom{n}
+
+\newcommand\samedom{\delta(\srcdom=\destdom)}
+\newcommand\samefrag{\delta(\srcfrag=\destfrag)}
+
+\newcommand\ltrans{\mathcal{A}}
+\newcommand\ctrans{\mathcal{B}}
+\newcommand\ltransinv{\mathcal{G}}
+\newcommand\ctransinv{\mathcal{H}}
+
+\newcommand\frag{f}
+\newcommand\nfrag{\mathcal{F}}
+\newcommand\srcfrag{f}
+\newcommand\destfrag{g}
+\newcommand\fragdist{w}
+
+\newcommand\class{c}
+\newcommand\nclass{\mathcal{C}}
+\newcommand\classdist{u}
+
+\newcommand\anctok{a}
+\newcommand\destok{b}
+\newcommand\ancordestok{a}
+\newcommand\gap{\bullet}
+
+\newcommand\alphabet{\mathcal{A}}
+\newcommand\eqm{\pi}
+\newcommand\exch{Q}
+\newcommand\symsub{S}
+\newcommand\revsub{R}
+\providecommand\arch{\mathrm{arch}}
+\providecommand\diag{\mathrm{diag}}
+
+\newcommand\evoltime{T}
+
+\newcommand\tkftrans{\tau}
+\newcommand\tkfwfst{\mathbb{T}}
+\newcommand\exptrans{\upsilon}
+\newcommand\transnest{\chi}
+
+\newcommand\emptyseg{z}
+\newcommand\nonemptytrans{\mathcal{T}}
+\newcommand\slicetrans{\mathcal{U}}
+\newcommand\nullpathsum{\mathcal{Z}}
+
+\newcommand\domexit{p_\mathrm{out}}
+\newcommand\domenter{p_\mathrm{in}}
+
+\newcommand\betagamma{\beta^\ast}
+
+\newcommand\fraglen{K}
+
+\newcommand\model{M}
+\newcommand\sumidx{k}
+
+\newcommand\sta{{\tt S}}
+\newcommand\mat{{\tt M}}
+\newcommand\ins{{\tt I}}
+\newcommand\del{{\tt D}}
+\newcommand\fin{{\tt E}}
+\newcommand\mnull{{\tt A}}
+\newcommand\inull{{\tt B}}
+\newcommand\dnull{{\tt C}}
+% The lumped match/insert null state, used where ghost-usage.tex and
+% elimination-chain.tex merge A and B into one silent state. A and B
+% are taken by the unlumped pair, so the lump gets its own symbol.
+\newcommand\minull{{\tt AB}}
+\newcommand\smide{\{\sta,\mat,\ins,\del,\fin\}}
+
+\newcommand\nonemptystates{\Psi}
+
+\newcommand\xstate{{\tt X}}
+\newcommand\ystate{{\tt Y}}
+\newcommand\zstate{{\tt Z}}
+\newcommand\ustate{{\tt U}}
+\newcommand\vstate{{\tt V}}
+
+\newcommand\hypergeomfn[2]{{}_{#1} F_{#2}}
+\newcommand\hypergeom[5]{\hypergeomfn{#1}{#2} \left( #3; #4; #5 \right)}
+\newcommand\gapprob{G}
+
+\newcommand\waitm{{\tt V}}
+\newcommand\waitd{{\tt W}}
+
+\newcommand\emit{\Omega}
+\newcommand\silent{\mathcal{Z}}
+\newcommand\effT{\hat{T}}
+\newcommand\emprob{e}
+\newcommand\pathE{\mathcal{E}}
+\newcommand\nullcl{N^\ast}
+
+% Grammar elaboration macros
+\newcommand\WCFG{\mathcal{G}}
+\newcommand\NT{\mathcal{N}}
+\newcommand\TM{\Sigma}
+\newcommand\PR{\mathcal{P}}
+\newcommand\WF{w}
+
+% Parse-tree transducer notation
+\newcommand\PTT{\mathcal{T}}
+\newcommand\pttstate{q}
+\newcommand\pttstates{\mathcal{Q}}
+\newcommand\inputgrammar{\WCFG_{\mathrm{in}}}
+\newcommand\outputgrammar{\WCFG_{\mathrm{out}}}
+\newcommand\parsetree{\mathbf{t}}
+\newcommand\inputtree{\parsetree^{\mathrm{in}}}
+\newcommand\outputtree{\parsetree^{\mathrm{out}}}
+\newcommand\treeweight{W}
+\newcommand\treeyield{\mathrm{yield}}
+\newcommand\phylo{\mathcal{T}_{\mathrm{phy}}}
+\newcommand\branchlen{d}
+\newcommand\ancestor{x}
+\newcommand\descendant{y}
+\newcommand\nodecount{n}
+\newcommand\inside{\alpha}
+\newcommand\outside{\beta}
+\newcommand\beamwidth{W}
+
+% State name macros for the exploded MixDom Pair HMM
+\newcommand{\matdom}{\mathtt{MatDom}}
+\newcommand{\insdom}{\mathtt{InsDom}}
+\newcommand{\deldom}{\mathtt{DelDom}}
+\newcommand{\matdomend}{\mathtt{MatDomEnd}}
+\newcommand{\insdomend}{\mathtt{InsDomEnd}}
+\newcommand{\deldomend}{\mathtt{DelDomEnd}}
+\newcommand{\matdomtype}[1]{\mathtt{MatDomType}[#1]}
+\newcommand{\insdomtype}[1]{\mathtt{InsDomType}[#1]}
+\newcommand{\deldomtype}[1]{\mathtt{DelDomType}[#1]}
+\newcommand{\mkfrag}[1]{\mathtt{MatFrag}[#1]}
+\newcommand{\mkifrag}[1]{\mathtt{InsFrag}[#1]}
+\newcommand{\mkdfrag}[1]{\mathtt{DelFrag}[#1]}
+\newcommand{\ikfrag}[1]{\mathtt{IFrag}[#1]}
+\newcommand{\dkfrag}[1]{\mathtt{DFrag}[#1]}
+\newcommand{\mkfragtype}[2]{\mathtt{MatFragType}[#1,#2]}
+\newcommand{\mkifragtype}[2]{\mathtt{InsFragType}[#1,#2]}
+\newcommand{\mkdfragtype}[2]{\mathtt{DelFragType}[#1,#2]}
+\newcommand{\ikfragtype}[2]{\mathtt{IFragType}[#1,#2]}
+\newcommand{\dkfragtype}[2]{\mathtt{DFragType}[#1,#2]}
+\newcommand{\mkfragemit}[2]{\mathtt{MatEmit}[#1,#2]}
+\newcommand{\mkifragemit}[2]{\mathtt{InsEmit}[#1,#2]}
+\newcommand{\mkdfragemit}[2]{\mathtt{DelEmit}[#1,#2]}
+\newcommand{\ikfragemit}[2]{\mathtt{IEmit}[#1,#2]}
+\newcommand{\dkfragemit}[2]{\mathtt{DEmit}[#1,#2]}
+\newcommand{\mkfragend}[2]{\mathtt{MatFragEnd}[#1,#2]}
+\newcommand{\mkifragend}[2]{\mathtt{InsFragEnd}[#1,#2]}
+\newcommand{\mkdfragend}[2]{\mathtt{DelFragEnd}[#1,#2]}
+\newcommand{\ikfragend}[2]{\mathtt{IFragEnd}[#1,#2]}
+\newcommand{\dkfragend}[2]{\mathtt{DFragEnd}[#1,#2]}
+\newcommand{\matmat}{\mathtt{MM}}
+\newcommand{\matins}{\mathtt{MI}}
+\newcommand{\matdel}{\mathtt{MD}}
+\newcommand{\insins}{\mathtt{II}}
+\newcommand{\deldel}{\mathtt{DD}}
+
+% Macros used by grammar-elaboration.tex and defined in
+% recursive.tex. Use \providecommand so that the actual
+% recursive.tex \newcommand redefinitions (if recursive.tex is
+% \input below) take precedence without conflict.
+\providecommand\tok{s}
+\providecommand\ntlinks{{\tt L}}
+\providecommand\ntimm{{\tt K}}
+\providecommand\ntmor{{\tt M}}
+\providecommand\ntnew{{\tt N}}
+\providecommand\ntsur{{\tt S}}
+\providecommand\ntexp{{\tt E}}
+\providecommand\ntaln{{\tt A}}
+\providecommand\ntins{{\tt I}}
+\providecommand\ntdel{{\tt D}}
+\providecommand\ntparent{{\tt P}}
+\providecommand\ntchild{{\tt C}}
+\providecommand\ntfrag{{\tt F}}
+\providecommand\ntgen{{\tt G}}
+\providecommand\ntrem{{\tt R}}
+\providecommand\ntbegin{{\tt B}}
+\providecommand\nullability{\eta}
+\providecommand\term{{\tt T}}
+
+% Conditional-inclusion flags. We define BOTH so that shared body
+% files render their full content under either paper's conventions.
+\newcommand\INCLUDEDFROMTKF{1}
+\newcommand\MIXDOMPAPER{1}
+
+% NOTE: body-tkf91.tex cites
+% ``bouchardc\^ot\'e2013noteprobabilisticmodelsstrings'' (UTF-8
+% key). To resolve the citation, we added a bib entry to refs.bib
+% with the key written in Latin-1 bytes (\xf4 for \^o, \xe9 for
+% \'e), matching the encoding pdflatex writes to supplement.aux.
+
+\newcommand{\ind}{\mathrm{ind}}
+\newcommand{\imm}{\mathrm{imm}}
+\newcommand{\Eij}[1]{\expect\!\left[#1 \;\middle|\; X(0)=i,\, X(T)=j\right]}
+
+\newcommand{\pluseq}{\mathrel{+}=}
+\newcommand{\mixcount}{N}
+
+% ---- Supplement-paper-specific helpers ------------------------
+% Short-form objects used in the main paper that we may reference
+% from the appendices.
+\newcommand{\Q}{\bm{Q}}
+\newcommand{\Hh}{\bm{H}}
+\newcommand{\indel}{\ensuremath{(\lambda,\mu,r)}}
+\newcommand{\TKF}{\textsc{TKF}}
+\newcommand{\TKFDP}{\textsc{TKF--DP}}
+\providecommand{\R}{\mathbb{R}}
+\providecommand{\pj}{\pi_{\mathrm{joint}}}
+\providecommand{\KL}{\mathrm{KL}}
+\providecommand{\nnrank}{\mathrm{nn\text{-}rank}}
+\newcommand{\MixDom}{\textsc{MixDom}}
+\newcommand{\BDI}{\textsc{BDI}}
+\providecommand{\Pfam}{\textsc{Pfam}}
+\let\E\expect
+
+% Each appendix section restarts its equation numbering.
+\renewcommand{\theequation}{\thesection.\arabic{equation}}
+\numberwithin{equation}{section}
+\numberwithin{figure}{section}
+\numberwithin{table}{section}
+
+% ---- Demoting body-file \section{} commands -----------------
+% The shared body files (body-tkf91.tex etc.) declare their own
+% \section{} blocks because they live at section level in the
+% standalone papers. In this supplement we want a six-appendix
+% scheme (one \section per supplement appendix). The simplest way
+% to demote the body's sections is via local \let so they become
+% \subsection's under our outer Appendix \section. We expose
+% \demote / \restore commands that the supplement uses to bracket
+% each \input.
+\makeatletter
+\newcommand\demote{%
+  \let\OrigSection\section
+  \let\OrigSubsection\subsection
+  \let\OrigSubsubsection\subsubsection
+  \let\section\subsection
+  \let\subsection\subsubsection
+  \let\subsubsection\paragraph
+}
+\newcommand\restore{%
+  \let\section\OrigSection
+  \let\subsection\OrigSubsection
+  \let\subsubsection\OrigSubsubsection
+}
+\makeatother
+
+% =============================================================
+% Title & author
+% =============================================================
+\title{The TKF-MixDom White Paper\\[2pt]
+\large Sufficient statistics, closed-form EM, and recursive
+nesting for TKF-family models of sequence evolution}
+\author{Ian Holmes}
+\author{Annabel Large}
+\affil{Department of Bioengineering, University of California, Berkeley}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+This document is the technical reference for the models and
+algorithms implemented in the \texttt{tkf-mixdom} repository. It is
+written to be read alongside the code.
+\Cref{sec:implementations} maps the algorithms that are implemented
+onto the modules implementing them. Some of what follows is
+specification rather than working code, and that section is what
+distinguishes the two.
+
+Three sections divide the material by what the latent structure is.
+\Cref{sec:foundations} develops the finite-state CTMC and the linear
+birth--death--immigration process behind TKF91 and TKF92, derives
+their endpoint-conditioned sufficient statistics in closed form from
+a score identity on the finite-time transition probabilities,
+resolves the removable singularity at $\insrate=\delrate$, and
+relates TKF92 to the latent-boundary-free General Geometric Indel
+model. \Cref{sec:em} collects the closed-form M-steps: the
+substitution M-steps in their GTR specialisations, the
+stochastic-variational Baum--Welch loop with its convergence
+analysis, the cherry-count distillation that fits indel parameters
+from summarised alignment counts, and the tree-level inference
+algorithms built on them. \Cref{sec:recursive} develops the
+recursive TKF family, in which a parent indel process emits child
+fragments that carry their own latent indices: MixFrag, \MixDom\ and
+its exact M-step by chain restoration through a fully exploded
+null-state model, the distillations of \MixDom, and the
+grammar-elaboration rules with four worked examples.
+
+The material on the TKF Dirichlet process, which couples sites
+through a Potts field, is not here. It has its own document.
+\end{abstract}
+
+\tableofcontents
+\clearpage
+
+% =============================================================
+% Notation table
+% =============================================================
+\section*{Common notation}
+\addcontentsline{toc}{section}{Common notation}
+
+\noindent Symbols used across more than one section are collected
+below.
+
+\begin{center}
+\small
+\begin{tabular}{lll}
+\toprule
+\textbf{Symbol} & \textbf{Meaning} & \textbf{First defined} \\
+\midrule
+$\insrate, \delrate$ & TKF insertion / deletion rates (per link) & \S\ref{sec:foundations} \\
+$\ext$ & TKF92 fragment-extension probability & \S\ref{sec:foundations} \\
+$\alphabet$ & residue alphabet ($A = |\alphabet| = 20$ for proteins) & \S\ref{sec:foundations} \\
+$\eqm, \exch, \symsub$ & GTR stationary, asymmetric, exchangeability matrices & \S\ref{sec:foundations} \\
+$\revsub$ & substitution rate matrix (generator) & \S\ref{sec:foundations} \\
+$\tkftrans$ & TKF91 Pair HMM transition matrix & \S\ref{sec:foundations} \\
+$\fragdist$ & MixFrag fragment-type weights & \S\ref{sec:foundations} \\
+$\dom, \frag, \class$ & domain, fragment, and substitution-class indices (\MixDom) & \S\ref{sec:recursive} \\
+$\exptrans$ & exploded $7{\times}7$ \MixDom\ top-level transitions with null states & \S\ref{sec:recursive} \\
+$\nonemptytrans$ & effective $5{\times}5$ \MixDom\ top-level matrix (nulls summed out) & \S\ref{sec:recursive} \\
+$\transnest$ & final nested \MixDom\ Pair HMM transition matrix & \S\ref{sec:recursive} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% =============================================================
+\section{BDI and TKF foundations}
+\label{sec:foundations}
+% =============================================================
+
+This section builds the foundations the rest of the document rests
+on. We develop the finite-state continuous-time Markov chain, then
+the linear birth--death--immigration process that governs the
+number of sequence links, then the TKF91 and TKF92 Pair HMMs that
+follow from it. The endpoint-conditioned expected counts and dwell
+times that the EM algorithms of \cref{sec:em} consume are derived
+here, in closed form, by differentiating the finite-time transition
+probabilities. The section closes with the relationship between
+TKF92 and the General Geometric Indel model, which reaches similar
+gap-length distributions without latent fragment boundaries.
+
+\demote
+\input{body-tkf91.tex}
+\input{body-tkf92.tex}
+\input{mixfrag.tex}
+\input{tkf92-wfst-derivation.tex}
+\input{lhopital-limits.tex}
+\input{score-derivatives.tex}
+\input{ggi.tex}
+% Composition, relative-entropy fit and renormalization, ending with
+% the instantaneous GGI flow.
+\input{composition-renormalization.tex}
+\restore
+
+% =============================================================
+\section{EM, composite likelihoods, and variational inference}
+\label{sec:em}
+% =============================================================
+
+Given the sufficient statistics of \cref{sec:foundations}, fitting a
+TKF-family model is a sequence of closed-form M-steps. This section
+collects them. The substitution M-steps come first, in the GTR
+specialisations the code implements as \texttt{--subst-mode} flags.
+The stochastic-variational Baum--Welch loop follows, with the
+analysis that says how its minibatch noise scales. Two routes to
+indel parameters then appear: Maraschino, which distills a corpus of
+cherry alignments into summarised counts on which EM runs in time
+independent of corpus size, and the per-pair forward--backward route
+that MixFrag needs because its fragment types are latent. The
+section ends with the tree-level algorithms that consume a fitted
+model.
+
+\demote
+\input{substitution-mstep.tex}
+\input{svb-tkf91.tex}
+\input{svb-convergence.tex}
+\input{body-maraschino-main.tex}
+\input{body-tkf-inference.tex}
+\input{mixfrag-cherrytrain.tex}
+\input{varanc-presence.tex}
+\input{varanc-bias-appendix.tex}
+% varanc-bias-discussion.tex holds the discussion of those results and
+% defines sec:cumulant-structural-bias-results, which the appendix above
+% references. It was orphaned when the standalone drivers went; without
+% it that reference dangles.
+\input{varanc-bias-discussion.tex}
+\restore
+
+% =============================================================
+\section{Recursive TKF}
+\label{sec:recursive}
+% =============================================================
+
+\MixDom\ adds two levels of nested mixture structure on top of
+TKF92: a top-level TKF91 process governing domain births and
+deaths, and per-domain TKF92 processes governing fragments within.
+Each fragment also carries a substitution-class index. The exact
+Baum--Welch M-step proceeds via a six-step chain-restoration
+identity through a fully exploded null-state model. The same
+nesting pattern, a parent BDI or TKF process emitting child
+fragments that themselves carry latent class, domain or structure
+indices, supports a family of recursive TKF models that this
+section collects: \MixDom, its order-1 Maraschino adjacency
+distillation, the algebraic full-Woodbury distillation, the
+\MixDom-specific SVI-BW convergence theory, the tree-level VEM and
+ancestral-reconstruction algorithms, the generalised phylo-HMM, the
+formal recursive-grammar-elaboration rules, and four worked
+recursive examples (L-TKF, TKFST, TKFStack, TKF-Genome).
+
+\demote
+\input{body-mixdom.tex}
+\input{body-mixdom-inference.tex}
+\input{mixdom-algorithms.tex}
+\input{linear-space-em.tex}
+\input{exploded-mixdom.tex}
+% The six-step elimination chain that collapses the exploded model, and
+% the general theory of restoring counts through eliminated null states
+% that makes the collapse invertible. Both were working notes under
+% misc/ until 2026-12-28; neither builds alone, and the exact M-step of
+% this section is their consequence.
+\input{elimination-chain.tex}
+\input{ghost-usage.tex}
+% maraschino.tex opens with \section{Maraschino Cherries: Distilled
+% Pairwise Alignments}. Under \demote that would render as a
+% subsection whose title duplicates the cherry-count Maraschino of
+% \cref{sec:em}; this one is the order-1 adjacency distillation. We
+% emit the distinguishing heading ourselves and silence the file's.
+\section{Order-1 Maraschino: Distilled Adjacency Frequencies}
+\label{sec:order1-maraschino}
+{%
+  \let\OrigSectionDemoted\section
+  \renewcommand{\section}[1]{}%
+  \input{maraschino.tex}%
+  \let\section\OrigSectionDemoted
+}
+\input{algebraic-distillation.tex}
+\input{svb-convergence-mixdom.tex}
+\input{partition-recon.tex}
+% toplevel-composition.tex cross-references the general
+% epsilon-elimination of grammar-elaboration.tex, which this document
+% includes; the flag enables that reference.
+\newcommand\HASGRAMMARELAB{1}
+\input{toplevel-composition.tex}
+\input{grammar-elaboration.tex}
+% recursive.tex \newcommand's roughly 20 macros (\tok, \ntlinks, ...)
+% some of which collide with definitions in the preamble above. We
+% \let-save and \let-restore them around the \input so neither side
+% overwrites the other permanently.
+\makeatletter
+\let\OrigTok\tok \let\OrigNtlinks\ntlinks \let\OrigNtimm\ntimm
+\let\OrigNtmor\ntmor \let\OrigNtnew\ntnew \let\OrigNtsur\ntsur
+\let\OrigNtexp\ntexp \let\OrigNtaln\ntaln \let\OrigNtins\ntins
+\let\OrigNtdel\ntdel \let\OrigNtparent\ntparent
+\let\OrigNtchild\ntchild \let\OrigNtfrag\ntfrag
+\let\OrigNtgen\ntgen \let\OrigNtrem\ntrem
+\let\OrigNtbegin\ntbegin \let\OrigNullability\nullability
+\let\OrigTerm\term
+\let\tok\@undefined \let\ntlinks\@undefined
+\let\ntimm\@undefined \let\ntmor\@undefined \let\ntnew\@undefined
+\let\ntsur\@undefined \let\ntexp\@undefined \let\ntaln\@undefined
+\let\ntins\@undefined \let\ntdel\@undefined
+\let\ntparent\@undefined \let\ntchild\@undefined
+\let\ntfrag\@undefined \let\ntgen\@undefined \let\ntrem\@undefined
+\let\ntbegin\@undefined \let\nullability\@undefined
+\let\term\@undefined
+\makeatother
+\input{recursive.tex}
+\restore
+
+% =============================================================
+\section{What is implemented, and where}
+\label{sec:implementations}
+% =============================================================
+
+This document describes more than the repository implements. The
+difference matters to a reader who wants to run something, so it is
+recorded here rather than left to be discovered. Paths are relative
+to \texttt{python/} and were checked against the tree at the commit
+that built this PDF.
+
+\subsection{Implemented and tested}
+
+\begin{center}
+\small
+\begin{tabular}{p{0.37\textwidth}p{0.55\textwidth}}
+\toprule
+\textbf{Material} & \textbf{Implementation} \\
+\midrule
+CTMC, BDI process, endpoint-conditioned statistics (\cref{sec:foundations})
+  & \texttt{tkfmixdom/jax/core/ctmc.py}, \texttt{core/bdi.py}
+    (\texttt{tkf91\_stats\_from\_counts}) \\
+TKF91 and TKF92 Pair HMMs; MixFrag
+  & \texttt{core/params.py} (\texttt{mixfrag\_trans}),
+    \texttt{models/left\_regular.py}
+    (\texttt{make\_mixfrag\_pair\_hmm}) \\
+Forward--backward and posterior decoding
+  & \texttt{dp/hmm.py} \\
+Closed-form M-steps; svi-Baum--Welch
+  & \texttt{train/em.py}, \texttt{train/mixfrag\_svi\_bw.py};
+    entry point \texttt{train\_pfam.py} \\
+Cherry-count distillation and its EM (\cref{sec:em})
+  & \texttt{train/mixfrag\_cherry\_em.py} (\texttt{em\_fit}),
+    \texttt{maraschino.py}; entry point
+    \texttt{train\_mixfrag\_cherry\_em.py} \\
+\MixDom\ exact M-step by chain restoration (\cref{sec:recursive})
+  & \texttt{models/fully\_exploded.py},
+    \texttt{models/elimination\_steps.py},
+    \texttt{models/exact\_suffstats.py} \\
+Linear-memory Baum--Welch
+  & checked by \texttt{checks/linear\_space\_em\_check.py} \\
+Distillation to order-1 models
+  & \texttt{distill/hmm.py}, \texttt{distill/wptt.py} \\
+Tree building, progressive MEA, consistency, annealing
+  & \texttt{tree/guide\_tree.py} (\texttt{bionj}),
+    \texttt{tree/fsa\_anneal.py}
+    (\texttt{progressive\_mea\_align}) \\
+Null-state removal and restoration for grammars
+  & \texttt{grammar/compile.py} \\
+MixFrag simulation
+  & \texttt{simulate/mixfrag\_sim.py}
+    (\texttt{simulate\_mixfrag\_cherries}) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Specified here but not implemented}
+
+The recursive examples of \cref{sec:recursive} are worked out as
+grammars without a corresponding trainer, apart from TKFST, which
+has a model definition in \texttt{models/context\_free.py}. TKFStack
+and TKF-Genome are specifications only. The MixDom branch-evolution
+simulator was removed in April 2026 because its inter-fragment
+Markov specification had diverged from the corrected intra-fragment
+one; the MixFrag simulator above is unaffected.
+
+\subsection{Reproducing the numbers}
+
+The benchmark drivers, specifications and result files are not in
+this repository. They are 400\,MB, nearly all of it predicted
+sequences stored per benchmark entry, and ship as the release asset
+\texttt{tkf-mixdom-experiments.tar.gz}, to be unpacked over
+\texttt{python/}. The library and its tests do not need it.
+
+% =============================================================
+% Bibliography
+% =============================================================
+\bibliographystyle{plainnat}
+\bibliography{refs}
+
+\end{document}

@@ -1146,7 +1146,18 @@ def assemble_mixdom_columns(result):
     # Domain order = top-level chain order, restricted to domains with sites.
     dom_order = chain_ordered_lineages(outer_run, restrict=frags_by_dom.keys())
 
-    columns, col_domain, col_block = [], [], []
+    # A fragment subtree's own leaves are the nodes where that fragment's
+    # lineage stops, which on a deep tree can be INTERNAL nodes of the full
+    # tree: the domain died before reaching any leaf of the phylogeny.  The
+    # residues the layer-2 simulator puts there are not observed, so they are
+    # dropped, and a site whose residues all sit at such nodes spans no
+    # alignment column and is dropped with them.  (Before December 2026 this
+    # function indexed `msa` by every key of 'leaf_residues' and raised
+    # KeyError on the first such node.)
+    leaf_order = list(outer_run['leaf_presence'].keys())
+    real_leaves = set(leaf_order)
+
+    columns, col_domain, col_block, col_obs = [], [], [], []
     for o_lin in dom_order:
         d = int(dom_assign[o_lin])
         frag_order = chain_ordered_lineages(
@@ -1154,17 +1165,23 @@ def assemble_mixdom_columns(result):
         for i_lin in frag_order:
             n_site = len(fragchar_chains[(o_lin, i_lin)])
             for pos in range(n_site):
-                if (o_lin, i_lin, pos) not in subst_runs:
+                key = (o_lin, i_lin, pos)
+                if key not in subst_runs:
                     continue
-                columns.append((o_lin, i_lin, pos))
+                obs = {leaf: res
+                       for leaf, res in subst_runs[key]['leaf_residues'].items()
+                       if leaf in real_leaves}
+                if not obs:
+                    continue
+                columns.append(key)
                 col_domain.append(d)
                 col_block.append(int(o_lin))
+                col_obs.append(obs)
 
-    leaf_order = list(outer_run['leaf_presence'].keys())
     n_col = len(columns)
     msa = {leaf: np.full(n_col, -1, dtype=np.int32) for leaf in leaf_order}
-    for c, key in enumerate(columns):
-        for leaf, res in subst_runs[key]['leaf_residues'].items():
+    for c, obs in enumerate(col_obs):
+        for leaf, res in obs.items():
             msa[leaf][c] = int(res)
 
     return {

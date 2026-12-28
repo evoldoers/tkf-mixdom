@@ -570,11 +570,18 @@ def leafless_probability(topo: Topology, del_rate_top: float,
         topo: the tree indexing.
         del_rate_top: mu_0, the top-level deletion rate.
         kappa_top: lambda_0 / mu_0. Given, the returned bound is scaled by
-            the expected number of top-level instances kappa / (1 - kappa).
+            the expected number of top-level instances,
+            kappa / (1 - kappa) * (1 + mu_0 * sum_u t_u). The second factor
+            counts the instances inserted on the branches alongside those
+            present at the root: an edge of length t contributes
+            lambda_0 t / (1 - kappa) births, and lambda_0 = kappa mu_0.
+            (Before December 2026 only the root term was counted, which
+            understated the bound by that factor.)
 
     Returns:
         dict with `q_root`, `q_max` and, when kappa_top is given, `bound`,
-        the omitted mass relative to the total.
+        the omitted mass relative to the total, and `n_instances`, the
+        expected instance count the bound is scaled by.
     """
     n = topo.n_nodes
     q = np.zeros(n, dtype=np.float64)
@@ -594,7 +601,12 @@ def leafless_probability(topo: Topology, del_rate_top: float,
         q[v] = prod
     out = {'q_root': float(q[0]), 'q_max': float(q.max())}
     if kappa_top is not None and kappa_top < 1.0:
-        out['bound'] = float(kappa_top / (1.0 - kappa_top) * q.max())
+        t_total = float(sum(max(float(topo.edges[bi][2]), 0.0)
+                            for bi in range(1, topo.n_edges)))
+        n_inst = (kappa_top / (1.0 - kappa_top)
+                  * (1.0 + del_rate_top * t_total))
+        out['n_instances'] = float(n_inst)
+        out['bound'] = float(n_inst * q.max())
     return out
 
 

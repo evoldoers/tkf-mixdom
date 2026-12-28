@@ -901,7 +901,8 @@ def m_step_indel_quadratic(B, D, S, L, M, T,
     Implements tkf.tex eqs (eq:kappa-quadratic)--(eq:insrate-root):
         a = B + L,  b = D - L - M
         κ²(S+T)b - κ[S(a+b+2M) + T(b+M)] + Sa = 0
-        μ = (b + M/(1-κ)) / S,  λ = κμ
+        μ = (b + M/(1-κ)) / S = (B + D) / (S + κ(S+T)),  λ = κμ
+    each evaluated in a form with no avoidable cancellation (see the body).
 
     With Gamma(α_λ, β) prior on λ and Gamma(α_μ, β) on μ (shared rate β),
     pseudocounts are added before solving (sec:bw-mixdom):
@@ -926,27 +927,53 @@ def m_step_indel_quadratic(B, D, S, L, M, T,
     a = B_aug + L
     b = D_aug - L - M
 
-    # Quadratic coefficients (eq:kappa-quadratic)
+    # Quadratic coefficients (eq:kappa-quadratic).  B_k in the expanded form
+    # S(B+D+M) + T(D-L), which is the same number as S(a+b+2M) + T(b+M).
     A_k = (S_aug + T) * b
-    B_k = -(S_aug * (a + b + 2 * M) + T * (b + M))
+    B_k = -(S_aug * (B_aug + D_aug + M) + T * (D_aug - L))
     C_k = S_aug * a
 
-    # Solve for κ ∈ (0, 1) — take the smaller root (eq:kappa-root)
-    disc = B_k * B_k - 4.0 * A_k * C_k
-    if disc < 0 or A_k == 0:
+    # Every quantity below is evaluated in the form that subtracts nothing it
+    # need not (ported from frameup's kappa_quadratic, where the textbook forms
+    # lost the root as b -> 0 -- a b of one rounding unit returned lambda = 0 --
+    # and lost digits near b = -L, where fits sit; at paper 1's Pfam fits the old
+    # forms were within 1e-13 of these).
+    #
+    # The discriminant: B_k^2 - 4 A_k C_k = (p - q + s)^2 + 4 s q with p = S a,
+    # q = b (S + T), s = M (2S + T).  The completed square adds nonnegatives when
+    # q > 0, the textbook form when q <= 0 (A_k <= 0 <= C_k), so for admissible
+    # statistics it is never negative and never cancels.
+    if b > 0:
+        pp, qq, ss = S_aug * a, b * (S_aug + T), M * (2.0 * S_aug + T)
+        disc = (pp - qq + ss) ** 2 + 4.0 * ss * qq
+    else:
+        disc = B_k * B_k - 4.0 * A_k * C_k
+    if not disc >= 0 or (B_k <= 0 and -B_k + math.sqrt(max(disc, 0.0)) == 0):
+        # Only inadmissible statistics (a negative count), or no data at all
+        # under flat priors (every coefficient zero), get here.
         # Degenerate: fall back to conditioned MLE (no geometric prior)
         ins_new = max(B_aug, 1e-10) / max(S_aug + T, 1e-30)
         del_new = max(D_aug, 1e-10) / max(S_aug, 1e-30)
         return float(ins_new), float(max(del_new, ins_new + 1e-10))
 
-    sqrt_disc = math.sqrt(max(disc, 0.0))
-    kappa = (-B_k - sqrt_disc) / (2.0 * A_k)
+    # The root in (0, 1) (eq:kappa-root), as 2C/(-B + sqrt(disc)) when B_k <= 0
+    # and (-B - sqrt(disc))/(2A) when B_k > 0, so -B_k and sqrt(disc) always add.
+    # The first form is also the root at A_k = 0 (-C/B), which the textbook form
+    # cannot reach and the old code sent to the fallback estimator instead; and
+    # B_k > 0 forces A_k < 0 for admissible statistics.
+    sqrt_disc = math.sqrt(disc)
+    if B_k <= 0:
+        kappa = 2.0 * C_k / (-B_k + sqrt_disc)
+    else:
+        kappa = (-B_k - sqrt_disc) / (2.0 * A_k)
 
     # Clamp κ to valid range
     kappa = max(min(kappa, 1.0 - 1e-10), 1e-10)
 
-    # Recover rates (eq:insrate-root)
-    del_new = (b + M / (1.0 - kappa)) / max(S_aug, 1e-30)
+    # Recover rates (eq:insrate-root).  mu = (B + D)/(S + kappa (S + T)), the
+    # two stationarity conditions weighted by lambda and mu and added: equal to
+    # (b + M/(1-kappa))/S at the root, but with no b ~ -L to cancel.
+    del_new = (B_aug + D_aug) / max(S_aug + kappa * (S_aug + T), 1e-30)
     ins_new = kappa * del_new
 
     # Ensure λ > 0 and μ > λ (Phase 4 invariant)

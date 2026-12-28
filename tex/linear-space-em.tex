@@ -1,0 +1,342 @@
+% Linear-memory EM and threshold-pruned checkpointed Forward-Backward
+% for the collapsed MixDom Pair HMM.
+%
+% Shared fragment: built only by ~/tkf-dp/math-paper/supplement.tex.
+% Nothing here builds on its own; see tkf/README.md.
+%
+% Number of states of the collapsed machine.  Defined here rather than in
+% preamble-shared.tex because no other fragment needs it; \nstates is unused
+% elsewhere in the corpus.
+\providecommand{\nstates}{N_{\rm st}}
+% Posterior that the state path visits a lattice cell; local to this
+% subsection.  The emission weight is written plainly as e_s(i,j), so that
+% \epsilon is free to mean the pruning threshold and nothing else.
+\providecommand{\occ}{\zeta}
+
+\subsection{Linear-memory Baum-Welch for the collapsed Pair HMM}
+\label{sec:linear-space-em}
+
+The E-step of \Cref{sec:bw-mixdom} runs Forward--Backward over the alignment
+lattice of a sequence pair $(x,y)$. Written in the usual way, the backward
+sweep consumes forward values that the forward sweep produced at every cell,
+so the whole forward lattice is held at once: $O(\nstates\,|x|\,|y|)$ numbers
+for a machine of $\nstates = 5\ndom\nfrag+2$ states. For the domain and
+fragtype counts fitted here and sequences of a few thousand
+residues this exhausts the memory of a single accelerator, which is what has
+kept \MixDom\ training on short pairs. Checkpointing reduces the requirement
+to $O(\nstates\,|y|\log|x|)$ by storing a sparse set of lattice slices and
+recomputing the rest \citep{GriceHugheySpeck1997,TarnasHughey1998,%
+WheelerHughey2000}. This section gives two refinements for the collapsed
+machine: a sweep that removes the $\log|x|$ factor entirely, and a
+checkpointed sweep that recomputes only the part of each block where the
+posterior can exceed a stated threshold.
+
+\subsubsection{Lattice conventions}
+
+Index the lattice by the numbers of residues consumed, $0\le i\le|x|$ and
+$0\le j\le|y|$. A state $s$ of $\transnest$ consumes $\Delta_x(s)$ residues of
+$x$ and $\Delta_y(s)$ of $y$: a match state consumes one of each, an insert
+state one of $y$, a delete state one of $x$, and $\sta$ and $\fin$ consume
+nothing. Write $e_s(i,j)$ for the emission weight of state $s$ at cell
+$(i,j)$, which for a match state of domain $\dom$, fragtype $\frag$ and class
+$\class$ is the quantity of \eqref{eq:match-emission}. The forward weight
+$F(i,j,s)$ is the total weight of state paths that have consumed $x_{1:i}$ and
+$y_{1:j}$ and have just entered $s$,
+\begin{equation}
+\label{eq:ls-forward}
+F(0,0,\sta)=1,\qquad
+F(i,j,s)=e_s(i,j)\sum_{s'}F\bigl(i-\Delta_x(s),\,j-\Delta_y(s),\,s'\bigr)\,
+         \transnest_{s's},
+\end{equation}
+and the pair likelihood is
+$P(x,y)=\sum_s F(|x|,|y|,s)\,\transnest_{s\fin}$.
+Each step of a path increases $i+j$, so a path occupies at most one state at
+any cell, a property used throughout \Cref{sec:pruned-checkpoint}.
+
+\subsubsection{Propagating the counts with the forward sweep}
+
+Let $\theta$ be any parameter on which $\transnest$ and the emission weights
+depend, and define the tangent
+\begin{equation}
+\label{eq:ls-tangent}
+G_\theta(i,j,s)\;=\;\frac{\partial F(i,j,s)}{\partial\log\theta}.
+\end{equation}
+Differentiating \eqref{eq:ls-forward} gives a recursion for $G_\theta$ that
+runs alongside the forward recursion and refers only to the same two lattice
+slices.
+
+\begin{proposition}
+\label{prop:tangent}
+With $G_\theta(0,0,\sta)=0$,
+\begin{equation}
+\label{eq:ls-tangent-rec}
+G_\theta(i,j,s)=e_s(i,j)\!\sum_{s'}\!
+  \Bigl[G_\theta(i',j',s')\,\transnest_{s's}
+      + F(i',j',s')\,\frac{\partial\transnest_{s's}}{\partial\log\theta}\Bigr]
+  \;+\;\frac{\partial\log e_s(i,j)}{\partial\log\theta}\,F(i,j,s),
+\end{equation}
+where $(i',j')=(i-\Delta_x(s),\,j-\Delta_y(s))$, and
+\begin{equation}
+\label{eq:ls-count}
+\frac{1}{P(x,y)}\Bigl[\sum_s G_\theta(|x|,|y|,s)\,\transnest_{s\fin}
+  +\sum_s F(|x|,|y|,s)\,\frac{\partial\transnest_{s\fin}}{\partial\log\theta}\Bigr]
+\;=\;\frac{\partial\log P(x,y)}{\partial\log\theta}
+\;=\;\hat n_\theta .
+\end{equation}
+\end{proposition}
+
+\begin{proof}
+Equation \eqref{eq:ls-tangent-rec} is \eqref{eq:ls-forward} differentiated
+with respect to $\log\theta$, using the product rule on the emission factor
+and the sum rule on the transition factor; the base case holds because
+$F(0,0,\sta)=1$ does not depend on $\theta$. The bracket in
+\eqref{eq:ls-count} is $\partial P(x,y)/\partial\log\theta$ by the same
+differentiation of the termination step, so dividing by $P(x,y)$ gives the
+logarithmic derivative. That derivative is the expected number of uses of
+$\theta$ by the score-function identity of \Cref{sec:bw-mixdom}, which
+identifies $\hat n_\theta$ with
+$\partial\log P/\partial\log\theta$ when $\theta$ enters the path weight
+multiplicatively once per use.
+\end{proof}
+
+Taking $\theta$ to be a single transition weight $\transnest_{ab}$ collapses
+the middle term of \eqref{eq:ls-tangent-rec} to
+$[s=b]\,F(i',j',a)\,\transnest_{ab}$ and the last term to zero, recovering the
+linear-memory Baum-Welch recursion of \citet{MiklosMeyer2005}, who state it
+for a single-sequence HMM and note the extension to $n$ sequences. The form
+above is the one \MixDom\ needs, because $\transnest$ is not a free stochastic
+matrix: its entries are determined by a short list of rate and mixture
+parameters, and a tangent in the direction of one of those parameters is what
+the M-step consumes.
+
+\paragraph{The chain rule moves inside the sweep.}
+Equations \eqref{eq:main-counts}--\eqref{eq:var-counts} contract the collapsed
+transition counts $\hat n''_{ij}$ against
+$\partial\log\transnest_{ij}/\partial\log\theta$. Proposition
+\ref{prop:tangent} evaluates that contraction without forming $\hat n''_{ij}$,
+since
+\begin{equation}
+\label{eq:ls-contract}
+\hat n_\theta=\frac{\partial\log P}{\partial\log\theta}
+ =\sum_{i,j}\frac{\partial\log P}{\partial\log\transnest_{ij}}\,
+              \frac{\partial\log\transnest_{ij}}{\partial\log\theta}
+ =\sum_{i,j}\hat n''_{ij}\,
+              \frac{\partial\log\transnest_{ij}}{\partial\log\theta}.
+\end{equation}
+The matrix $\partial\log\transnest_{ij}/\partial\log\theta$ is assembled once
+per parameter, before the sweep, by the null-path differentiation of
+\eqref{eq:domain-counts}; the sweep then carries one tangent slice per
+parameter and returns $\hat n_\theta$ directly. All the cautions of
+\Cref{sec:bw-mixdom} about which quantities count as free parameters carry
+over unchanged, since \eqref{eq:ls-contract} is the same contraction.
+
+\paragraph{Parameter count.}
+The directions needed are the top-level transition weights
+$\tkftrans^{(\main)}_{\ustate\vstate}$, the per-domain weights
+$\tkftrans^{(\dom)}_{\ustate\vstate}$, the mixture and emptiness parameters
+$\domdist_\dom$, $\kappa_\dom$, $\notkappa_\dom$ and $\fragdist_{\dom\frag}$,
+and the fragment-chain parameters $\ext^{(\dom)}_{\srcfrag\destfrag}$ and
+$\notext^{(\dom)}_\srcfrag$, giving
+\begin{equation}
+\label{eq:ls-pcount}
+P_\theta \;=\; O\bigl(\ndom\nfrag^2\bigr)
+\end{equation}
+directions in total, against the $O(\nstates^2)$ that a free transition matrix
+of the same size would require. Rates enter through the per-domain and
+top-level transition counts and then through the \BDI\ identities of
+\Cref{sec:bw-tkf91}, so they do not add directions of their own.
+
+\paragraph{Cost and the choice of $g$.}
+One tangent slice is the same size as one forward slice. Carrying $g$ of them
+together costs
+\begin{equation}
+\label{eq:ls-cost}
+O\bigl(g\,\nstates\,|y|\bigr)\ \text{memory}\quad\text{and}\quad
+O\bigl(|x|\,|y|\,\nstates\,T_{\max}\lceil P_\theta/g\rceil\bigr)\ \text{time},
+\end{equation}
+with $T_{\max}$ the largest out-degree of $\transnest$. At $g=1$ the memory is
+$O(\nstates|y|)$, below checkpointing's $O(\nstates|y|\log|x|)$ by the full
+$\log|x|$, and the time is $P_\theta$ sweeps. At $g=P_\theta$ one sweep
+suffices and the memory is $O(P_\theta\nstates|y|)$.
+
+For \MixDom\ at the $\ndom$ and $\nfrag$ fitted here,
+$P_\theta$ runs to a few dozen directions while $\log|x|$ is under ten, so
+sweeping one tangent at a time buys the $\log|x|$ factor in memory and pays
+several times that in time. The reduction is therefore worth taking when
+memory is the binding constraint and not otherwise, which is the same
+conclusion \citet{MiklosMeyer2005} reach for models whose parameter count
+exceeds $\log L$.
+
+\paragraph{What this does not cover.}
+The substitution M-step of \Cref{sec:mstep-mixture} consumes expected
+counts over ordered residue pairs for each domain, fragtype and class. As
+tangent directions those number $\ndom\nfrag\nclasses|\mathcal A|^2$, far
+above \eqref{eq:ls-pcount}, so the recursion above is the wrong instrument for
+them. Those statistics are also the ones that need per-cell posteriors rather
+than their contraction against a parameter, and
+\Cref{sec:pruned-checkpoint} addresses them.
+
+\subsection{Checkpointed Forward--Backward with threshold-pruned recomputation}
+\label{sec:pruned-checkpoint}
+
+Checkpointing stores the forward slices at a set of lattice positions and
+recomputes the intervening blocks when the backward sweep arrives, so that
+forward and backward values coexist inside one block at a time
+\citep{GriceHugheySpeck1997,TarnasHughey1998,WheelerHughey2000}. The
+recomputation is what the $\log|x|$ factor pays for. Most of a block does
+not carry any posterior worth accumulating, and the result below identifies which part,
+from quantities the two enclosing checkpoints already supply.
+
+\subsubsection{A crossing bound from two checkpoint slices}
+
+Write
+\begin{equation}
+\label{eq:ls-occ}
+\occ(i,j)\;=\;\frac{1}{P(x,y)}\sum_{s}F(i,j,s)\,B(i,j,s)
+\end{equation}
+for the posterior probability that the state path visits lattice cell $(i,j)$,
+with $B$ the backward weight and the sum running over \emph{every} state of
+$\transnest$, $\sta$ and $\fin$ included. Since a path occupies at most one
+state per cell, $\occ(i,j)$ is a probability and not a sum of several.
+
+\begin{proposition}
+\label{prop:crossing}
+Let $0\le i_0<i<i_1\le|x|$ and define
+\begin{equation}
+\label{eq:ls-cdf}
+C_{i_0}(j)=\sum_{j'\le j}\occ(i_0,j'),
+\qquad
+\bar C_{i_1}(j)=\sum_{j'\ge j}\occ(i_1,j').
+\end{equation}
+Then for every $j$,
+\begin{equation}
+\label{eq:ls-bound}
+\occ(i,j)\;\le\;\min\bigl\{\,C_{i_0}(j),\ \bar C_{i_1}(j)\,\bigr\}.
+\end{equation}
+\end{proposition}
+
+\begin{proof}
+A path visits cells with $x$-coordinate $0,1,\ldots,|x|$ in that order, each
+coordinate at least once, because a step raises $i$ by zero or one and the
+path runs from $i=0$ to $i=|x|$. Suppose a path visits $(i,j)$. At the first
+cell where its $x$-coordinate equals $i_0$ its $y$-coordinate is some $j'$,
+and $j'\le j$ because the $y$-coordinate never decreases and $i_0<i$. So the
+event ``the path visits $(i,j)$'' is contained in the event ``the path visits
+$(i_0,j')$ for some $j'\le j$'', whose probability is at most
+$\sum_{j'\le j}\occ(i_0,j')$ by a union bound over $j'$. The same argument at
+$i_1>i$ gives $j'\ge j$ and the second term.
+\end{proof}
+
+The union bound is not an equality because a path may occupy several cells of
+one $x$-slice, one per inserted residue, and is then counted once for each.
+The sum over all states of $\transnest$ in \eqref{eq:ls-occ} is needed and not
+a convenience: at $i_0=0$ a path does not occupy any emitting cell until
+its first match or delete, and dropping $\sta$ from the sum makes
+\eqref{eq:ls-bound} false on exactly those cells.
+
+\begin{corollary}
+\label{cor:interval}
+For any $\epsilon>0$ the set
+$\{\,j:\min\{C_{i_0}(j),\bar C_{i_1}(j)\}\ge\epsilon\,\}$
+is an interval $[j_{\rm lo},j_{\rm hi}]$, and it is nonempty whenever
+$\epsilon\le1$.
+\end{corollary}
+
+\begin{proof}
+$C_{i_0}$ does not decrease in $j$ and $\bar C_{i_1}$ does not increase, so
+their superlevel sets are $[j^\ast,|y|]$ and $[0,j^{\ast\ast}]$ respectively,
+and the intersection is an interval. It is nonempty because
+$C_{i_0}(|y|)=\bar C_{i_1}(0)\ge1$, every path visiting at least one cell of
+each $x$-slice.
+\end{proof}
+
+Monotonicity is what makes the bound cheap to use: $j_{\rm lo}$ and
+$j_{\rm hi}$ follow from two binary searches in $O(\log|y|)$, so the rows
+outside the window are never examined, let alone recomputed.
+
+\subsubsection{The algorithm}
+
+\begin{algorithm}[t]
+\caption{Pruned checkpointed Forward--Backward on $\transnest$}
+\label{alg:pruned-checkpoint}
+\begin{algorithmic}[1]
+\State \textbf{Forward sweep.} Advance $i$ from $0$ to $|x|$ holding one
+  lattice slice; store the slice $F(i_k,\cdot,\cdot)$ at the checkpoints
+  $i_0<i_1<\cdots<i_K$.
+\State \textbf{Backward sweep.} Advance $i$ from $|x|$ to $0$ holding one
+  slice; store $B(i_k,\cdot,\cdot)$ at the same checkpoints. Accumulate
+  nothing.
+\State Form the checkpoint marginals $\occ(i_k,\cdot)$ by \eqref{eq:ls-occ}
+  and their prefix and suffix sums \eqref{eq:ls-cdf}.
+\For{each block $(i_k,i_{k+1})$}
+  \State Locate $[j_{\rm lo},j_{\rm hi}]$ by \Cref{cor:interval}.
+  \State Recompute $F$ forward from $F(i_k,\cdot,\cdot)$ and $B$ backward from
+    $B(i_{k+1},\cdot,\cdot)$, both restricted to $j\in[j_{\rm lo},j_{\rm hi}]$.
+  \State Accumulate the transition, emission and occupancy statistics of
+    \Cref{sec:bw-mixdom} over the recomputed window.
+\EndFor
+\State \textbf{Return} the statistics and the truncation certificate
+  \eqref{eq:ls-cert}.
+\end{algorithmic}
+\end{algorithm}
+
+Blocks are processed independently once the two sweeps are done, so the loop
+of \Cref{alg:pruned-checkpoint} parallelizes across blocks, which need not
+communicate. Storing $B$ as well as $F$ at each checkpoint doubles the
+checkpoint memory and is what buys that independence.
+
+\subsubsection{What the pruning costs}
+
+Restricting the recomputation to $[j_{\rm lo},j_{\rm hi}]$ drops the paths
+that leave the window, so the recomputed $\tilde F$ satisfies
+$\tilde F\le F$ and the accumulated statistics are low by the weight of those
+paths. A path that leaves the window visits a cell with
+$j\notin[j_{\rm lo},j_{\rm hi}]$ at some interior $i$, so a union bound over
+those cells and \eqref{eq:ls-bound} give the certificate
+\begin{equation}
+\label{eq:ls-cert}
+\Delta_\epsilon \;=\;
+\sum_{k}\ \sum_{i_k<i<i_{k+1}}\ \sum_{j\notin[j_{\rm lo},j_{\rm hi}]}
+  \min\bigl\{C_{i_k}(j),\,\bar C_{i_{k+1}}(j)\bigr\}
+\end{equation}
+as an upper bound on the discarded posterior mass, for each block and hence
+for the pair. Every quantity in \eqref{eq:ls-cert} comes from the checkpoint
+marginals, so the certificate is available before any block is recomputed and
+$\epsilon$ can be lowered and the blocks re-examined if it is too large. No
+cell whose posterior reaches $\epsilon$ is ever discarded, which is the sense
+in which the pruning is exact; the statistics themselves are exact up to
+$\Delta_\epsilon$.
+
+Let $a_\epsilon$ denote the width in excess of the block width $w$ that
+\Cref{cor:interval} returns, a measure of how far the alignment is ambiguous
+at the threshold. The recomputation then visits
+$O\bigl(|x|(w+a_\epsilon)\bigr)$ cells rather than $O(|x||y|)$, so the cost of
+one Baum-Welch iteration is
+\begin{equation}
+\label{eq:ls-prunedcost}
+O\bigl(|x|\,|y|\,\nstates\,T_{\max}\bigr)\ \text{for the two sweeps, plus}\quad
+O\bigl(|x|\,(w+a_\epsilon)\,\nstates\,T_{\max}\bigr)\ \text{for the blocks,}
+\end{equation}
+against $O(|x||y|\nstates T_{\max}\log|x|)$ for unpruned checkpointing, at
+$O(K\nstates|y|)$ memory for $K$ checkpoints. Where the alignment is
+confident, $a_\epsilon$ is small and the second term is linear in $|x|$; where
+it is not, the window widens of its own accord, which is what distinguishes
+\eqref{eq:ls-bound} from a fixed band. A band of width $w+a_\epsilon$ would
+discard mass without bounding it, whereas \eqref{eq:ls-cert} reports what is
+lost.
+
+\begin{remark}
+\label{rem:prune-measured}
+On a simulated pair of $300$ and $312$ residues under the committed TKF92
+Pfam training-split fit ($\insrate=0.0311$, $\delrate=0.0317$,
+$\ext=0.674$) at $\evoltime=0.4$, block width $16$ and
+$\epsilon=10^{-8}$ give $a_\epsilon=15$, recomputation over $9.7\%$ of the
+lattice, and $\Delta_\epsilon=3.1\times10^{-6}$ against a total occupancy mass
+of $314$, a relative truncation of $10^{-8}$. Raising $\epsilon$ to $10^{-4}$
+takes the recomputed fraction to $6.5\%$ and $\Delta_\epsilon$ to
+$3.3\times10^{-2}$. \Cref{prop:tangent}, \Cref{prop:crossing} and these
+figures are checked by
+\texttt{python/experiments/linear\_space\_em\_check.py}, which verifies the
+tangent recursion against path enumeration and finite differences and
+\eqref{eq:ls-bound} against the exact posteriors of every cell.
+\end{remark}

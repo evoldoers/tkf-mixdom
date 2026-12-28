@@ -1,0 +1,104 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # 04:17 UTC daily, for the long job only.
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+defaults:
+  run:
+    working-directory: python
+
+jobs:
+  base:
+    # The base install has no JAX. This job exists to keep it that way:
+    # it installs only numpy and scipy and checks that the JAX-free half
+    # of the package still imports, which is silent to break on a
+    # developer machine where JAX is present.
+    name: base install (no JAX)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install without the jax extra
+        run: uv pip install --system -e . pytest
+      - name: JAX must not be installed
+        run: |
+          if python -c 'import jax' 2>/dev/null; then
+            echo "JAX is installed, so this job proves nothing" >&2
+            exit 1
+          fi
+      - run: pytest tests/level1_smoke/test_import_boundary.py -q
+
+  fast:
+    name: fast tests (levels 1-2)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install with the jax extra
+        run: uv pip install --system -e '.[jax,shards]' pytest mpmath
+      - run: pytest tests/level1_smoke tests/level2_structural -q
+        timeout-minutes: 20
+
+  full:
+    name: full suite (levels 1-4 and benchmarks)
+    # Nightly and on demand only: about an hour.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install with the jax extra
+        run: uv pip install --system -e '.[jax,shards,viz]' pytest mpmath
+      # Levels 5 (GPU) and 6 (stochastic, failures expected) stay out, as
+      # pyproject's addopts already arranges.
+      - run: pytest -q
+        timeout-minutes: 90
+
+  lint:
+    name: metadata and hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: pyproject parses and declares a license
+        run: |
+          python - <<'PY'
+          import tomllib
+          p = tomllib.load(open('pyproject.toml', 'rb'))['project']
+          assert p['license'] == 'MIT', p.get('license')
+          assert 'jax' not in ' '.join(p['dependencies']), (
+              'JAX is back in the base dependencies: '
+              + str(p['dependencies']))
+          print('ok:', p['name'], p['version'])
+          PY
+      - name: CITATION.cff parses
+        working-directory: .
+        run: |
+          uv pip install --system pyyaml
+          python -c "import yaml; d=yaml.safe_load(open('CITATION.cff')); print('ok:', d['title'])"
+      - name: no session scratch paths in tracked files
+        working-directory: .
+        run: |
+          if git grep -nI 'claude-501' -- . ':!*.json'; then
+            echo "tracked files reference a session scratch directory" >&2
+            exit 1
+          fi

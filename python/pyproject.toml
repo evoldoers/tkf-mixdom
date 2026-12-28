@@ -5,18 +5,64 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tkfmixdom"
 version = "0.1.0"
-requires-python = ">=3.10"
+description = "Closed-form Baum-Welch for TKF-family models of sequence evolution"
+requires-python = ">=3.10,<3.14"
+license = "MIT"
+# No `readme` or `license-files`: the project root is python/ and both files
+# live at the repository root, which setuptools will not reach outside the
+# project directory. Moving the project root up is tracked in RELEASE_PLAN.md
+# (stage 1.3); until then the wheel carries the license only by this field.
+authors = [
+    { name = "Ian Holmes" },
+    { name = "Annabel Large" },
+]
+keywords = [
+    "phylogenetics", "sequence alignment", "indel", "TKF91", "TKF92",
+    "expectation-maximization", "pair HMM", "molecular evolution",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+
+# Base install is deliberately JAX-free. The modules that need JAX call
+# tkfmixdom.require_jax(), which raises an ImportError naming the extra to
+# install; tests/level1_smoke/test_import_boundary.py holds that line.
 dependencies = [
-    "jax[cuda12]>=0.4",
-    "jaxlib>=0.4",
-    "matplotlib>=3.10.8",
-    "mpmath>=1.4.1",
-    "optax>=0.2.7",
-    "zstandard>=0.25.0",
+    "numpy>=1.23",
+    "scipy>=1.10",
 ]
 
 [project.optional-dependencies]
-test = ["pytest"]
+# Inference and training on CPU. Pick this on a laptop.
+jax = [
+    "jax>=0.4",
+    "jaxlib>=0.4",
+    "optax>=0.2.7",
+]
+# Inference and training on an NVIDIA GPU. Pulls several hundred MB of
+# CUDA wheels, which is why it is not the default.
+cuda = [
+    "jax[cuda12]>=0.4",
+    "optax>=0.2.7",
+]
+# Reading precompiled pair shards.
+shards = ["zstandard>=0.25.0"]
+# Plotting, for the figure and tutorial scripts.
+viz = ["matplotlib>=3.10.8"]
+# Structure figures. PyMOL is not on PyPI; install it separately.
+figures = ["gemmi>=0.6"]
+all = [
+    "tkfmixdom[jax,shards,viz]",
+]
+
+[project.urls]
+Homepage = "https://github.com/evoldoers/tkf-mixdom"
+Repository = "https://github.com/evoldoers/tkf-mixdom"
+Issues = "https://github.com/evoldoers/tkf-mixdom/issues"
 
 [tool.setuptools.packages.find]
 include = ["tkfmixdom*"]
@@ -34,5 +80,5 @@ markers = [
 [dependency-groups]
 dev = [
     "pytest>=9.0.2",
-    "mpmath",        # 2F1 form in tests/test_model_reductions.py
+    "mpmath",        # closed-form 2F1 checks in three test files
 ]

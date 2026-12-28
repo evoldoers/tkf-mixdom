@@ -1,0 +1,52 @@
+cff-version: 1.2.0
+message: >-
+  If you use this software, please cite both the software itself and the
+  paper it accompanies.
+title: "tkfmixdom: closed-form Baum-Welch for TKF-family models of sequence evolution"
+abstract: >-
+  Reference implementation of closed-form expectation-maximization for the
+  indel component of TKF91, TKF92, MixFrag and MixDom models of molecular
+  sequence evolution, with pair-HMM alignment, progressive
+  maximum-expected-accuracy decoding, and imputation of local indel rate
+  onto an alignment.
+type: software
+authors:
+  - family-names: Holmes
+    given-names: Ian
+    affiliation: >-
+      Department of Bioengineering, University of California, Berkeley,
+      Berkeley, CA 94720, United States of America
+    email: ihh@berkeley.edu
+  - family-names: Large
+    given-names: Annabel
+    affiliation: >-
+      Department of Bioengineering, University of California, Berkeley,
+      Berkeley, CA 94720, United States of America
+license: MIT
+repository-code: "https://github.com/evoldoers/tkf-mixdom"
+url: "https://github.com/evoldoers/tkf-mixdom"
+version: 0.1.0
+keywords:
+  - phylogenetics
+  - sequence alignment
+  - molecular evolution
+  - indel
+  - expectation-maximization
+  - pair hidden Markov model
+# Fill in `doi:` once Zenodo has minted one for the first tagged release,
+# and set `date-released` to that tag's date.
+preferred-citation:
+  type: article
+  title: >-
+    Statistical inference in evolutionary models of insertion, deletion,
+    and substitution
+  authors:
+    - family-names: Holmes
+      given-names: Ian
+    - family-names: Large
+      given-names: Annabel
+  journal: Molecular Biology and Evolution
+  year: 2026
+  # Manuscript mbe-26-1059, in revision. Add volume, pages and doi on
+  # acceptance; until then this entry is deliberately incomplete rather
+  # than guessed.

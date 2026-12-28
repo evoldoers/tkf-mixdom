@@ -1,0 +1,277 @@
+% ghost-usage.tex — Ghost usage counts for Rate EM with ε-eliminated grammars
+% To be \input from tkf.tex or read standalone
+
+\section{Ghost Usage Counts}
+\label{sec:ghost-usage}
+
+When training by Rate EM (Section~\ref{sec:bw-tkf91}), the E-step runs
+Forward-Backward (for HMMs) or Inside-Outside (for SCFGs) on the
+$\epsilon$-eliminated grammar, producing posterior expected counts
+for each rule in that grammar.
+However, the M-step needs expected counts for the \emph{original}
+grammar's rules, since these are the ones parameterized by the
+model's rates and probabilities.
+The mapping from $\epsilon$-eliminated counts back to original counts
+requires what we call \emph{ghost usage counts}: the expected number
+of times each original-grammar rule is traversed in a null derivation
+subtree that was collapsed during $\epsilon$-elimination.
+
+\subsection{The Problem}
+
+Consider a grammar $\WCFG$ with nonterminals partitioned into
+emitting $\emit$ and null $\silent$ sets.
+$\epsilon$-elimination removes all null states, producing an effective
+grammar $\WCFG'$ whose rules are \emph{composites} of original rules.
+Specifically, each rule in $\WCFG'$ may represent a path through
+several null states before reaching an emitting state (or end).
+
+The Forward-Backward or Inside-Outside algorithm on $\WCFG'$ yields
+posterior counts $c'(r')$ for each rule $r'$ in $\WCFG'$.
+To recover the original counts $c(r)$ for each rule $r$ in $\WCFG$,
+we must account for the null-state traversals hidden inside $\WCFG'$'s
+composite rules.
+
+\subsection{HMM Case: The $(I - T_{\silent\silent})^{-1}$ Closure}
+\label{sec:ghost-hmm}
+
+For an HMM (or Pair HMM / transducer), $\epsilon$-elimination is
+the null closure of Section~\ref{sec:null-removal-appendix}.
+States are partitioned into emitting $\emit$ and null $\silent$,
+and the effective transition matrix is:
+\[
+\effT = T_{\emit\emit}
++ T_{\emit\silent} \cdot (I - T_{\silent\silent})^{-1}
+\cdot T_{\silent\emit}
+\]
+
+The matrix $\nullcl = (I - T_{\silent\silent})^{-1}
+= \sum_{k=0}^{\infty} T_{\silent\silent}^k$
+has a direct interpretation: $\nullcl_{ij}$ is the expected number of
+times null state $j$ is visited, starting from null state $i$, before
+exiting to an emitting state.
+
+\subsubsection{Count Recovery}
+
+Let $c'(s \to s')$ denote the posterior expected transition count
+from emitting state $s$ to emitting state $s'$ in the $\epsilon$-eliminated
+HMM (from Forward-Backward on $\effT$).
+The original-grammar transition counts are recovered as follows.
+
+\paragraph{Emitting-to-emitting transitions.}
+If $T_{ss'} > 0$ for $s, s' \in \emit$ (a direct transition not
+going through null states), then:
+\[
+c(s \to s') = c'(s \to s') \cdot \frac{T_{ss'}}{\effT_{ss'}}
+\]
+This is the fraction of $\effT_{ss'}$ attributable to the direct path.
+
+\paragraph{Emitting-to-null-to-emitting transitions.}
+For each path $s \to z_1 \to \cdots \to z_k \to s'$ where
+$z_1, \ldots, z_k \in \silent$, the count of each null transition
+$(z_i \to z_{i+1})$ is:
+\[
+c(z_i \to z_{i+1}) = \sum_{s \in \emit} \sum_{s' \in \emit}
+c'(s \to s') \cdot
+\frac{T_{s,z_1} \cdot \nullcl_{z_1, z_i} \cdot T_{z_i, z_{i+1}}
+  \cdot \nullcl_{z_{i+1}, z_k} \cdot T_{z_k, s'}}
+{\effT_{ss'}}
+\]
+
+More compactly, define the \emph{ghost count matrix} for null
+transition $z \to z'$ (where $z, z' \in \silent$):
+\[
+g(z \to z') = \sum_{s \in \emit} \sum_{s' \in \emit}
+c'(s \to s') \cdot
+\frac{[T_{\emit\silent}]_{s,\cdot} \cdot
+  \nullcl_{\cdot, z} \cdot T_{z,z'} \cdot
+  \nullcl_{z', \cdot} \cdot
+  [T_{\silent\emit}]_{\cdot, s'}}
+{\effT_{ss'}}
+\]
+and similarly for the emitting-to-null and null-to-emitting edges.
+In matrix form, combining all paths through null states:
+\begin{equation}
+\label{eq:ghost-hmm}
+G_{\silent\silent} = \sum_{s \in \emit} \sum_{s' \in \emit}
+\frac{c'(s \to s')}{\effT_{ss'}} \cdot
+\mathrm{diag}((\nullcl)^\top \mathbf{t}_s) \cdot T_{\silent\silent}
+\cdot \mathrm{diag}(\nullcl \, \mathbf{t}_{s'})
+\end{equation}
+where $\mathbf{t}_s = T_{\emit\silent}[s,:]^\top$ is the column vector
+of transition weights from emitting state $s$ into null states,
+and $\mathbf{t}_{s'} = T_{\silent\emit}[:,s']$ is the column of
+exit weights from null states to $s'$.
+
+\subsubsection{Example: MixDom Pair HMM}
+
+In MixDom, $\emit = \{\sta, \mat, \ins, \del, \fin\}$ and
+$\silent = \{\minull, \dnull\}$ (empty-domain match and
+empty-domain delete).
+The $2 \times 2$ null closure is:
+\[
+\nullcl = (I - T_{\silent\silent})^{-1}
+= \begin{pmatrix}
+1 - T_{\minull\minull} & -T_{\minull\dnull} \\
+-T_{\dnull\minull} & 1 - T_{\dnull\dnull}
+\end{pmatrix}^{-1}
+\]
+Each posterior count $c'(\mat \to \mat)$ (for example) in the
+5-state grammar maps back to direct $\mat \to \mat$ plus
+ghost counts for paths through $\minull$ and $\dnull$:
+the expected number of empty-domain cycles between
+consecutive non-empty emissions.
+These ghost counts contribute to the BDI sufficient statistics
+for the domain-level TKF91 process and to the domain-type
+categorical distribution.
+
+\subsection{SCFG Case: Nullability and Ghost Count Vectors}
+\label{sec:ghost-scfg}
+
+For SCFGs (including Pair SCFGs from evolution elaboration),
+$\epsilon$-elimination is more involved because of bifurcation rules.
+The key objects are:
+
+\begin{enumerate}
+\item \textbf{Nullability} $\nullability(\xstate)$: the probability
+  that nonterminal $\xstate$ generates the empty string.
+  For non-recursive grammars, these are computed bottom-up.
+  For recursive grammars, they satisfy fixed-point equations
+  (Section~\ref{sec:null-cycles-appendix}):
+  \begin{equation}
+  \nullability(\xstate) = \sum_{(\xstate \to \alpha) \in \PR}
+    \WF(\xstate \to \alpha) \cdot \prod_{\ystate \in \alpha}
+    \nullability(\ystate)
+  \end{equation}
+
+\item \textbf{Ghost count vectors} $\bar{c}(\xstate \to \alpha)$:
+  the expected number of times rule $\xstate \to \alpha$ is used in
+  a null derivation rooted at $\xstate$, conditioned on $\xstate$
+  generating $\epsilon$.
+  These satisfy their own fixed-point equations:
+  \begin{equation}
+  \label{eq:ghost-scfg-fp}
+  \bar{c}(\xstate \to \ystate_1 \cdots \ystate_k) =
+  \WF(\xstate \to \ystate_1 \cdots \ystate_k)
+  \prod_{i=1}^k \nullability(\ystate_i)
+  + \sum_{i=1}^k
+  \frac{\WF(\xstate \to \ystate_1 \cdots \ystate_k)
+    \prod_{j=1}^k \nullability(\ystate_j)}
+  {\nullability(\xstate)}
+  \sum_{\alpha'} \bar{c}(\ystate_i \to \alpha')
+  \end{equation}
+\end{enumerate}
+
+The first term is the direct contribution: rule
+$\xstate \to \ystate_1 \cdots \ystate_k$ is used once,
+and each child independently generates $\epsilon$.
+The second term propagates ghost counts from each child's
+null subtree, weighted by the probability of this particular
+rule being used when $\xstate$ generates $\epsilon$.
+
+\subsubsection{Bifurcation Rules}
+
+For a bifurcation rule $\xstate \to \ystate\;\zstate$ where
+$\zstate$ is nullable, $\epsilon$-elimination introduces the
+``nullability shortcut'' rule $\xstate' \to \ystate'$ with weight
+$\WF(\xstate \to \ystate\;\zstate) \cdot \nullability(\zstate)$.
+When Inside-Outside on the $\epsilon$-eliminated grammar assigns
+posterior count $c'(\xstate' \to \ystate')$ to this shortcut,
+the original counts are:
+\begin{align}
+c(\xstate \to \ystate\;\zstate)
+  &\mathrel{+}= c'(\xstate' \to \ystate')
+  \label{eq:shortcut-direct} \\
+c(\zstate \to \alpha)
+  &\mathrel{+}= c'(\xstate' \to \ystate') \cdot
+  \bar{c}(\zstate \to \alpha)
+  \quad \text{for each rule } \zstate \to \alpha
+  \label{eq:shortcut-ghost}
+\end{align}
+Equation~\eqref{eq:shortcut-direct} records that the bifurcation
+rule was used (with one child null).
+Equation~\eqref{eq:shortcut-ghost} adds the expected rule counts
+from $\zstate$'s null derivation subtree.
+The symmetric case ($\ystate$ nullable, shortcut
+$\xstate' \to \zstate'$) is analogous.
+
+\subsubsection{Unit-Production Cycle Closure}
+
+After creating non-nullable copies $\xstate'$, unit-production
+cycles (e.g.\ $\ntlinks'_\srcdom \to \ntmor'_\srcdom \to
+\ntsur'_\srcdom \to \ntaln'_\srcdom \to \ntlinks'_\destdom$
+in the recursive domain model) must be removed.
+This is the SCFG analogue of the HMM's $(I - T_{\silent\silent})^{-1}$
+closure: the cycle is replaced by its geometric sum, distributing
+accumulated weight to non-cyclic continuations.
+
+The ghost counts for the collapsed cycle transitions are computed
+identically to the HMM case (Section~\ref{sec:ghost-hmm}),
+treating the cycle's unit productions as a sub-HMM with
+``null states'' being the intermediate nonterminals in the cycle.
+Each posterior count for a composite rule (that implicitly traverses
+the cycle) maps back to expected counts for each unit production
+in the cycle via the $(I - \ltrans)^{-1}$ matrix, where $\ltrans$
+is the transition matrix among the cycle's nonterminals.
+
+\subsubsection{Count Recovery Procedure}
+
+Given posterior counts $c'(r')$ from Inside-Outside on the
+$\epsilon$-eliminated SCFG $\WCFG'$:
+
+\begin{enumerate}
+\item \textbf{Direct rules}: for each non-shortcut production
+  $\xstate' \to \alpha'$ in $\WCFG'$ that corresponds directly
+  to a production $\xstate \to \alpha$ in $\WCFG$,
+  set $c(\xstate \to \alpha) \mathrel{+}= c'(\xstate' \to \alpha')$.
+
+\item \textbf{Nullability shortcuts}: for each shortcut
+  $\xstate' \to \ystate'$ arising from $\xstate \to \ystate\;\zstate$
+  with $\zstate$ nullable:
+  \begin{itemize}
+  \item $c(\xstate \to \ystate\;\zstate) \mathrel{+}=
+    c'(\xstate' \to \ystate')$
+  \item For each rule $\zstate \to \alpha$:
+    $c(\zstate \to \alpha) \mathrel{+}=
+    c'(\xstate' \to \ystate') \cdot \bar{c}(\zstate \to \alpha)$
+  \end{itemize}
+  Symmetrically when the first child is nullable.
+
+\item \textbf{Cycle closures}: for composite rules arising from
+  unit-production cycle removal (via $(I - \ltrans)^{-1}$),
+  distribute the posterior count to each constituent unit production
+  using the cycle's closure matrix, as in the HMM case.
+\end{enumerate}
+
+\subsection{Connection to Rate EM}
+\label{sec:ghost-rate-em}
+
+Rate EM uses the recovered original-grammar counts in two ways:
+
+\paragraph{BDI sufficient statistics.}
+In TKF-based models, the transition rules encode
+birth-death-immigration (BDI) process parameters
+($\insrate, \delrate$, and derived quantities $\alpha, \beta, \gamma, \kappa$).
+Ghost counts contribute to the expected number of births, deaths,
+immigrations, and sojourn time.
+For example, in MixDom, each ghost traversal of
+$\minull \to \minull$ (empty domain followed by another attempt)
+contributes to the domain-level BDI birth count.
+
+\paragraph{CTMC sufficient statistics.}
+Substitution model parameters are updated using
+posterior-weighted match pairs $\{(x_i, y_j)\}$ with weights
+from Forward-Backward.
+Ghost counts do not directly affect these, since null states
+by definition produce no emissions.
+However, the ghost counts affect the \emph{indel rate}
+sufficient statistics, which in turn affect the transition
+probabilities that weight the match pairs.
+
+\paragraph{Probability parameters.}
+Categorical and geometric parameters (domain type distributions
+$\domdist_{\srcdom\destdom}$, fragment transition matrix $\ext^{(\dom)}_{\srcfrag\destfrag}$,
+emission/nesting probabilities $\tok_\srcdom$) are updated
+by normalizing the relevant count groups.
+Ghost counts contribute to these normalizations:
+for instance, the domain-type distribution at a null match state
+includes ghost traversals where the domain happened to be empty.

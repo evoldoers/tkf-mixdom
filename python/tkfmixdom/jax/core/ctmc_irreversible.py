@@ -81,6 +81,25 @@ def transition_matrix_expm(Q, t):
     return jax.scipy.linalg.expm(Q * t)
 
 
+def bridge_J_complex(eigenvalues, t):
+    """J_kl = int_0^t exp(x_k s) exp(x_l (t-s)) ds for possibly complex x.
+
+    The reversible case's form (ctmc.bridge_J) with the larger eigenvalue taken
+    by real part: exp(x_hi t) * t * phi((x_hi - x_lo) t), phi(y) = -expm1(-y)/y,
+    Re y >= 0, so the exponential that is factored out is the dominant one and
+    expm1 does the subtracting. phi takes its limit 1 only where y is exactly 0.
+    The thresholded difference quotient it replaces lost about eps/(gap * t).
+    """
+    x = jnp.asarray(eigenvalues)
+    first = jnp.real(x)[:, None] >= jnp.real(x)[None, :]
+    hi = jnp.where(first, x[:, None], x[None, :])
+    lo = jnp.where(first, x[None, :], x[:, None])
+    y = (hi - lo) * t
+    zero = y == 0
+    phi = jnp.where(zero, 1.0, -jnp.expm1(-y) / jnp.where(zero, 1.0, y))
+    return jnp.exp(hi * t) * (t * phi)
+
+
 def holmes_rubin_integrals_general(Q, t):
     """Compute Holmes-Rubin I^{ab}_{ij}(T) integrals for a general rate matrix.
 
@@ -89,8 +108,8 @@ def holmes_rubin_integrals_general(Q, t):
 
         I^{ab}_{ij}(T) = sum_{k,l} V_{a,k} V_inv_{k,i} J^{kl}(T) V_{j,l} V_inv_{l,b}
 
-    where J^{kl}(T) = (exp(lam_k * T) - exp(lam_l * T)) / (lam_k - lam_l),
-    with L'Hopital's rule for near-equal eigenvalues giving J^{kk}(T) = T * exp(lam_k * T).
+    where J^{kl}(T) = int_0^T exp(lam_k s) exp(lam_l (T-s)) ds, evaluated by
+    `bridge_J_complex` without the difference quotient or a threshold.
 
     Complex eigenvalues are handled correctly; the final result is real.
 
@@ -109,12 +128,7 @@ def holmes_rubin_integrals_general(Q, t):
 
     # J^{kl}(T): shape (n_eig, n_eig), possibly complex
     exp_eig = jnp.exp(eigenvalues * t)
-    diff = eigenvalues[:, None] - eigenvalues[None, :]
-    J = jnp.where(
-        jnp.abs(diff) < 1e-10,
-        t * exp_eig[:, None],
-        (exp_eig[:, None] - exp_eig[None, :]) / jnp.where(jnp.abs(diff) < 1e-10, 1.0, diff)
-    )
+    J = bridge_J_complex(eigenvalues, t)
 
     # I[a, b, i, j] = sum_{k,l} V[a,k] * V_inv[k,i] * J[k,l] * V[j,l] * V_inv[l,b]
     I = jnp.einsum('ak,ki,kl,jl,lb->abij', V, V_inv, J, V, V_inv)

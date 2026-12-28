@@ -1,0 +1,279 @@
+% elimination-chain.tex — Chain of partial null eliminations
+% from fully exploded MixDom to collapsed 5N+2 model.
+%
+% Each step eliminates a small number of null states, producing a
+% concrete intermediate HMM. Each step has an exact inverse
+% (count restoration). The chain composes to give the full
+% elimination and restoration.
+%
+% NOTE (MixDom2): This document uses MixDom1 notation where fragment
+% extension is a scalar ext_{kf}. In MixDom2, this is replaced by the
+% F x F Markov chain transition matrix ext^{(k)}_{fg}. The elimination
+% chain structure is unchanged: Step 1 (FragType elimination) now merges
+% F incoming transitions (one per source fragment state) instead of a
+% single self-loop, and the extension count becomes an F x F matrix of
+% fragment-to-fragment transition counts. All other steps are unaffected.
+
+\section{Chain of Partial Eliminations}
+\label{sec:elimination-chain}
+
+We reduce the fully exploded MixDom Pair HMM to the collapsed
+$5\ndom\nfrag + 2$ state model through a sequence of small elimination
+steps. At each step we identify a set of null states to eliminate,
+write the elimination formula, and derive the exact count restoration.
+
+\paragraph{Notation.}
+$K$ = kept states, $Z$ = null states to eliminate.
+Elimination: $\chi_K = T_{KK} + T_{KZ}(I - T_{ZZ})^{-1}T_{ZK}$.
+Restoration: given counts $\hat{n}_K$ on $\chi_K$, the counts on the
+pre-elimination model are:
+\begin{align}
+\hat{n}(a,b) &= \hat{n}_K(a,b) \cdot T_{KK}(a,b) / \chi_K(a,b)
+  &&\text{for } a,b \in K \text{ (direct paths)} \\
+\hat{n}(a,z) &= \sum_{b \in K} \frac{\hat{n}_K(a,b)}{\chi_K(a,b)}
+  \cdot T_{KZ}(a,:) \cdot C \cdot T_{ZK}(:,b) \Big|_{\text{entry } z}
+  &&\text{for } a \in K, z \in Z \\
+\hat{n}(z,z') &= \text{(ghost count matrix from ghost-usage.tex)}
+  &&\text{for } z,z' \in Z
+\end{align}
+where $C = (I - T_{ZZ})^{-1}$.
+
+\subsection{Step 1: Eliminate FragType states}
+
+\paragraph{Before.}
+States: Start, End, Dom$\times 3$, DomType$[k]\times 3$,
+Frag$\times (3+2)$ per domain, FragType$[k,f]\times 5$ per domain,
+Emit$[k,f]\times 5$, FragEnd$[k,f]\times 5$, DomEnd$\times 3$.
+
+\paragraph{Null states to eliminate.}
+$Z = \{\text{FragType}[k,f] : \text{all } k, f, \text{all 5 types}\}$.
+Each FragType state has exactly one outgoing transition
+(FragType $\to$ Emit with weight 1) and incoming transitions from
+Frag (weight $w_{kf}$) and FragEnd (weight $\ext_{kf}$, extension).
+
+Since $T_{ZZ} = 0$ (no FragType$\to$FragType transitions),
+$C = (I - 0)^{-1} = I$, and the elimination is trivial:
+each path $\text{Frag} \to \text{FragType}[k,f] \to \text{Emit}[k,f]$
+becomes $\text{Frag} \to \text{Emit}[k,f]$ with weight $w_{kf} \cdot 1 = w_{kf}$.
+Each path $\text{FragEnd}[k,f] \to \text{FragType}[k,f] \to \text{Emit}[k,f]$
+becomes $\text{FragEnd}[k,f] \to \text{Emit}[k,f]$ with weight $\ext_{kf}$.
+
+\paragraph{Count restoration.}
+For each collapsed transition $\hat{n}(\text{Frag}[k] \to \text{Emit}[k,f])$:
+\begin{itemize}[nosep]
+\item $\hat{n}(\text{Frag}[k] \to \text{FragType}[k,f]) = \hat{n}(\text{Frag}[k] \to \text{Emit}[k,f])$
+  \quad (one frag-weight count $w_{kf}$)
+\item $\hat{n}(\text{FragType}[k,f] \to \text{Emit}[k,f]) = \hat{n}(\text{Frag}[k] \to \text{Emit}[k,f])$
+  \quad (deterministic, weight 1)
+\end{itemize}
+Similarly for extension: $\hat{n}(\text{FragEnd}[k,f] \to \text{Emit}[k,f])$ restores to
+$\hat{n}(\text{FragEnd} \to \text{FragType})$ and $\hat{n}(\text{FragType} \to \text{Emit})$.
+
+\paragraph{After Step 1.}
+The FragType states are gone. The model has:
+Frag $\to$ Emit$[k,f]$ with weight $w_{kf}$ (absorbed frag weight),
+FragEnd$[k,f] \to$ Emit$[k,f]$ with weight $\ext_{kf}$ (extension).
+
+\subsection{Step 2: Eliminate FragEnd states}
+
+\paragraph{Null states to eliminate.}
+$Z = \{\text{FragEnd}[k,f] : \text{all } k, f, \text{all 5 types}\}$.
+
+Each FragEnd$[k,f]$ has transitions:
+\begin{itemize}[nosep]
+\item $\to$ Emit$[k,f]$: weight $\ext_{kf}$ (extension, from Step 1)
+\item $\to$ Frag$[k]$ (or IFrag/DFrag): weight $(1-\ext_{kf}) \cdot \tau_k[X, Y]$ or $(1-\ext_{kf}) \cdot \kappa_k$
+\item $\to$ DomEnd: weight $(1-\ext_{kf}) \cdot \tau_k[X, E]$ or $(1-\ext_{kf}) \cdot (1-\kappa_k)$
+\end{itemize}
+
+$T_{ZZ}$: FragEnd$[k,f] \to$ Emit$[k,f] \to$ FragEnd$[k,f]$?
+No --- Emit is a kept state. So there are no FragEnd$\to$FragEnd transitions.
+$T_{ZZ} = 0$, $C = I$. The elimination is again direct.
+
+Each path Emit$[k,f] \to$ FragEnd$[k,f] \to X$ becomes Emit$[k,f] \to X$
+with weight $1 \cdot w_X$ where $w_X$ is the FragEnd outgoing weight.
+
+\paragraph{Count restoration.}
+For each collapsed transition $\hat{n}(\text{Emit}[k,f] \to X)$ where $X$
+is Emit (via extension), Frag (via new fragment), or DomEnd (via exit):
+
+The path is Emit $\to$ FragEnd $\to X$, so:
+\begin{itemize}[nosep]
+\item $\hat{n}(\text{Emit} \to \text{FragEnd}) = \sum_X \hat{n}(\text{Emit} \to X) = \hat{n}(\text{Emit} \to \cdot)$
+  \quad (all paths go through FragEnd)
+\item $\hat{n}(\text{FragEnd} \to X) = \hat{n}(\text{Emit} \to X)$
+  \quad (one-to-one since $C = I$)
+\end{itemize}
+
+The key restoration: if $X = \text{Emit}[k,f]$ (self-loop), then
+$\hat{n}(\text{FragEnd} \to \text{Emit}) = \hat{n}_{\text{ext}} = \hat{n}_{\chi}(\text{Emit} \to \text{Emit})$
+gives the extension count, and the non-self-loop paths through FragEnd
+give the fragment termination + TKF transition counts.
+
+\paragraph{After Step 2.}
+FragEnd states eliminated. Emit states now directly connect to:
+other Emit (via extension: $\ext_{kf}$), Frag (via new fragment:
+$(1-\ext_{kf}) \tau_k$), DomEnd (via domain exit: $(1-\ext_{kf}) \tau_k[X,E]$).
+
+\subsection{Step 3: Eliminate Frag states}
+
+\paragraph{Null states to eliminate.}
+$Z = \{\text{MatFrag}[k], \text{InsFrag}[k], \text{DelFrag}[k],
+\text{IFrag}[k], \text{DFrag}[k]\}$ for all $k$.
+
+Each Frag state has transitions to Emit$[k,f]$ with weight $w_{kf}$
+(from Step 1). $T_{ZZ} = 0$ (no Frag$\to$Frag). $C = I$.
+
+After elimination: paths DomType$[k] \to$ Frag$[k] \to$ Emit$[k,f]$
+become DomType$[k] \to$ Emit$[k,f]$ with weight $\tau_k[S,X] \cdot w_{kf}$
+(for M-type) or $\kappa_k \cdot w_{kf}$ (for I/D-type).
+Paths Emit$[k,f] \to$ Frag$[k] \to$ Emit$[k,f']$ (new fragment)
+become Emit$[k,f] \to$ Emit$[k,f']$ with weight
+$(1-\ext_{kf}) \cdot \tau_k[X,Y] \cdot w_{kf'}$.
+
+\paragraph{Count restoration.}
+For each path through Frag:
+\begin{itemize}[nosep]
+\item $\hat{n}(\text{Frag}[k] \to \text{Emit}[k,f]) = $
+  count of the collapsed transition that went through Frag$[k]$ and
+  selected fragment $f$. This gives one frag-weight count ($w_{kf}$)
+  and one domain-inner-TKF count ($\tau_k[S,X]$ or $\kappa_k$).
+\end{itemize}
+
+\paragraph{After Step 3.}
+Frag states eliminated. Emit states connect to other Emits
+(extension or new-fragment), DomEnd (exit), and DomType (via
+new-fragment paths). DomType connects to Emits.
+
+\subsection{Step 4: Eliminate DomType states}
+
+\paragraph{Null states to eliminate.}
+$Z = \{\text{MatDomType}[k], \text{InsDomType}[k], \text{DelDomType}[k]\}$
+for all $k$.
+
+$T_{ZZ} = 0$ (DomType does not transition to DomType). $C = I$.
+
+MatDomType$[k]$ transitions:
+\begin{itemize}[nosep]
+\item $\to$ Emit$[k,f]$: weight $\tau_k[S,X] \cdot w_{kf}$ (from Step 3)
+\item $\to$ DomEnd: weight $\tau_k[S,E]$ \quad (phantom empty M-type domain)
+\end{itemize}
+
+The $\to$ DomEnd path is the phantom domain: domain type $k$ selected
+but inner model immediately terminates. This null path means that after
+elimination, Dom$\to$DomEnd acquires a weight
+$\sum_k v_k \cdot \tau_k[S,E]$ (phantom M-type), which is part of
+what becomes $\emptyseg_t$ in the upsilon matrix.
+
+\paragraph{Count restoration.}
+Each DomType visit contributes:
+\begin{itemize}[nosep]
+\item One domain-weight count: $v_k$
+\item One domain-entry count: $\tau_k[S,X]$ or $\kappa_k$ (if non-phantom)
+\item One phantom S$\to$E count if the path goes to DomEnd
+\end{itemize}
+
+For each collapsed transition that went through DomType$[k]$:
+\begin{itemize}[nosep]
+\item If destination is Emit$[k,f]$: non-phantom entry.
+  $\hat{n}(\text{DomType}[k] \to \text{Emit}[k,f]) = \hat{n}$ of the path.
+\item If destination is DomEnd (phantom):
+  $\hat{n}(\text{DomType}[k] \to \text{DomEnd}) = n_{\text{entering } k} \cdot \frac{\tau_k[S,E]}{1 - \tau_k[S,E]}$
+  (ratio of phantom to non-phantom entries).
+\end{itemize}
+
+\paragraph{Per-domain attribution of phantom events.}
+When the path Dom $\to$ DomType$[k] \to$ DomEnd represents a phantom
+domain, its share among domain types is:
+$P(\text{type } k \mid \text{phantom}) = v_k \cdot \tau_k[S,E] / \sum_{k'} v_{k'} \cdot \tau_{k'}[S,E]$
+for M-type phantoms.
+
+\paragraph{After Step 4.}
+DomType states eliminated. Dom states now connect directly to
+Emits (domain entry) and DomEnd (phantom domains). This is the
+model with Dom, DomEnd, and 5$\ndom\nfrag$ Emit states.
+
+\subsection{Step 5: Eliminate Dom states}
+
+\paragraph{Null states.}
+$Z = \{\text{MatDom}, \text{InsDom}, \text{DelDom}\}$.
+$T_{ZZ} = 0$. $C = I$.
+
+Dom transitions: $\to$ Emit$[k,f]$ (domain $k$ entry) and
+$\to$ DomEnd (phantom). After elimination, Start/DomEnd connect
+directly to Emit or DomEnd.
+
+\paragraph{After Step 5.}
+Model has: Start, End, DomEnd$\times 3$, Emit$\times 5\ndom\nfrag$.
+DomEnd states are the only remaining null states.
+
+\subsection{Step 6: Eliminate DomEnd states}
+
+\paragraph{Null states.}
+$Z = \{\text{MatDomEnd}, \text{InsDomEnd}, \text{DelDomEnd}\}$.
+
+$T_{ZZ}$: DomEnd $\to$ Emit $\to$ DomEnd? No (Emit is kept).
+But DomEnd $\to$ DomEnd directly? Check:
+DomEnd uses $\tau_0$ rows. $\tau_0[M,M]$, $\tau_0[M,I]$, etc.
+from the top-level TKF. But DomEnd doesn't transition to DomEnd
+directly --- it transitions to Dom (eliminated in Step 5) which
+then goes to DomType$\to$Emit or DomType$\to$DomEnd.
+
+Wait --- after Step 5, Dom states are eliminated. So the path
+DomEnd $\to$ Dom $\to$ DomType $\to$ DomEnd is now
+DomEnd $\to$ (merged into Emit/DomEnd after Steps 4-5).
+
+Actually, after Steps 4-5, DomEnd should connect to Emit (via
+Dom$\to$DomType$\to$Emit) and to End (top-level termination).
+But DomEnd can also reach DomEnd via phantom domains
+(Dom$\to$DomType$\to$DomEnd).
+
+So $T_{ZZ} \neq 0$ at this stage: MatDomEnd $\to$ MatDomEnd is possible
+via the phantom domain path. This is where the $(I - T_{ZZ})^{-1}$
+null closure becomes non-trivial.
+
+\paragraph{$T_{ZZ}$ structure.}
+$T_{ZZ}$ is a $3 \times 3$ matrix:
+\[
+T_{ZZ}[u, v] = \tau_0[u', v'] \cdot p_{\text{phantom},v'}
+\]
+where $u'$ is the TKF state corresponding to DomEnd$_u$, $v'$ is the
+TKF state corresponding to DomEnd$_v$, and $p_{\text{phantom},v'}$
+is the total phantom probability for that entry type.
+
+Specifically:
+\begin{align}
+T_{ZZ}[\text{MatDomEnd}, \text{MatDomEnd}] &= \tau_0[M,M] \cdot \emptyseg_t \\
+T_{ZZ}[\text{MatDomEnd}, \text{InsDomEnd}] &= \tau_0[M,I] \cdot \emptyseg_0 \\
+T_{ZZ}[\text{MatDomEnd}, \text{DelDomEnd}] &= \tau_0[M,D] \cdot \emptyseg_0 \\
+&\text{etc.}
+\end{align}
+where $\emptyseg_t = \sum_k v_k \tau_k[S,E]$ and
+$\emptyseg_0 = \sum_k v_k (1-\kappa_k)$.
+
+This $3 \times 3$ matrix maps exactly to the $2 \times 2$ null
+submatrix of the $7 \times 7$ upsilon (with M\_null combining
+MatDomEnd and InsDomEnd contributions).
+
+The closure $(I - T_{ZZ})^{-1}$ is a $3 \times 3$ matrix inversion,
+giving the expected number of phantom domain cycles.
+
+\paragraph{Count restoration.}
+This is exactly the Doob h-transform formula from ghost-usage.tex,
+applied to the $3 \times 3$ null closure. Per-domain attribution
+uses the decomposition:
+each phantom cycle selects domain $k$ with probability
+$v_k \cdot \text{null}_k / \text{null}_{\text{total}}$.
+
+\subsection{Summary}
+
+The chain of 6 elimination steps reduces the fully exploded model
+to the collapsed $5\ndom\nfrag + 2$ model. Steps 1-5 have
+$T_{ZZ} = 0$ ($C = I$), making them trivial inversions. Only Step 6
+involves a non-trivial null closure (a $3 \times 3$ matrix inversion).
+
+The count restoration chain runs in reverse (Steps 6-1), with each
+step adding back the eliminated null state counts. The per-domain
+attribution of phantom events comes from Step 6's null closure
+(domain-level phantoms) and Step 4's proportional split
+(per-domain type selection within each phantom).

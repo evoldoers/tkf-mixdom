@@ -170,6 +170,31 @@ def build_rate_matrix_unit_normalized(S_exch, pi, *, acknowledged_lossy=False):
     return Q / jnp.maximum(mean_rate, 1e-30)[..., None, None]
 
 
+def bridge_J(eigenvalues, t):
+    """J_kl = int_0^t exp(x_k s) exp(x_l (t-s)) ds for eigenvalues x, as a matrix.
+
+    Formed as exp(max(x_k, x_l) t) * t * phi(|x_k - x_l| t) with
+    phi(y) = -expm1(-y)/y, phi(0) = 1, so that no two nearly equal exponentials
+    are subtracted and there is no threshold: the limit t exp(x t) is taken only
+    where |x_k - x_l| t is exactly zero (tested on the product, which can
+    underflow when the gap does not).
+
+    The difference quotient (exp(x_k t) - exp(x_l t))/(x_k - x_l) it replaces,
+    with the limit below a gap of 1e-10, had relative error about
+    eps/(gap * t), so it was badly wrong well above the switch and worse as t
+    fell: against quadrature, a gap of 1.5e-10 at t = 1e-7 put the expected
+    substitution counts out by a third and the dwell times by orders of
+    magnitude. Found and fixed in frameup (its mstep.bridge_J); measured
+    negligible on paper 1's fitted matrices, whose smallest gap is 3.8e-3.
+    """
+    x = jnp.asarray(eigenvalues)
+    hi = jnp.maximum(x[:, None], x[None, :])
+    y = jnp.abs(x[:, None] - x[None, :]) * t
+    zero = y == 0.0
+    phi = jnp.where(zero, 1.0, -jnp.expm1(-y) / jnp.where(zero, 1.0, y))
+    return jnp.exp(hi * t) * (t * phi)
+
+
 def holmes_rubin_integrals(Q, pi, t):
     """Compute Holmes-Rubin I^{ab}_{ij}(T) integrals via spectral decomposition.
 
@@ -184,13 +209,8 @@ def holmes_rubin_integrals(Q, pi, t):
     S = (S + S.T) / 2
     eigenvalues, V = jnp.linalg.eigh(S)
 
-    # J^{kl}(T) = T*exp(lambda_k*T) if lambda_k == lambda_l,
-    #           = (exp(lambda_k*T) - exp(lambda_l*T))/(lambda_k - lambda_l) otherwise
-    # (Holmes & Rubin 2002, equation below eq. 3)
-    #
-    # The J formula handles degenerate eigenvalues exactly (not via L'Hôpital).
-    # The safe_diff prevents division by zero when both branches of jnp.where
-    # are evaluated (JAX semantics).
+    # J^{kl}(T) = int_0^T exp(lambda_k s) exp(lambda_l (T-s)) ds
+    # (Holmes & Rubin 2002, equation below eq. 3), evaluated by `bridge_J`.
     #
     # NOTE: holmes_rubin_integrals is NOT differentiable w.r.t. Q via JAX autodiff
     # because jnp.linalg.eigh's gradient blows up at degenerate eigenvalues
@@ -198,14 +218,7 @@ def holmes_rubin_integrals(Q, pi, t):
     # the Q-function uses pre-computed Holmes-Rubin stats as frozen constants.
     # Making this differentiable would require a custom JVP for eigh that handles
     # the degenerate case (e.g. via perturbation theory or the Daleckiĭ-Kreĭn formula).
-    exp_eig = jnp.exp(eigenvalues * t)
-    diff = eigenvalues[:, None] - eigenvalues[None, :]
-    safe_diff = jnp.where(jnp.abs(diff) < 1e-10, 1.0, diff)
-    J = jnp.where(
-        jnp.abs(diff) < 1e-10,
-        t * exp_eig[:, None],
-        (exp_eig[:, None] - exp_eig[None, :]) / safe_diff
-    )
+    J = bridge_J(eigenvalues, t)
 
     # I^{ab}_{ij}(T) = sqrt(pi_i * pi_b / (pi_a * pi_j))
     #                  * sum_k V_{ak} V_{ik} * sum_l V_{jl} V_{bl} * J^{kl}
