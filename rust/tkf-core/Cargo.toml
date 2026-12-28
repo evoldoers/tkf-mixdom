@@ -1,0 +1,17 @@
+[package]
+name = "tkf-core"
+description = "TKF91 and TKF92 transition matrices and BDI primitives"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+# The hot path touches nothing outside core and std's float math, which is
+# the discipline machineboss/rust/fused-plan7 sets and the reason this
+# compiles to wasm32 without a shim. serde is test-only, for reading the
+# conformance vectors.
+[dependencies]
+
+[dev-dependencies]
+serde_json = "1"

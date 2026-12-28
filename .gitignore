@@ -70,3 +70,6 @@ python/experiments/results/
 python/experiments/profile_mixture/results/fsa_c20_balibase/*
 !python/experiments/profile_mixture/results/fsa_c20_balibase/README.md
 python/experiments/figs/paper1_out/
+
+# Rust build output
+rust/target/

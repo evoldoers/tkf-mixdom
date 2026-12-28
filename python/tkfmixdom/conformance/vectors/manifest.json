@@ -1,0 +1,36 @@
+{
+ "generated_by": "python -m tkfmixdom.conformance.generate",
+ "reference": "tkfmixdom (JAX)",
+ "suites": {
+  "bdi_primitives": {
+   "cases": 11,
+   "field_tolerances": {
+    "gamma": 1e-11,
+    "gamma_smooth": 1e-11
+   },
+   "tolerance": 1e-13
+  },
+  "tkf91_stats": {
+   "cases": 66,
+   "tolerance": 1e-10
+  },
+  "tkf91_trans": {
+   "cases": 11,
+   "field_tolerances": {
+    "row_D": 1e-11
+   },
+   "tolerance": 1e-13
+  },
+  "tkf92_stats": {
+   "cases": 132,
+   "tolerance": 1e-10
+  },
+  "tkf92_trans": {
+   "cases": 55,
+   "field_tolerances": {
+    "row_D": 1e-11
+   },
+   "tolerance": 1e-13
+  }
+ }
+}

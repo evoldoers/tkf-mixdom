@@ -73,6 +73,32 @@ jobs:
       - run: pytest -q
         timeout-minutes: 90
 
+  rust:
+    name: rust (tkf-core, conformance and wasm32)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: Formatting
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      # No Python and no JAX here on purpose. The conformance tests read
+      # the committed JSON vectors, which is what makes the port checkable
+      # without the reference's dependencies.
+      - name: Tests, conformance vectors included
+        run: cargo test --all
+      - name: Builds for the browser
+        run: cargo build --all --target wasm32-unknown-unknown --release
+
   lint:
     name: metadata and hygiene
     runs-on: ubuntu-latest
@@ -102,3 +128,7 @@ jobs:
             echo "tracked files reference a session scratch directory" >&2
             exit 1
           fi
+      - name: conformance vectors match the reference
+        run: |
+          uv pip install --system -e '.[jax]'
+          python -m tkfmixdom.conformance.generate --check
