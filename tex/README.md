@@ -53,14 +53,10 @@ longer `\input`s any LaTeX from it.
 
 ## Other documents
 
-- `misc/` — working notes, not part of the white paper. Most build on
-  their own. Not published.
 - `holmes2005/` — a detailed version of the proof of the integral
   equations of the earlier TKF91 EM algorithm, with symbolic and
   numerical checks of each identity.
-- `orphaned/` — fragments reachable only from the two deleted paper
-  drivers, kept for reference and not part of any build. See
-  `orphaned/README.md`.
-- `pending-style-edits.md` — headings and captions that break a rule in
-  the writing-style guide, with a proposed replacement for each, left
-  unapplied by choice.
+
+The development repository also carries working notes and some prose
+left over from two earlier drafts. Neither is part of any build, and
+neither is published here.

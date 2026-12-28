@@ -126,8 +126,7 @@ python/
 Top-level scripts in `python/` are the training and data-preparation
 entry points: `train_pfam.py` (svi-Baum-Welch), `train_mixfrag_cherry_em.py`
 and `maraschino.py` (summarized-count EM), and the `build_*_counts.py`
-preparation scripts. A command-line tool putting a curated interface over
-these is stage 2 of `RELEASE_PLAN.md`.
+preparation scripts. Each takes `--help`.
 
 ## Reproducing the published numbers
 
@@ -150,8 +149,11 @@ here.
 - [tkfdp.net](https://tkfdp.net) publishes this white paper and the
   TKF-DP supplement. The `tkf-dp` repository pins this one as a submodule
   for its code; since December 2026 it shares no LaTeX with it.
-- Rust and WebGPU ports are stage 3 of `RELEASE_PLAN.md`, drawing on the
-  CTMC and pair-HMM kernels in `subby` and `machineboss`.
+- [subby](https://github.com/ihh/subby) and
+  [machineboss](https://github.com/ihh/machineboss) hold related work by
+  the same authors: phylogenetic substitution models in JAX, and a
+  finite-state transducer toolkit with differentiable dynamic
+  programming.
 
 ## Citing
 

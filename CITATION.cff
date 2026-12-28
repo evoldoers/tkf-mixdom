@@ -26,6 +26,7 @@ license: MIT
 repository-code: "https://github.com/evoldoers/tkf-mixdom"
 url: "https://github.com/evoldoers/tkf-mixdom"
 version: 0.1.0
+date-released: "2026-12-28"
 keywords:
   - phylogenetics
   - sequence alignment
@@ -33,8 +34,9 @@ keywords:
   - indel
   - expectation-maximization
   - pair hidden Markov model
-# Fill in `doi:` once Zenodo has minted one for the first tagged release,
-# and set `date-released` to that tag's date.
+# `doi:` is filled in below once Zenodo has minted one for v0.1.0. Use the
+# concept DOI (the "all versions" one), so the citation follows the newest
+# release rather than pinning v0.1.0.
 preferred-citation:
   type: article
   title: >-
