@@ -204,6 +204,29 @@ jobs:
             echo "tracked files reference a session scratch directory" >&2
             exit 1
           fi
+      # A .gitignore stops `git add -A` and nothing else: `git add -f` walks
+      # past it, and it has no opinion at all about a file that is already
+      # tracked. This is the check that actually holds, and it runs on what is
+      # committed rather than on what is in anyone's working tree.
+      - name: no manuscript material is tracked
+        working-directory: .
+        run: |
+          bad=$(git ls-files -- \
+            'molbiolevol-paper/**' 'RELEASE_PLAN.md' 'FSA_PORTING_NOTES.md' \
+            'MIXFRAG_HANDOFF.md' 'NOTES_ggi_dr_dt.md' 'mathematica/**')
+          if [ -n "$bad" ]; then
+            echo "manuscript material is tracked in this public repository:" >&2
+            echo "$bad" >&2
+            exit 1
+          fi
+          # And the same material under any other name. These markers do not
+          # occur in any legitimate file here; the manuscript number does, in
+          # CITATION.cff, so it is deliberately not one of them.
+          if git grep -nI -e 'RESPONSE TO REVIEWERS' -e 'Reviewer #' \
+               -- ':!.github/workflows/tests.yml'; then
+            echo "a tracked file reads like a response to reviewers" >&2
+            exit 1
+          fi
       - name: conformance vectors match the reference
         run: |
           uv pip install --system -e '.[jax]'

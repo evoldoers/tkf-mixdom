@@ -51,3 +51,16 @@ rust/target/
 # .gitignore into the output directory, but naming it here keeps the intent
 # from depending on a generated file.
 web/pkg/
+
+# Manuscript material. These live in the private ihh/tkf-mixdom-paper
+# repository and must never be committed here, which is public. None of them
+# is tracked in this repository, so ignoring them hides nothing: it stops a
+# stray copy in the working tree from being swept up by `git add -A`. One
+# already had been, an older draft of the response to reviewers, found
+# untracked and unignored on 2026-12-29.
+molbiolevol-paper/
+RELEASE_PLAN.md
+FSA_PORTING_NOTES.md
+MIXFRAG_HANDOFF.md
+NOTES_ggi_dr_dt.md
+mathematica/
