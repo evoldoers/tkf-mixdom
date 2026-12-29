@@ -8,4 +8,4 @@ from ._jaxdep import have_jax, require_jax
 
 __all__ = ["have_jax", "require_jax", "__version__"]
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"

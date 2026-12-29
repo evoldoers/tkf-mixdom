@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: >-
   If you use this software, please cite both the software itself and the
   paper it accompanies.
-title: "tkfmixdom: closed-form Baum-Welch for TKF-family models of sequence evolution"
+title: "tkf-mixdom: closed-form Baum-Welch for TKF-family models of sequence evolution"
 abstract: >-
   Reference implementation of closed-form expectation-maximization for the
   indel component of TKF91, TKF92, MixFrag and MixDom models of molecular
@@ -25,10 +25,11 @@ authors:
 license: MIT
 repository-code: "https://github.com/evoldoers/tkf-mixdom"
 url: "https://github.com/evoldoers/tkf-mixdom"
-version: 0.1.0
-date-released: "2026-12-28"
-# The concept DOI, which always resolves to the newest release. The DOI of
-# v0.1.0 alone is 10.5281/zenodo.25728508.
+version: 0.1.1
+date-released: "2026-12-29"
+# The concept DOI, which always resolves to the newest release. Version DOIs:
+# 10.5281/zenodo.25728508 is v0.1.0. v0.1.1's is minted by Zenodo when the
+# release is cut and is recorded here afterwards.
 doi: 10.5281/zenodo.25728507
 keywords:
   - phylogenetics
@@ -37,9 +38,8 @@ keywords:
   - indel
   - expectation-maximization
   - pair hidden Markov model
-# `doi:` is filled in below once Zenodo has minted one for v0.1.0. Use the
-# concept DOI (the "all versions" one), so the citation follows the newest
-# release rather than pinning v0.1.0.
+# The paper. `volume`, `pages` and `doi` are absent rather than guessed, and
+# are added on acceptance.
 preferred-citation:
   type: article
   title: >-
