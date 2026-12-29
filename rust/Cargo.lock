@@ -119,6 +119,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tkf-train"
+version = "0.1.1"
+dependencies = [
+ "serde_json",
+ "tkf-core",
+]
+
+[[package]]
 name = "tkf-wasm"
 version = "0.1.1"
 dependencies = [

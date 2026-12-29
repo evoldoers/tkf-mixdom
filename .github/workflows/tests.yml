@@ -86,7 +86,7 @@ jobs:
         timeout-minutes: 90
 
   rust:
-    name: rust (three crates, conformance, and a loadable wasm module)
+    name: rust (four crates, conformance, and a loadable wasm module)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -200,6 +200,17 @@ jobs:
               + str(p['dependencies']))
           print('ok:', p['name'], p['version'])
           PY
+      # Standard library only, so it belongs in the job with no JAX install.
+      # It evaluates E[S] in 60-digit decimal arithmetic and fails if the
+      # committed vectors drift further from it than they were when
+      # rust/tkf-train's tolerances were set against them. Guarding this
+      # matters because the Rust conformance test compares against the
+      # vectors, so a vector that quietly became less accurate would be
+      # matched rather than caught.
+      - name: the E[S] vectors are as accurate as they were
+        working-directory: python
+        run: python3 checks/near_equal_es_check.py
+
       - name: CITATION.cff parses
         working-directory: .
         run: |

@@ -24,9 +24,51 @@ node tests/node.mjs
 | `tkf-core` | BDI primitives, TKF91 and TKF92 transition matrices, the GTR substitution model | done, conformant |
 | `tkf-align` | emissions, banded forward-backward, posteriors, Viterbi, MEA, consistency | all four decoders done and conformant; the memory policy is still unchecked |
 | `tkf-wasm` | the WebAssembly surface over the two above | done; emits a 153 KB module with generated TypeScript |
-| `tkf-train` | sufficient statistics and M-steps | not started |
+| `tkf-train` | BDI sufficient statistics, by carried derivatives | `E[B]`, `E[D]`, `E[S]` and the TKF92 extension counts are done and conformant over 198 cases; the M-steps are not started |
 | `tkf-gpu` | `wgpu` backend, native and WebGPU from one shader set | not started |
 | `tkf-cli` | the `tkf` command | not started |
+
+### Derivatives without autodiff
+
+The statistics `tkf-train` produces are score functions: `E[S]` is a quotient
+of `dlogP/dlambda` and `dlogP/dmu`, and at `lambda == mu` that quotient is 0/0
+and its limit needs `d2logP/dlambda2` and `d2logP/dlambda dmu` as well. The JAX
+reference takes all four by autodiff. Rust has none, and differentiating beta
+and gamma by hand through the `expm1` reparameterization, twice, is the kind of
+algebra that is wrong in one term and passes most of the suite anyway: a wrong
+second derivative moves only the 54 equal-rate cases.
+
+So `tkf-train::jet` carries the derivatives instead. A `Jet` holds a value and
+its first and second partials in the two rates, every operation propagates them
+by the chain and product rules, and beta and gamma are written once over that
+type. The four numbers come out of the same expressions the reference
+differentiates, with no second derivation to keep in step with the first.
+
+Two details there are not stylistic, and both were measured against 60-digit
+decimal arithmetic rather than argued:
+
+- **Jet division forms its value as a true `a / b`**, not as `a * (1/b)`.
+  Gamma is `1 - mu beta / (lambda Phi)`, so a small gamma cancels two digits
+  off the leading one and multiplies beta's last-bit error by about a hundred.
+  The reciprocal form alone put gamma 1.5e-14 off `tkf-core`'s own value.
+- **The Taylor branch of `expm1_ratio` divides by its constants** rather than
+  multiplying by their reciprocals, and associates left to right, because the
+  reference does. One sixth is not a binary fraction, and this branch is
+  reached exactly when the rates are close, which is where the exposure
+  numerator cancels five digits. Horner, or `* (1.0/6.0)`, measured six times
+  worse.
+
+Together those took the crate from 3.1e-9 to 5.9e-10 of summed scaled error
+against 60-digit arithmetic on the near-equal cases, against the reference's
+own 5.4e-10. On two of the six it is the more accurate of the two.
+
+`python/checks/near_equal_es_check.py` is the oracle: standard library only,
+no package imports, and it forms beta as the textbook quotient rather than the
+rearrangement, so it shares no algebra with what it judges. It reports that the
+committed `E[S]` vectors are themselves off by up to 3.0e-10, and that the
+error is not confined to small `|1 - kappa|`: `slow-delete-only` sits at 0.5
+and is off by 2.3e-10. Delete-heavy cases head the list whatever their rates,
+which points at gamma. CI runs it as a guard.
 
 `tkf-core` and `tkf-align` depend on nothing outside `core` and `std`'s
 float math, which is the discipline `machineboss/rust/fused-plan7` sets and

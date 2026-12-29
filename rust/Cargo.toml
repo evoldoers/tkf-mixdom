@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["tkf-core", "tkf-align", "tkf-wasm"]
+members = ["tkf-core", "tkf-align",
+    "tkf-train", "tkf-wasm"]
 
 [workspace.package]
 version = "0.1.1"
