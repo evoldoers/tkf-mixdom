@@ -20,6 +20,7 @@ accurately than TKF92 on three structure-based benchmarks.
 
 | | |
 |---|---|
+| **Demo** | [Run it in a browser](https://evoldoers.github.io/tkf-mixdom/): alignment, the substitution kernel and the progressive decoder, all computed in the page |
 | **Documentation** | [The TKF-MixDom White Paper](tex/), the technical reference for every model and algorithm here |
 | **Tutorials** | [`python/tutorials/`](python/tutorials/), two worked examples that run as they stand |
 | **Install** | `cd python && uv pip install -e '.[jax]'` |
