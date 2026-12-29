@@ -41,9 +41,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
+      # Pinned, not `latest`. On 2026-12-29 `latest` resolved to wasm-pack
+      # v0.9.1, from 2020, on one run out of six while every other run that
+      # day got v0.15.2. 0.9.1 predates Cargo's workspace inheritance, so it
+      # read `license.workspace = true` as a map where it wanted a string and
+      # refused to parse tkf-wasm's manifest. Nothing in the repository had
+      # changed. A floating version is a dependency on someone else's
+      # resolution working that minute.
       - uses: jetli/wasm-pack-action@v0.4.0
         with:
-          version: latest
+          version: v0.15.2
       - name: Build the module the page loads
         working-directory: rust/tkf-wasm
         run: wasm-pack build --target web --release --out-dir ../../web/pkg
