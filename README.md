@@ -172,19 +172,24 @@ prep ...` and as `python -m tkfmixdom.scripts.<name>`.
 
 ## Reproducing the published numbers
 
-The benchmark drivers, specifications and result files are not in this
-repository. They are 400 MB, nearly all of it a predicted sequence stored
-per benchmark entry, and ship as a release asset:
+The benchmark drivers, the figure and table scripts, the fitted parameters and
+the result files are not in this repository. They are developed alongside the
+manuscripts and ship as a release asset, which is a snapshot rather than a
+branch:
 
 ```bash
-gh release download <tag> --repo evoldoers/tkf-mixdom \
-   -p 'tkf-mixdom-experiments.tar.gz'
-tar -xzf tkf-mixdom-experiments.tar.gz -C python/
+gh release download results/mbe-paper1-2026-12-28 \
+   --repo evoldoers/tkf-mixdom -p 'mbe-paper1-reproduction.tar.gz'
+tar -xzf mbe-paper1-reproduction.tar.gz
 ```
 
-The library and its tests do not need it. Datasets are fetched by the
-scripts in the companion `bio-datasets` repository; none is committed
-here.
+1,127 files: `python/experiments/` with the drivers and their results,
+`python/params/` with the fitted parameters, and the MBE paper 1 manuscript
+source with its generated tables. `python/experiments/figs/paper_tables.py`
+and `figs/benchmark_stats.py` are what build the paper's tables.
+
+The library and its tests do not need any of it. Datasets are fetched by the
+scripts in the companion `bio-datasets` repository; none is committed here.
 
 ## Related
 
