@@ -173,29 +173,32 @@ prep ...` and as `python -m tkfmixdom.scripts.<name>`.
 ## Reproducing the published numbers
 
 The benchmark drivers, the figure and table scripts, the fitted parameters and
-the result files are not in this repository. They are developed alongside the
-manuscripts and ship as a release asset, which is a snapshot rather than a
-branch:
+the result files are in a repository of their own,
+[evoldoers/tkf-mixdom-paper](https://github.com/evoldoers/tkf-mixdom-paper),
+where they are developed directly and every result file the papers quote is
+committed:
 
 ```bash
-gh release download results/mbe-paper1-2026-12-28 \
-   --repo evoldoers/tkf-mixdom -p 'mbe-paper1-reproduction.tar.gz'
-tar -xzf mbe-paper1-reproduction.tar.gz
+git clone https://github.com/evoldoers/tkf-mixdom-paper.git
+python tkf-mixdom-paper/python/experiments/figs/paper_tables.py
 ```
-
-1,127 files: `python/experiments/` with the drivers and their results,
-`python/params/` with the fitted parameters, and the MBE paper 1 manuscript
-source with its generated tables. `python/experiments/figs/paper_tables.py`
-and `figs/benchmark_stats.py` are what build the paper's tables.
 
 The library and its tests do not need any of it. Datasets are fetched by the
 scripts in the companion `bio-datasets` repository; none is committed here.
 
 ## Related
 
-- [tkfdp.net](https://tkfdp.net) publishes this white paper and the
-  TKF-DP supplement. The `tkf-dp` repository pins this one as a submodule
-  for its code; since December 2026 it shares no LaTeX with it.
+- [evoldoers/tkf-mixdom-paper](https://github.com/evoldoers/tkf-mixdom-paper)
+  holds the experiments, the figure and table scripts, the fitted parameters
+  and the result files for the papers that use this library.
+- [evoldoers/tkf-dp](https://github.com/evoldoers/tkf-dp) is the companion
+  TKF-DP library, which depends on this one as an ordinary package, and
+  [evoldoers/tkf-dp-paper](https://github.com/evoldoers/tkf-dp-paper) holds its
+  experiments. `tkf-dp` pinned this repository as a git submodule until
+  December 2026, when the dependency became a package and the submodule went
+  away; the two share no LaTeX either.
+- [tkfdp.net](https://tkfdp.net) publishes this white paper and the TKF-DP
+  supplement.
 - [subby](https://github.com/ihh/subby) and
   [machineboss](https://github.com/ihh/machineboss) hold related work by
   the same authors: phylogenetic substitution models in JAX, and a
