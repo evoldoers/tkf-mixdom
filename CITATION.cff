@@ -28,7 +28,9 @@ url: "https://github.com/evoldoers/tkf-mixdom"
 version: 0.1.1
 date-released: "2026-12-29"
 # The concept DOI, which always resolves to the newest release. Version DOIs:
-# 10.5281/zenodo.25728508 is v0.1.0 and 10.5281/zenodo.25762470 is v0.1.1.
+# 10.5281/zenodo.25762470 is v0.1.1. The v0.1.0 record was deleted on
+# 2026-12-29 rather than have its title corrected, so 10.5281/zenodo.25728508
+# is a tombstone and is deliberately not named as a live version DOI.
 doi: 10.5281/zenodo.25728507
 keywords:
   - phylogenetics

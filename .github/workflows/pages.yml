@@ -1,0 +1,76 @@
+name: pages
+
+# Publishes web/ to GitHub Pages.
+#
+# The build step is not optional packaging. web/pkg/ is deliberately absent
+# from git: wasm-pack writes its own .gitignore holding `*` into the output
+# directory, and the repository's own .gitignore names it as well. A deploy
+# that copied only tracked files would serve a page that loads, fails inside
+# init(), and shows nothing wrong to a casual visitor. So the module is built
+# here, and the next step refuses to deploy without it.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'web/**'
+      - 'rust/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One deploy at a time, and never cancel one that is in flight: a half-finished
+# deploy is a broken site, which is worse than a stale one.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build the page and its module
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          version: latest
+      - name: Build the module the page loads
+        working-directory: rust/tkf-wasm
+        run: wasm-pack build --target web --release --out-dir ../../web/pkg
+      # The failure this guards against is silent in a browser, so it is made
+      # loud here instead.
+      - name: Refuse to deploy a page without its module
+        run: |
+          for f in web/pkg/tkf_wasm_bg.wasm web/pkg/tkf_wasm.js \
+                   web/index.html web/app.js web/style.css; do
+            test -f "$f" || { echo "missing $f" >&2; exit 1; }
+          done
+          head -c 4 web/pkg/tkf_wasm_bg.wasm | od -An -tx1 | tr -d ' \n' \
+            | grep -qx 0061736d || {
+            echo "web/pkg/tkf_wasm_bg.wasm is not a WebAssembly module" >&2
+            exit 1; }
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: web
+
+  deploy:
+    name: deploy
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
