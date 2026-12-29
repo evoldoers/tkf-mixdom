@@ -946,7 +946,7 @@ impl PosteriorSet {
         if n == 0 {
             return Err("there are no sequences to align".to_string());
         }
-        if bipartitions.len() % n != 0 {
+        if !bipartitions.len().is_multiple_of(n) {
             return Err(format!(
                 "the bipartitions hold {} values, which is not a whole number \
                  of rounds of {n}",
