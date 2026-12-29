@@ -8,7 +8,7 @@ exiting non-zero on any difference. That is what the test uses.
 
 The comparison is numeric, within each field's declared tolerance, which is
 the contract the vectors carry and the one the Rust tests read them under. It
-was a byte-exact comparison of the serialised JSON until 2026-12-28, which made
+was a byte-exact comparison of the serialized JSON until 2026-12-28, which made
 the check a test of the local JAX and NumPy build rather than of the numerics:
 CI runs jax 0.12 against a development machine's 0.4, and nine of the ten
 suites differed in their last digits, so the gate was red on an unchanged
@@ -70,8 +70,8 @@ TOLERANCES = {
     # to reach by a *different method* than the reference, which is why it is
     # looser than the closed forms. The reference takes exp(Qt) by Pade
     # scaling-and-squaring (`jax.scipy.linalg.expm`), which assumes nothing
-    # about Q. A port serving a tree wants the symmetric diagonalisation
-    # instead, because that pays for one factorisation and then serves every
+    # about Q. A port serving a tree wants the symmetric diagonalization
+    # instead, because that pays for one factorization and then serves every
     # branch length, so what this suite pins is the matrix and not the route
     # to it.
     #
@@ -949,7 +949,7 @@ def _gtr_models():
     import numpy as np
 
     def jc(a):
-        """Jukes-Cantor on `a` letters, normalised to unit mean rate.
+        """Jukes-Cantor on `a` letters, normalized to unit mean rate.
 
         Every off-diagonal entry of S equal makes the generator exactly
         c (1 pi^T - I) with c = a / (a - 1), so the spectrum is {0, -c
@@ -980,7 +980,7 @@ def _gtr_models():
          "eigensolver returns a rank-deficient basis here, and inverting it "
          "gave rows of exp(Qt) summing to 25 and entries of -8 in the "
          "sibling project before this was fixed. An implementation that "
-         "reaches exp(Qt) by diagonalising Q itself fails this case and "
+         "reaches exp(Qt) by diagonalizing Q itself fails this case and "
          "passes most of the others."),
         ("generic-a4", *generic(4, 20261229),
          "no structure in S, skewed pi"),
@@ -998,10 +998,12 @@ def _gtr_models():
             "lg08", np.asarray(S_lg, dtype=np.float64),
             np.asarray(pi_lg, dtype=np.float64),
             "the LG08 amino-acid model, in alphabetical order, as "
-            "`protein.lg_exchangeability` returns it. Not normalised to unit "
-            "mean rate: the published S is used as published, and the mean "
-            "rate is pinned below so a port can check its own normalisation "
-            "against it.",
+            "`protein.lg_exchangeability` returns it. Normalized to unit mean "
+            "rate, which was measured rather than assumed: the published S is "
+            "used exactly as published and its mean rate comes out at "
+            "1.0000008458360086, the residual being the rounding in the "
+            "published table and not a choice made here. That value is pinned "
+            "below, so a port can check its own arithmetic against it.",
         ))
     except Exception as exc:  # pragma: no cover - a missing optional model
         raise RuntimeError(

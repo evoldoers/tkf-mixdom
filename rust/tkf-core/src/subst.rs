@@ -1275,7 +1275,7 @@ mod tests {
     fn a_tiny_equilibrium_entry_costs_only_the_digits_it_should() {
         // `cond(U) = sqrt(pi_max / pi_min)` suggests a floor of
         // `eps / sqrt(pi_min)`, which would be 7e-15 at 1e-3 and 7e-9 at 1e-15.
-        // The tolerances below are the measured behaviour instead, and at four
+        // The tolerances below are the measured behavior instead, and at four
         // letters the predicted loss does not appear at all: the error sits at
         // rounding however small the floor gets, because `U` and `U^{-1}` share
         // the same `D^{1/2}` and most of the conditioning cancels inside the

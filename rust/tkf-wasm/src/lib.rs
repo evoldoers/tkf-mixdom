@@ -378,7 +378,7 @@ impl PairModel {
 /// The dense posterior over a pair of long sequences is large enough to be
 /// worth avoiding: two five-hundred-residue proteins through a five-state
 /// machine is ten megabytes. Almost all of it is near zero, so this is what a
-/// caller colouring an alignment should read.
+/// caller coloring an alignment should read.
 #[wasm_bindgen]
 pub struct SparsePosteriors {
     rows: Vec<u32>,
@@ -1058,7 +1058,7 @@ mod tests {
                     }
                 }
             }
-            // The equilibrium comes back normalised whatever went in.
+            // The equilibrium comes back normalized whatever went in.
             let eq = model.equilibrium();
             assert!((eq.iter().sum::<f64>() - 1.0).abs() < 1e-14);
         }

@@ -290,9 +290,9 @@ fn vector(v: &Value, key: &str) -> Vec<f64> {
 /// The substitution kernel, against the reference's Pade exponential.
 ///
 /// This is the one suite the two sides reach by different methods. The
-/// reference exponentiates the generator directly; this crate diagonalises its
+/// reference exponentiates the generator directly; this crate diagonalizes its
 /// symmetric similarity once and scales the eigenvalues, because a tree asks
-/// for the kernel at many branch lengths and the factorisation is what gets
+/// for the kernel at many branch lengths and the factorization is what gets
 /// reused. The suite pins the matrix, not the route, which is why its
 /// tolerance is 1e-12 rather than the 1e-13 of the closed forms.
 #[test]
@@ -352,7 +352,7 @@ fn the_substitution_kernel_matches() {
     println!("worst substitution-kernel gap: {worst:e} at {worst_at} (tolerance {tol:e})");
 }
 
-/// The generator this crate reassembles from its factorisation, against the
+/// The generator this crate reassembles from its factorization, against the
 /// one the reference builds from `S` and `pi` directly.
 #[test]
 fn the_substitution_generator_matches() {
@@ -393,7 +393,7 @@ fn the_substitution_generator_matches() {
 /// Eigen*vectors* are deliberately absent from the vectors and from this test.
 /// A degenerate eigenvalue has no unique eigenbasis, so an implementation can
 /// be exactly right and still disagree about them; what is checkable is the
-/// spectrum and what the factorisation reproduces, both of which are pinned.
+/// spectrum and what the factorization reproduces, both of which are pinned.
 #[test]
 fn the_substitution_spectrum_matches() {
     let suite = load("gtr_subst");

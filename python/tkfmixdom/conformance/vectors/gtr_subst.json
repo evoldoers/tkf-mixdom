@@ -4905,7 +4905,7 @@
     ]
    },
    "name": "jc69-a20",
-   "notes": "twenty letters: an eigenvalue of multiplicity 19. A general eigensolver returns a rank-deficient basis here, and inverting it gave rows of exp(Qt) summing to 25 and entries of -8 in the sibling project before this was fixed. An implementation that reaches exp(Qt) by diagonalising Q itself fails this case and passes most of the others."
+   "notes": "twenty letters: an eigenvalue of multiplicity 19. A general eigensolver returns a rank-deficient basis here, and inverting it gave rows of exp(Qt) summing to 25 and entries of -8 in the sibling project before this was fixed. An implementation that reaches exp(Qt) by diagonalizing Q itself fails this case and passes most of the others."
   },
   {
    "expected": {
@@ -14168,7 +14168,7 @@
     ]
    },
    "name": "lg08",
-   "notes": "the LG08 amino-acid model, in alphabetical order, as `protein.lg_exchangeability` returns it. Not normalised to unit mean rate: the published S is used as published, and the mean rate is pinned below so a port can check its own normalisation against it."
+   "notes": "the LG08 amino-acid model, in alphabetical order, as `protein.lg_exchangeability` returns it. Normalized to unit mean rate, which was measured rather than assumed: the published S is used exactly as published and its mean rate comes out at 1.0000008458360086, the residual being the rounding in the published table and not a choice made here. That value is pinned below, so a port can check its own arithmetic against it."
   },
   {
    "expected": {
