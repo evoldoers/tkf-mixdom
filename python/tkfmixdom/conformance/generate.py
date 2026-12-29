@@ -66,6 +66,29 @@ TOLERANCES = {
     # closed-form bound. The matrix products sum in a different order here
     # than in the reference's BLAS, which is what the last bits are for.
     "consistency": 1e-13,
+    # The substitution kernel is the one suite an implementation is expected
+    # to reach by a *different method* than the reference, which is why it is
+    # looser than the closed forms. The reference takes exp(Qt) by Pade
+    # scaling-and-squaring (`jax.scipy.linalg.expm`), which assumes nothing
+    # about Q. A port serving a tree wants the symmetric diagonalisation
+    # instead, because that pays for one factorisation and then serves every
+    # branch length, so what this suite pins is the matrix and not the route
+    # to it.
+    #
+    # The tolerance is set by the reference's own method, not by the port's.
+    # Measured worst gap across the suite: 5.013e-13, at jc69-a2 and t = 5.
+    # Checked against the exact Jukes-Cantor closed form, which neither method
+    # uses, the reference's Pade is off by 5.013e-13 at that point and the
+    # symmetric route by 1.1e-16, so the whole of the gap is the reference's.
+    # Scaling-and-squaring is weakest exactly there: exp(Qt) is approaching a
+    # singular matrix, one squaring is needed, and the Pade denominator is
+    # poorly conditioned on the way. A port that beats this tolerance has not
+    # done anything wrong.
+    #
+    # The generator and the mean rate are closed forms on both sides and hold
+    # to about 1e-16, but they are not given their own override: a suite with
+    # one tolerance is easier to reason about than one with three.
+    "gtr_subst": 1e-12,
 }
 
 # Per-field overrides, read by any implementation checking itself against
@@ -910,6 +933,145 @@ def suite_consistency():
     return cases
 
 
+# Times to evaluate the substitution kernel at, in expected substitutions per
+# site. 0.4 is the branch length the Pfam fits in `python/params/best/` were
+# trained at, and so the one a caller is most likely to pass; the rest bracket
+# it over nine orders of magnitude. The two ends are the cases that fail
+# differently from the middle: at t = 0 the kernel is the identity, and at
+# t = 100 every row has reached the equilibrium and the decaying eigenvalues
+# have underflowed, which is where an implementation that carries a positive
+# stationary eigenvalue goes visibly wrong.
+GTR_TIMES = [0.0, 1e-6, 0.01, 0.1, 0.4, 1.0, 5.0, 100.0]
+
+
+def _gtr_models():
+    """The (name, S, pi, notes) the substitution suite runs at every time."""
+    import numpy as np
+
+    def jc(a):
+        """Jukes-Cantor on `a` letters, normalised to unit mean rate.
+
+        Every off-diagonal entry of S equal makes the generator exactly
+        c (1 pi^T - I) with c = a / (a - 1), so the spectrum is {0, -c
+        repeated a - 1 times}. That degeneracy is the reason these cases are
+        here, and it is structural: no choice of frequencies avoids it.
+        """
+        c = a / (a - 1.0)
+        S = np.full((a, a), c)
+        np.fill_diagonal(S, 0.0)
+        return S, np.full(a, 1.0 / a)
+
+    def generic(a, seed):
+        """A symmetric S with no structure and a skewed pi."""
+        rng = np.random.default_rng(seed)
+        S = rng.uniform(0.05, 1.05, size=(a, a))
+        S = np.tril(S, -1)
+        S = S + S.T
+        pi = rng.uniform(0.02, 1.02, size=a)
+        return S, pi / pi.sum()
+
+    models = [
+        ("jc69-a2", *jc(2),
+         "two letters, the smallest degenerate spectrum"),
+        ("jc69-a4", *jc(4),
+         "four letters: the DNA case, spectrum {0, -4/3 three times}"),
+        ("jc69-a20", *jc(20),
+         "twenty letters: an eigenvalue of multiplicity 19. A general "
+         "eigensolver returns a rank-deficient basis here, and inverting it "
+         "gave rows of exp(Qt) summing to 25 and entries of -8 in the "
+         "sibling project before this was fixed. An implementation that "
+         "reaches exp(Qt) by diagonalising Q itself fails this case and "
+         "passes most of the others."),
+        ("generic-a4", *generic(4, 20261229),
+         "no structure in S, skewed pi"),
+        ("generic-a20", *generic(20, 20261230),
+         "no structure in S, skewed pi, protein-sized"),
+    ]
+
+    # The amino-acid model the library actually ships and the Pfam fits hold
+    # fixed. Its exchangeability is exactly symmetric and its frequencies run
+    # from 0.0121 to 0.0991, so the similarity's condition number is 2.87.
+    try:
+        from tkfmixdom.jax.core.protein import lg_exchangeability
+        S_lg, pi_lg = lg_exchangeability()
+        models.append((
+            "lg08", np.asarray(S_lg, dtype=np.float64),
+            np.asarray(pi_lg, dtype=np.float64),
+            "the LG08 amino-acid model, in alphabetical order, as "
+            "`protein.lg_exchangeability` returns it. Not normalised to unit "
+            "mean rate: the published S is used as published, and the mean "
+            "rate is pinned below so a port can check its own normalisation "
+            "against it.",
+        ))
+    except Exception as exc:  # pragma: no cover - a missing optional model
+        raise RuntimeError(
+            "the LG08 exchangeability is part of this suite and could not be "
+            f"loaded: {exc}"
+        ) from exc
+
+    # One deliberately ill-conditioned case. pi_min = 1e-3 puts the
+    # similarity's condition number near 32, which costs about one digit of
+    # sixteen; that is inside this suite's tolerance and is the point. A
+    # smaller floor would need the tolerance loosened for every case, so the
+    # steeper degradation is pinned where it belongs, in the port's own unit
+    # tests against its own general exponential.
+    S_sk, _ = generic(4, 20261231)
+    pi_sk = np.array([1e-3, 0.333, 0.333, 0.333])
+    models.append((
+        "skewed-pi-a4", S_sk, pi_sk / pi_sk.sum(),
+        "pi_min = 1e-3, so sqrt(pi_max / pi_min) is about 32 and the "
+        "symmetric route loses roughly one digit of sixteen",
+    ))
+
+    return models
+
+
+def suite_gtr_subst():
+    import numpy as np
+    from tkfmixdom.jax.core.ctmc import build_Q_from_S_pi, transition_matrix
+
+    cases = []
+    for name, S, pi, notes in _gtr_models():
+        S = np.asarray(S, dtype=np.float64)
+        pi = np.asarray(pi, dtype=np.float64)
+        Q = np.asarray(build_Q_from_S_pi(S, pi), dtype=np.float64)
+
+        # The spectrum, which is a property of Q and not of any route to it.
+        # Taken from the symmetric similarity rather than from Q directly,
+        # because that is where it is real by construction: D^{1/2} Q D^{-1/2}
+        # is symmetric when S is, so LAPACK's symmetric driver applies and
+        # returns the eigenvalues ascending. This is the one field here the
+        # JAX reference does not itself compute, the reference having no
+        # eigendecomposition at all; it comes from `numpy.linalg.eigvalsh`,
+        # which is an independent implementation of a uniquely defined
+        # quantity. Eigen*vectors* are deliberately not pinned: a degenerate
+        # eigenvalue has no unique basis, so an implementation can be exactly
+        # right and still disagree about them.
+        sq = np.sqrt(pi)
+        Q_sym = Q * (sq[:, None] / sq[None, :])
+        Q_sym = 0.5 * (Q_sym + Q_sym.T)
+        eigenvalues = np.linalg.eigvalsh(Q_sym)
+
+        cases.append({
+            "name": name,
+            "inputs": {
+                "exchangeability": _tolist(S),
+                "equilibrium": _tolist(pi),
+                "times": list(GTR_TIMES),
+            },
+            "expected": {
+                "generator": _tolist(Q),
+                "eigenvalues": _tolist(eigenvalues),
+                "mean_rate": float(-(pi * np.diag(Q)).sum() / pi.sum()),
+                "transition": [
+                    _tolist(transition_matrix(Q, t)) for t in GTR_TIMES
+                ],
+            },
+            "notes": notes,
+        })
+    return cases
+
+
 SUITES = {
     "bdi_primitives": suite_bdi_primitives,
     "tkf91_trans": suite_tkf91_trans,
@@ -921,6 +1083,7 @@ SUITES = {
     "pair_hmm_viterbi": suite_pair_hmm_viterbi,
     "mea": suite_mea,
     "consistency": suite_consistency,
+    "gtr_subst": suite_gtr_subst,
 }
 
 

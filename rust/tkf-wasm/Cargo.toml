@@ -1,0 +1,27 @@
+[package]
+name = "tkf-wasm"
+description = "The TKF models in a browser: a WebAssembly surface over tkf-core and tkf-align"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+# A cdylib is what emits a `.wasm`; without it the wasm32 build produces an
+# `.rlib` and no loadable module at all, which is what this crate exists to
+# fix. The rlib is kept alongside so `cargo test` can run the tests below on
+# the host, where there is no JavaScript.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# wasm-bindgen is the workspace's only dependency, and it is confined to this
+# crate on purpose. tkf-core and tkf-align stay dependency-free, so they remain
+# usable from a plain `cargo build --target wasm32-unknown-unknown`, from
+# ctypes, and from a native binary, with nothing of the browser in them.
+[dependencies]
+wasm-bindgen = "0.2"
+tkf-core = { path = "../tkf-core" }
+tkf-align = { path = "../tkf-align" }
+
+[dev-dependencies]
+serde_json = "1"

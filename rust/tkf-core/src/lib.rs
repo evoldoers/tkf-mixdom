@@ -1,4 +1,12 @@
-//! TKF91 and TKF92 transition matrices, and the BDI primitives they rest on.
+//! The primitives the TKF models are assembled from: TKF91 and TKF92
+//! transition matrices with the BDI quantities underneath them, and the GTR
+//! substitution model with its transition kernel.
+//!
+//! The two halves are independent and meet only in the caller. An alignment
+//! needs both, because a pair HMM scores an indel history with one and a
+//! residue with the other, and [`tkf-align`](https://docs.rs/tkf-align) takes
+//! them as separate arguments for that reason. The substitution model lives in
+//! [`subst`]; everything else here is the indel process.
 //!
 //! The reference implementation is the JAX one in `python/tkfmixdom`. This
 //! crate is checked against it through the conformance vectors in
@@ -26,6 +34,114 @@
 //! which an approximation is substituted. See `docs/equal-rates.md`.
 
 #![forbid(unsafe_code)]
+
+pub mod subst;
+
+pub use subst::{expm, jc69, lg08, symmetric_eigen, GtrFactor, AMINO_ACIDS};
+
+/// Everything this crate refuses to do.
+///
+/// The indel half is total and reaches none of these: a transition matrix
+/// exists for every pair of rates and every time, which is why the functions
+/// below return their matrices rather than a result. The substitution half is
+/// not, because a matrix the caller supplies can fail to be the thing it is
+/// supposed to be, and because the symmetric diagonalization is defined only
+/// for a reversible model.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Error {
+    /// An array was not the length its companions imply.
+    Shape {
+        /// Which array.
+        what: &'static str,
+        /// The length implied by the rest.
+        want: usize,
+        /// The length given.
+        got: usize,
+    },
+    /// Something was empty that cannot be.
+    Empty(&'static str),
+    /// The exchangeability matrix disagrees with its own transpose.
+    ///
+    /// Reported rather than averaged away: see the module documentation of
+    /// [`subst`] for why symmetrizing silently is a change of model.
+    NotSymmetric {
+        /// The row of the first disagreeing pair, scanning the upper triangle.
+        row: usize,
+        /// Its column.
+        col: usize,
+        /// The entry above the diagonal.
+        upper: f64,
+        /// The entry below it.
+        lower: f64,
+    },
+    /// A negative entry in the exchangeability matrix.
+    ///
+    /// A negative substitution rate makes `Q` something other than a
+    /// generator, so the chain it would describe does not exist. Reported for
+    /// the reason [`subst`] gives: the eigenvalue clamp would otherwise delete
+    /// the positive eigenvalue that says so and return a plausible-looking
+    /// kernel with a negative entry in it.
+    NegativeRate {
+        /// The row of the offending entry.
+        row: usize,
+        /// Its column.
+        col: usize,
+        /// Its value.
+        value: f64,
+    },
+    /// An equilibrium frequency that is not strictly positive and finite.
+    ///
+    /// Reported rather than floored, for the reason [`subst`] gives: a floor
+    /// applied to the similarity but not to the generator returns a finite
+    /// wrong answer in place of a loud failure.
+    Frequency {
+        /// Which entry.
+        index: usize,
+        /// Its value.
+        value: f64,
+    },
+    /// A matrix that should have been factorable was not.
+    ///
+    /// Reachable in principle from [`expm`], whose Pade denominator is
+    /// provably well conditioned inside the scaling threshold, so in practice
+    /// this reports an input that was already not finite.
+    Singular,
+}
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Shape { what, want, got } => {
+                write!(f, "{what} should hold {want} values, not {got}")
+            }
+            Self::Empty(what) => write!(f, "{what} is not allowed"),
+            Self::NotSymmetric {
+                row,
+                col,
+                upper,
+                lower,
+            } => write!(
+                f,
+                "the exchangeability matrix is not symmetric: entry {row},{col} is \
+                 {upper} and {col},{row} is {lower}"
+            ),
+            Self::NegativeRate { row, col, value } => write!(
+                f,
+                "the exchangeability matrix has a negative rate: entry \
+                 {row},{col} is {value}"
+            ),
+            Self::Frequency { index, value } => write!(
+                f,
+                "equilibrium frequency {index} is {value}, which is not a strictly \
+                 positive finite number"
+            ),
+            Self::Singular => write!(f, "the matrix could not be factored"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
 
 /// Pair HMM states, in the order the matrices use.
 pub const S: usize = 0;

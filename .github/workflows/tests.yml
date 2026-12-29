@@ -86,7 +86,7 @@ jobs:
         timeout-minutes: 90
 
   rust:
-    name: rust (tkf-core, tkf-align, conformance and wasm32)
+    name: rust (three crates, conformance, and a loadable wasm module)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -108,15 +108,48 @@ jobs:
       # without the reference's dependencies.
       - name: Tests, conformance vectors included
         run: cargo test --all
-      # Compiles for the browser's target. It does NOT yet produce a module a
-      # browser can load: neither crate declares a `[lib] crate-type`, so this
-      # emits rlib files and no .wasm. That is deliberate for now, since both
-      # are libraries, and the thin cdylib crate that will produce the module
-      # is the next piece of work on the Rust side. Until it
-      # exists, read this step as "the code holds no assumption the wasm32
-      # target breaks", which is what it checks, and not as a loadable artifact.
+      # Compiles for the browser's target. On its own this proves only that
+      # the code holds no assumption the wasm32 target breaks: tkf-core and
+      # tkf-align declare no `[lib] crate-type`, so for them this emits rlib
+      # files and no .wasm. The module itself comes from the next three steps.
       - name: Compiles for the browser's target
         run: cargo build --all --target wasm32-unknown-unknown --release
+
+      - uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          version: latest
+      # The step the earlier one was standing in for until 2026-12-29. This
+      # one emits a real module, which is what tkf-wasm's cdylib is for.
+      - name: Builds a loadable module
+        working-directory: rust/tkf-wasm
+        run: wasm-pack build --target nodejs --release --out-dir pkg-node
+      # And fails if it is not a module: a build can succeed and still leave
+      # nothing a loader can open, which is the failure this whole crate
+      # exists to make impossible.
+      - name: The module is a module
+        working-directory: rust/tkf-wasm
+        run: |
+          test -f pkg-node/tkf_wasm_bg.wasm || {
+            echo "wasm-pack reported success and produced no .wasm" >&2; exit 1; }
+          test -f pkg-node/tkf_wasm.d.ts || {
+            echo "no TypeScript declarations were generated" >&2; exit 1; }
+          # Byte for byte, with the spacing squeezed out: BSD od pads with two
+          # spaces where GNU od uses one, so a pattern with spaces in it
+          # passes on the runner and fails on a developer's Mac.
+          magic=$(head -c 4 pkg-node/tkf_wasm_bg.wasm | od -An -tx1 | tr -d ' \n')
+          test "$magic" = "0061736d" || {
+            echo "the .wasm starts with $magic, not the WebAssembly magic number" >&2
+            exit 1; }
+          echo "module is $(wc -c < pkg-node/tkf_wasm_bg.wasm) bytes"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      # What cargo test cannot reach: the generated glue. JsError cannot be
+      # built off wasm32, so every rejection path in tkf-wasm is reachable
+      # from JavaScript and nowhere else.
+      - name: The JavaScript boundary holds
+        working-directory: rust/tkf-wasm
+        run: node tests/node.mjs
 
   lint:
     name: metadata and hygiene

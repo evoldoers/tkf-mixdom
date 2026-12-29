@@ -23,10 +23,14 @@
 //!
 //! # What is not here yet
 //!
-//! Viterbi, maximum-expected-accuracy decoding, the consistency transform,
-//! progressive alignment, and the checkpointed memory policy that would keep a
-//! long pair inside a browser's heap. The layout is chosen so the last of
-//! those is a change of offset policy in `Slab` and nothing else.
+//! The checkpointed memory policy that would keep a long pair inside a
+//! browser's heap. The layout is chosen so that is a change of offset policy
+//! in `Slab` and nothing else.
+//!
+//! This paragraph listed Viterbi, maximum-expected-accuracy decoding, the
+//! consistency transform and progressive alignment until 2026-12-29, by which
+//! time all four had been here for a day and were exported a dozen lines
+//! below. The memory policy is the only one left.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

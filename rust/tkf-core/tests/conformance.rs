@@ -261,3 +261,312 @@ fn the_equal_rate_cases_are_exercised() {
     assert!(exact >= 3, "only {exact} cases at lambda == mu");
     assert!(near >= 1, "no case near but not at lambda == mu");
 }
+
+// ------------------------------------------------------- substitution --
+
+/// A flat row-major matrix from a nested JSON array of any size.
+fn flat(v: &Value, key: &str) -> Vec<f64> {
+    let rows = v[key]
+        .as_array()
+        .unwrap_or_else(|| panic!("field {key:?} is not an array"));
+    let mut out = Vec::new();
+    for row in rows {
+        for cell in row.as_array().expect("not a row") {
+            out.push(cell.as_f64().expect("not a number"));
+        }
+    }
+    out
+}
+
+fn vector(v: &Value, key: &str) -> Vec<f64> {
+    v[key]
+        .as_array()
+        .unwrap_or_else(|| panic!("field {key:?} is not an array"))
+        .iter()
+        .map(|c| c.as_f64().expect("not a number"))
+        .collect()
+}
+
+/// The substitution kernel, against the reference's Pade exponential.
+///
+/// This is the one suite the two sides reach by different methods. The
+/// reference exponentiates the generator directly; this crate diagonalises its
+/// symmetric similarity once and scales the eigenvalues, because a tree asks
+/// for the kernel at many branch lengths and the factorisation is what gets
+/// reused. The suite pins the matrix, not the route, which is why its
+/// tolerance is 1e-12 rather than the 1e-13 of the closed forms.
+#[test]
+fn the_substitution_kernel_matches() {
+    let suite = load("gtr_subst");
+    let tol = field_tolerance(&suite, "transition");
+    let mut worst = 0.0f64;
+    let mut worst_at = String::new();
+
+    for case in cases(&suite) {
+        let (inp, exp) = (&case["inputs"], &case["expected"]);
+        let name = case["name"].as_str().unwrap();
+        let s = flat(inp, "exchangeability");
+        let pi = vector(inp, "equilibrium");
+        let times = vector(inp, "times");
+        let a = pi.len();
+
+        let factor = GtrFactor::new(&s, &pi)
+            .unwrap_or_else(|e| panic!("{name}: the reference's own model was refused: {e}"));
+        assert_eq!(factor.len(), a);
+
+        let want_trans = exp["transition"].as_array().expect("no transition list");
+        assert_eq!(
+            want_trans.len(),
+            times.len(),
+            "{name}: one kernel per time, or the case is malformed"
+        );
+
+        for (ti, &t) in times.iter().enumerate() {
+            let got = factor.transition(t);
+            let mut want = Vec::with_capacity(a * a);
+            for row in want_trans[ti].as_array().expect("not a matrix") {
+                for cell in row.as_array().expect("not a row") {
+                    want.push(cell.as_f64().expect("not a number"));
+                }
+            }
+            assert_eq!(got.len(), want.len(), "{name} at t = {t}: wrong shape");
+            for (k, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                let gap = (g - w).abs();
+                if gap > worst {
+                    worst = gap;
+                    worst_at = format!("{name} at t = {t}, entry {}/{}", k / a, k % a);
+                }
+                close(
+                    g,
+                    w,
+                    tol,
+                    &format!("{name} at t = {t}: entry {}/{}", k / a, k % a),
+                );
+            }
+        }
+    }
+
+    // Printed so the README's measured worst case can be checked rather than
+    // trusted, and so a regression that stays inside the tolerance is still
+    // visible to anyone reading the output of `cargo test -- --nocapture`.
+    println!("worst substitution-kernel gap: {worst:e} at {worst_at} (tolerance {tol:e})");
+}
+
+/// The generator this crate reassembles from its factorisation, against the
+/// one the reference builds from `S` and `pi` directly.
+#[test]
+fn the_substitution_generator_matches() {
+    let suite = load("gtr_subst");
+    let tol = field_tolerance(&suite, "generator");
+    for case in cases(&suite) {
+        let (inp, exp) = (&case["inputs"], &case["expected"]);
+        let name = case["name"].as_str().unwrap();
+        let s = flat(inp, "exchangeability");
+        let pi = vector(inp, "equilibrium");
+        let a = pi.len();
+
+        let factor = GtrFactor::new(&s, &pi).unwrap();
+        let got = factor.generator();
+        let want = flat(exp, "generator");
+        for (k, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            close(
+                g,
+                w,
+                tol,
+                &format!("{name}: generator entry {}/{}", k / a, k % a),
+            );
+        }
+
+        close(
+            factor.mean_rate(&pi),
+            f(exp, "mean_rate"),
+            tol,
+            &format!("{name}: mean rate"),
+        );
+    }
+}
+
+/// The spectrum, which is a property of the generator and not of any route to
+/// it, so it must agree to the closed-form bound rather than the suite's
+/// cross-method one.
+///
+/// Eigen*vectors* are deliberately absent from the vectors and from this test.
+/// A degenerate eigenvalue has no unique eigenbasis, so an implementation can
+/// be exactly right and still disagree about them; what is checkable is the
+/// spectrum and what the factorisation reproduces, both of which are pinned.
+#[test]
+fn the_substitution_spectrum_matches() {
+    let suite = load("gtr_subst");
+    let tol = field_tolerance(&suite, "eigenvalues");
+    for case in cases(&suite) {
+        let (inp, exp) = (&case["inputs"], &case["expected"]);
+        let name = case["name"].as_str().unwrap();
+        let s = flat(inp, "exchangeability");
+        let pi = vector(inp, "equilibrium");
+
+        let factor = GtrFactor::new(&s, &pi).unwrap();
+        let got = factor.eigenvalues();
+        let want = vector(exp, "eigenvalues");
+        assert_eq!(got.len(), want.len(), "{name}: wrong number of eigenvalues");
+        for (j, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            close(g, w, tol, &format!("{name}: eigenvalue {j}"));
+        }
+
+        // The stationary eigenvalue is exactly zero here and only
+        // approximately zero in the reference, the reference having no reason
+        // to restore it. Both are inside the tolerance above; this pins the
+        // stronger property, which is what keeps `exp(xi t)` from growing.
+        assert_eq!(
+            got[got.len() - 1],
+            0.0,
+            "{name}: the stationary eigenvalue is not exactly zero"
+        );
+    }
+}
+
+/// The degenerate cases are in the suite and really are degenerate.
+///
+/// Without this a future edit could drop the Jukes-Cantor models, or
+/// renormalise them into something non-degenerate, and every test above would
+/// still pass while the case that motivated the whole module went unchecked.
+#[test]
+fn the_degenerate_substitution_cases_are_exercised() {
+    let suite = load("gtr_subst");
+    let mut seen = 0;
+    for case in cases(&suite) {
+        let name = case["name"].as_str().unwrap();
+        if !name.starts_with("jc69") {
+            continue;
+        }
+        seen += 1;
+        let xi = vector(&case["expected"], "eigenvalues");
+        let a = xi.len();
+        assert!(a >= 2, "{name}: too small to be degenerate");
+        // Every eigenvalue but the stationary one is the same value, which is
+        // what "degenerate" means here.
+        for j in 1..(a - 1) {
+            assert!(
+                (xi[j] - xi[0]).abs() < 1e-12,
+                "{name}: eigenvalue {j} is {} against {}, so the spectrum is \
+                 not degenerate and this case no longer tests what it is for",
+                xi[j],
+                xi[0]
+            );
+        }
+        assert!(
+            xi[a - 1].abs() < 1e-12,
+            "{name}: the stationary eigenvalue is {}",
+            xi[a - 1]
+        );
+    }
+    assert!(
+        seen >= 3,
+        "only {seen} Jukes-Cantor cases in the suite; the degenerate spectrum \
+         at 2, 4 and 20 letters is the case this module exists for"
+    );
+}
+
+/// The real amino-acid model is in the suite.
+///
+/// LG08 is what the Pfam fits in `python/params/best/` hold fixed, so a port
+/// that passes the synthetic cases and fails this one passes nothing that
+/// matters.
+#[test]
+fn the_shipped_amino_acid_model_is_exercised() {
+    let suite = load("gtr_subst");
+    let lg = cases(&suite)
+        .iter()
+        .find(|c| c["name"] == "lg08")
+        .expect("the LG08 case is missing from the substitution suite");
+    let pi = vector(&lg["inputs"], "equilibrium");
+    assert_eq!(pi.len(), 20, "LG08 is a twenty-letter model");
+    let s = flat(&lg["inputs"], "exchangeability");
+    // Exactly symmetric, which is what this crate requires: a port that
+    // averages instead would hide a reference that had stopped being so.
+    for i in 0..20 {
+        for j in 0..20 {
+            assert_eq!(
+                s[i * 20 + j],
+                s[j * 20 + i],
+                "LG08 entry {i},{j} is not exactly symmetric in the vectors"
+            );
+        }
+    }
+}
+
+/// The LG08 matrix this crate embeds, against the reference's own copy.
+///
+/// Embedded so a caller in a browser needs no model file, which means there
+/// are now two copies of 210 numbers in the project, and this is what stops
+/// them drifting.
+///
+/// The comparison is to one unit in the last place, not to zero, and the
+/// reason is the reader rather than either copy. **`serde_json`'s float parse
+/// is not correctly rounded**: it reads the text `0.022950977049022946`, which
+/// is what the vectors hold for LG08's eleventh frequency, as the double whose
+/// bits are `3f978075ff58e222`, while Rust's own literal parser gives
+/// `3f978075ff58e223`. One ULP, measured, and it is a property of the JSON
+/// reader that no test reading these vectors can do better than. It sets a
+/// floor under every conformance test in this crate, far below the 1e-13 the
+/// suites ask for and visible only to an exact comparison like this one.
+///
+/// A ULP is still a tight bound for what this test is for. Both sides are
+/// transcriptions of the same published table, so a real error here is a
+/// changed *digit*, which is eleven orders of magnitude larger.
+#[test]
+fn the_embedded_lg08_matrix_is_the_reference_one() {
+    let suite = load("gtr_subst");
+    let lg = cases(&suite)
+        .iter()
+        .find(|c| c["name"] == "lg08")
+        .expect("the LG08 case is missing from the substitution suite");
+    let want_s = flat(&lg["inputs"], "exchangeability");
+    let want_pi = vector(&lg["inputs"], "equilibrium");
+
+    let (s, pi) = lg08();
+    assert_eq!(s.len(), want_s.len());
+    assert_eq!(pi.len(), want_pi.len());
+    assert_eq!(AMINO_ACIDS.len(), 20);
+
+    // One ULP, for the reason above. Expressed relative to the value, since
+    // these span two orders of magnitude.
+    let within_one_ulp =
+        |g: f64, w: f64| (g - w).abs() <= f64::EPSILON * w.abs().max(f64::MIN_POSITIVE);
+    for (k, (&g, &w)) in s.iter().zip(&want_s).enumerate() {
+        assert!(
+            within_one_ulp(g, w),
+            "LG08 exchangeability entry {}/{} is {g} here and {w} in the \
+             reference, off by {:e}: the embedded copy has drifted",
+            k / 20,
+            k % 20,
+            (g - w).abs()
+        );
+    }
+    for (k, (&g, &w)) in pi.iter().zip(&want_pi).enumerate() {
+        assert!(
+            within_one_ulp(g, w),
+            "LG08 frequency {k} is {g} here and {w} in the reference, off by {:e}",
+            (g - w).abs()
+        );
+    }
+
+    // And it really is the model it claims to be: usable, reversible, and
+    // already at unit mean rate, so a caller's `t` is in expected
+    // substitutions with no rescaling. The residual is the published table's
+    // own rounding, and pinning it is what would catch a transcription error
+    // that happened to preserve symmetry.
+    let factor = GtrFactor::new(&s, &pi).expect("the embedded LG08 model is not usable");
+    let rate = factor.mean_rate(&pi);
+    assert!(
+        (rate - 1.0).abs() < 1e-5,
+        "LG08's mean rate is {rate}, not one: the published matrix is scaled \
+         to one expected substitution per site, so this is a transcription \
+         error or a change of model"
+    );
+    assert!(
+        (rate - 1.000_000_845_836_008_3).abs() < 1e-12,
+        "LG08's mean rate is {rate}, where the published table's rounding \
+         gives 1.0000008458360083. The matrix has changed, or it has been \
+         renormalised, which the documentation says it is not."
+    );
+}

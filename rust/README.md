@@ -6,33 +6,67 @@ the reference rather than against itself.
 
 ```bash
 cd rust
-cargo test                                      # unit tests and conformance
-cargo build --target wasm32-unknown-unknown --release
+cargo test --all                                # unit tests and conformance
+cargo clippy --all-targets -- -D warnings
+cargo build --all --target wasm32-unknown-unknown --release
+
+# The loadable module, and the boundary tests that need it
+cd tkf-wasm
+wasm-pack build --target web --release                      # for a page
+wasm-pack build --target nodejs --release --out-dir pkg-node
+node tests/node.mjs
 ```
 
 ## What exists
 
 | Crate | What it holds | State |
 |---|---|---|
-| `tkf-core` | BDI primitives, TKF91 and TKF92 transition matrices | done, conformant |
+| `tkf-core` | BDI primitives, TKF91 and TKF92 transition matrices, the GTR substitution model | done, conformant |
 | `tkf-align` | emissions, banded forward-backward, posteriors, Viterbi, MEA, consistency | all four decoders done and conformant; the memory policy is still unchecked |
+| `tkf-wasm` | the WebAssembly surface over the two above | done; emits a 153 KB module with generated TypeScript |
 | `tkf-train` | sufficient statistics and M-steps | not started |
 | `tkf-gpu` | `wgpu` backend, native and WebGPU from one shader set | not started |
 | `tkf-cli` | the `tkf` command | not started |
 
-Both crates compile for `wasm32-unknown-unknown` today and depend on
-nothing outside `core` and `std`'s float math, which is the discipline
-`machineboss/rust/fused-plan7` sets and the reason the wasm build does not
-need a shim. `serde_json` is a dev-dependency only, for reading the
-vectors.
+`tkf-core` and `tkf-align` depend on nothing outside `core` and `std`'s
+float math, which is the discipline `machineboss/rust/fused-plan7` sets and
+the reason the wasm build needs no shim. `serde_json` is a dev-dependency
+only, for reading the vectors.
 
-Compiling for that target is not the same as producing a module a browser
-can load. Neither crate declares a `[lib] crate-type`, so the wasm32 build
-emits `libtkf_core.rlib` and `libtkf_align.rlib` and no `.wasm`. That is
-deliberate while both are libraries; the thin `cdylib` crate that produces
-the module is the next piece of work. Read the CI
-step as checking that the code holds no assumption the wasm32 target
-breaks, which is what it does.
+Compiling for `wasm32-unknown-unknown` is not the same as producing a module
+a browser can load, and for a long time this workspace did only the first.
+Neither library declares a `[lib] crate-type`, so the wasm32 build emits
+`libtkf_core.rlib` and `libtkf_align.rlib` and no `.wasm` at all; read the
+`cargo build --target wasm32` step in CI as checking that the code holds no
+assumption that target breaks, which is all it ever did.
+
+**`tkf-wasm` is what emits the module.** It declares `cdylib`, so
+`wasm-pack build` writes a 153 KB `.wasm` with a JavaScript loader and
+generated TypeScript declarations. It is also where `wasm-bindgen` lives,
+and the only place: the two libraries stay dependency-free and know nothing
+of a browser, so they remain usable from a native binary, from Python
+through ctypes, and from a plain `cargo build`. Everything in `tkf-wasm` is
+conversion between their Rust types and what JavaScript can hold; no
+algorithm is implemented there.
+
+That crate is in two layers for a reason worth knowing before editing it.
+**`JsError::new` panics on a non-wasm target**, so a function that builds one
+cannot be reached by `cargo test` on the host. Every fallible operation is
+therefore a plain Rust function returning `Result<T, String>`, with a
+one-line `#[wasm_bindgen]` wrapper that converts. The host tests exercise the
+rejections through the inner layer; `tests/node.mjs` exercises the generated
+glue against a real built module, which is the only way to check that a
+rejection arrives in JavaScript as a thrown exception and that a
+`Float64Array` comes back the length it should.
+
+One thing in `tkf-wasm` is deliberately not faithful to the reference, and is
+called out rather than approximated: **iterative refinement needs its
+bipartitions supplied by the caller**. The reference draws them from a seeded
+NumPy generator, and reproducing that stream from Rust would mean
+reimplementing the generator rather than the algorithm under test.
+`progressiveMea` therefore performs the progressive pass alone, which is
+exact and needs no randomness, and `refine` takes the bipartitions as an
+argument.
 
 `tkf-align` is one level up in generality from `tkf-core`, deliberately.
 `tkf-core` deals in `[[f64; 5]; 5]`, because TKF91 and TKF92 have exactly

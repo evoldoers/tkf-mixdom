@@ -1,6 +1,6 @@
 [package]
 name = "tkf-core"
-description = "TKF91 and TKF92 transition matrices and BDI primitives"
+description = "TKF91 and TKF92 transition matrices, BDI primitives, and the GTR substitution model"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
