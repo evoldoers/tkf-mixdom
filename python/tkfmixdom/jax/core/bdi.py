@@ -2,25 +2,24 @@
 
 Mirrors subst.py for the indel component of Rate EM.
 
-β and γ are continuous through λ=μ by construction and take no branch
-there; see `tkf_beta`. E[S] and the score derivatives still resolve their
-0/0 at λ=μ by an L'Hôpital limit, switched in by EQUAL_RATE_THRESHOLD
-below (see lhopital-limits.tex for those derivations).
+β, γ and the score derivatives are continuous through λ=μ by construction
+and take no branch there; see `tkf_beta` and `_score_derivatives_general`.
+E[S] still resolves its 0/0 at λ=μ by an L'Hôpital limit, switched in by
+ES_LHOPITAL_THRESHOLD (see lhopital-limits.tex for that derivation).
 """
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-# Threshold for switching to L'Hôpital limit formulas in the score
-# derivatives. β and γ no longer use it: they took the limit formula
-# throughout |1 - κ| < threshold, which returned the limit rather than the
-# value at the κ given and was wrong by 6.6e-7 at κ = 0.99998, and they are
-# now branch-free (see `tkf_beta`). Inside this window `score_derivatives`
-# keeps an O(|1-κ|) relative error, at most 1e-4, against the exact
-# derivative; that is four orders of magnitude smaller than the
-# inconsistency it replaced, where the value path's β did not depend on λ
-# at all and so implied dβ/dλ = 0 against the score path's 19.66.
+# Nothing switches on this any more. β and γ stopped using it first: they
+# took the limit formula throughout |1 - κ| < threshold, which returned the
+# limit rather than the value at the κ given and was wrong by 6.6e-7 at
+# κ = 0.99998. `score_derivatives` followed on 2026-12-29, its β terms
+# rewritten so the 1/ε poles cancel symbolically; inside this window it had
+# kept an O(|1-κ|) relative error of up to 1e-4 against the exact derivative.
+# The constant stays because `params.py` and four test modules import it, and
+# because the tests use it to place cases either side of the old boundary.
 EQUAL_RATE_THRESHOLD = 1e-4
 
 # Threshold for switching E[S] computation from direct division
@@ -153,6 +152,38 @@ def _expm1_ratio(x):
         jnp.expm1(x) / jnp.where(jnp.abs(x) < 1e-30, 1.0, x))
 
 
+# 1/(k+2)! for k = 0..11, the series coefficients of `_expm1_ratio2`.
+# Twelve terms hold it to 1e-23 relative at |x| = 0.1, the crossover.
+_RATIO2_COEFFS = tuple(1.0 / float(_d) for _d in (
+    2, 6, 24, 120, 720, 5040, 40320, 362880,
+    3628800, 39916800, 479001600, 6227020800))
+
+
+def _expm1_ratio2(x):
+    """Compute (e^x - 1 - x)/x² = Σ_{k≥0} x^k/(k+2)!, stable at x=0.
+
+    The second-order analogue of `_expm1_ratio`, and the quantity that lets
+    the score derivatives drop their equal-rate branch. It tends to 1/2.
+
+    The quotient cancels for small x: the numerator is about x²/2 formed from
+    an expm1 of about x, so it loses two digits for every digit x falls below
+    1. The series is used out to |x| < 0.1, where twelve terms hold it to
+    1e-23.
+
+    The crossover is the worst case, on its quotient side: 4.5e-16 at x = 0.1
+    and 1.1e-15 at x = -0.1001, against 8.0e-17 just inside the series. Over
+    60,000 draws with μ and t log-uniform on [1e-6, 1e6] and |1-κ| on
+    [1e-16, 1], the β score derivatives built on this hold to 1.8e-15 relative
+    against 150-digit arithmetic, the worst case landing at u = 0.119, just
+    past the seam. They reproduce the published limit exactly at λ=μ.
+    """
+    series = _RATIO2_COEFFS[-1]
+    for c in reversed(_RATIO2_COEFFS[:-1]):
+        series = series * x + c
+    safe = jnp.where(jnp.abs(x) < 1e-30, 1.0, x)
+    return jnp.where(jnp.abs(x) < 0.1, series, (jnp.expm1(x) - x) / (safe * safe))
+
+
 # `tkf_beta` and `tkf_gamma` are now these formulations. They were
 # separate while the public pair still switched to a limit formula inside
 # an equal-rate window and so was not differentiable through λ=μ; the
@@ -237,43 +268,55 @@ def _es_limit_analytic(groups, cons, del_rate, t, T_total):
 def score_derivatives(ins_rate, del_rate, t):
     """Compute ∂(log ξ)/∂λ and ∂(log ξ)/∂μ for all TKF parameters.
 
-    Automatically gates between general and L'Hôpital limit formulas
-    when |1-κ| < EQUAL_RATE_THRESHOLD.
+    Takes no branch at λ=μ. The β terms were the only ones singular in
+    ε = μ-λ, and are now written so their 1/ε poles cancel symbolically rather
+    than numerically. Against 150-digit arithmetic they hold to 1.8e-15
+    relative over twelve decades of μ and t and sixteen of |1-κ|, and
+    reproduce the published limit exactly at λ=μ, where the old switch carried
+    an O(|1-κ|) error of up to 1e-4 just inside its window and the general
+    formulas it switched away from were already wrong by 5.7e-9. The change
+    also repairs t=0, which used to return 1/λ + 1/(μ-λ) in place of 1/λ.
+
+    This does not make the whole function accurate: four groups carry defects
+    that have nothing to do with λ=μ, listed in `_score_derivatives_general`.
+    The worst returns the wrong sign for ∂log γ/∂μ below μt ≈ 1e-5.
+
+    `_score_derivatives_limit` is kept as an independent transcription of
+    lhopital-limits.tex, used by the tests as a second opinion at λ=μ.
 
     Returns dict mapping parameter name to (d/dλ, d/dμ) tuple.
     """
-    kappa = ins_rate / del_rate
-    near_equal = jnp.abs(1.0 - kappa) < EQUAL_RATE_THRESHOLD
-
-    general = _score_derivatives_general(ins_rate, del_rate, t)
-    limit = _score_derivatives_limit(ins_rate, del_rate, t)
-
-    result = {}
-    for name in general:
-        dl_g, dm_g = general[name]
-        dl_l, dm_l = limit[name]
-        result[name] = (
-            jnp.where(near_equal, dl_l, dl_g),
-            jnp.where(near_equal, dm_l, dm_g),
-        )
-    return result
+    return _score_derivatives_general(ins_rate, del_rate, t)
 
 
 def _score_derivatives_general(ins_rate, del_rate, t):
-    """General-case score derivatives."""
-    eta = jnp.exp(-ins_rate * t)
+    """Score derivatives for every parameter group, with no equal-rate branch.
+
+    The β pair is regular at λ=μ; see the derivation below. The rest are
+    transcribed directly and four of them carry known accuracy defects, none
+    introduced here and none singular in ε = μ-λ:
+
+    - ∂log(1-γ)/∂μ, and so ∂log γ/∂μ, cancel 1/μ against tα/Φ to reach an
+      answer of order t², and return the wrong sign below μt ≈ 1e-5 (2.6e8
+      relative at μt = 1e-8). log(1-γ) = log r - log(1+μtr) - log φ, with
+      φ = Φ/(μt), is the form without the cancellation.
+    - γ itself underflows to 0 by cancellation once (μ-λ)t is large, so
+      `ratio_gam` saturates its guard: γ is 7.4e-40 at (0.1, 1, 100) and
+      `tkf_gamma` returns 0.0 there.
+    - Φ is formed as 1-α where `tkf_gamma` deliberately uses -expm1(-μt) for
+      the same quantity: 8.3e-8 relative at μt = 1e-10.
+    - 1-β is formed by subtraction where e^u/(1+μtr) is exact and both pieces
+      are already local: 3.9e-9 relative at μt = 1e8.
+
+    ∂log(1-κ)/∂· genuinely diverges at λ=μ and no rewriting removes it, the
+    guard returning a sentinel; κ is formed as λ/μ where (μ-λ)/μ would not
+    cancel, costing 2.2e-4 relative at |1-κ| = 1e-12.
+    """
     alpha = jnp.exp(-del_rate * t)
     beta = tkf_beta(ins_rate, del_rate, t)
     gamma = tkf_gamma(ins_rate, del_rate, t)
     kappa = ins_rate / del_rate
-    delta = del_rate * eta - ins_rate * alpha
     Phi = 1.0 - alpha
-
-    # Safe denominators for singular terms
-    eta_m_alpha = eta - alpha
-    eta_m_alpha_safe = jnp.where(
-        jnp.abs(eta_m_alpha) < 1e-30, 1e-30, eta_m_alpha)
-    delta_safe = jnp.where(jnp.abs(delta) < 1e-30, 1e-30, delta)
     Phi_safe = jnp.maximum(Phi, 1e-30)
 
     # log α
@@ -282,20 +325,49 @@ def _score_derivatives_general(ins_rate, del_rate, t):
     # log(1-α)
     dlog_1malpha = (0.0, t * alpha / Phi_safe)
 
-    # log β = log λ + log(η-α) - log δ
-    dlog_beta_dl = (1.0 / ins_rate
-                    - t * eta / eta_m_alpha_safe
-                    + (t * del_rate * eta + alpha) / delta_safe)
-    dlog_beta_dm = (t * alpha / eta_m_alpha_safe
-                    - (eta + t * ins_rate * alpha) / delta_safe)
+    # log β = log λ + log(η-α) - log δ.
+    #
+    # Transcribed directly, the two singular terms each carry a 1/ε pole that
+    # cancels only in their sum, which is why this needed an equal-rate branch
+    # and why it loses every digit as λ approaches μ (5.7e-9 relative at
+    # |1-κ| = 1e-4, 5.9e7 at 1e-12). Over a common denominator the poles
+    # cancel symbolically instead. Writing ε = μ-λ, u = εt, r = expm1(u)/u and
+    # h = (e^u-1-u)/u², the identities the value path already uses,
+    #
+    #     η - α = α·u·r        μη - λα = α·ε·(1 + μtr)
+    #
+    # put the bracket's numerator at exactly r·α - η = α·u·(h - r), so
+    #
+    #     ∂log β/∂λ = 1/λ + t·(h-r) / (r·(1 + μtr))
+    #     ∂log β/∂μ =     - t·e^u·h / (r·(1 + μtr))
+    #
+    # with both ratios regular at ε = 0, where h(0) = 1/2 and r(0) = 1 give
+    # back the published limits 1/μ - t/(2(1+μt)) and -t/(2(1+μt)).
+    #
+    # Grouped as below rather than written as the displayed quotients: for
+    # large u both h and r grow like e^u, and (h-r)/r and e^u/r are each O(1)
+    # where the ungrouped numerator and denominator are each about e^{2u} and
+    # would overflow near the 300 cap.
+    u = jnp.minimum((del_rate - ins_rate) * t, 300.0)
+    r_u = _expm1_ratio(u)
+    h_u = _expm1_ratio2(u)
+    one_plus_mtr = 1.0 + del_rate * t * r_u
+    # The part of ∂log β/∂λ that is not 1/λ. Named because log(1-γ) is
+    # log β - log λ + (terms in μ alone), so its λ-derivative is this
+    # exactly, and taking it from here avoids subtracting a large 1/λ back off.
+    beta_dl_regular = t * ((h_u - r_u) / r_u) / one_plus_mtr
+    dlog_beta_dl = 1.0 / ins_rate + beta_dl_regular
+    dlog_beta_dm = -t * (jnp.exp(u) / r_u) * (h_u / one_plus_mtr)
 
     # log(1-β) = -β/(1-β) * d log β
     ratio_beta = beta / jnp.maximum(1.0 - beta, 1e-30)
     dlog_1mbeta = (-ratio_beta * dlog_beta_dl,
                    -ratio_beta * dlog_beta_dm)
 
-    # log(1-γ) = log μ + log β - log λ - log(1-α)
-    dlog_1mgamma_dl = dlog_beta_dl - 1.0 / ins_rate
+    # log(1-γ) = log μ + log β - log λ - log(1-α), so its λ-derivative is
+    # ∂log β/∂λ with the 1/λ removed. Taken from `beta_dl_regular` rather than
+    # by subtracting, which would cancel to nothing for small λ.
+    dlog_1mgamma_dl = beta_dl_regular
     dlog_1mgamma_dm = 1.0 / del_rate + dlog_beta_dm - t * alpha / Phi_safe
 
     # log γ = -(1-γ)/γ * d log(1-γ)
@@ -429,7 +501,11 @@ def _wfst_scores(groups, ins_rate, del_rate, t):
         lam_score = Σ_g n_g · (λ · ∂log(ξ_g)/∂λ)
         mu_score  = Σ_g n_g · (μ · ∂log(ξ_g)/∂μ)
     summing only over the 6 WFST groups (α, 1-α, β, 1-β, γ, 1-γ).
-    Uses L'Hôpital-gated derivatives from score_derivatives().
+
+    `score_derivatives` no longer gates on EQUAL_RATE_THRESHOLD, so this and
+    `_wfst_scores_general` now compute the same thing. Both are kept: the
+    tests reach for them by name, and the production statistics path uses
+    neither, taking its scores by autodiff through `_wfst_scores_smooth`.
     """
     derivs = score_derivatives(ins_rate, del_rate, t)
     lam_score = 0.0

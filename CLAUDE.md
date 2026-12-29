@@ -242,12 +242,41 @@ Two things the review turned up, both verified independently before acting:
   to within 1e-130 from εt≈40 upward, so the cap does not change a value. Without
   it β is NaN in 3,438 cells of that grid; capping at 700 still leaves 192.
 
-`score_derivatives` keeps its own `EQUAL_RATE_THRESHOLD` branch, with an
-O(|1-κ|) ≤ 1e-4 relative error inside the window. That is not a new
-inconsistency: inside the old window the value path's β did not depend on λ
-at all, implying dβ/dλ = 0 against the score path's 19.66, so the gap is
-four orders of magnitude smaller than it was. A branch-free form of the
-derivatives would close it.
+**`score_derivatives` is branch-free too** (2026-12-29, with math-verifier
+review). It had kept its own `EQUAL_RATE_THRESHOLD` switch, carrying an
+O(|1-κ|) ≤ 1e-4 relative error inside the window while the general formulas it
+switched away from were already wrong by 5.7e-9 there. Writing ε = μ-λ, u = εt,
+r = expm1(u)/u and h = (e^u-1-u)/u², the two identities the value path already
+uses put the β numerators at exactly α²u²(h-r) and -α²e^u·u²h, so the 1/ε poles
+cancel symbolically:
+
+    ∂log β/∂λ = 1/λ + t(h-r)/(r(1+μtr))    ∂log β/∂μ = -t·e^u·h/(r(1+μtr))
+
+Both are regular at ε=0, where h(0)=1/2 and r(0)=1 return the published limits.
+Accurate to 1.8e-15 over twelve decades of μ and t and sixteen of |1-κ|, and it
+repairs t=0, which used to give 1/λ + 1/(μ-λ). `_expm1_ratio2` is the new
+helper; its series/quotient seam at |u| = 0.1 is the worst case, so do not
+quote a figure measured only inside the series.
+
+**This did not make the function accurate, and its docstring now says so.**
+Four groups carry defects unrelated to λ=μ, all pre-existing: ∂log(1-γ)/∂μ and
+∂log γ/∂μ **return the wrong sign below μt ≈ 1e-5** (2.6e8 relative at
+μt = 1e-8) by cancelling 1/μ against tα/Φ to reach an O(t²) answer; γ underflows
+to 0 once (μ-λ)t is large; Φ is formed as 1-α where `tkf_gamma` uses
+-expm1(-μt); and 1-β is formed by subtraction where e^u/(1+μtr) is exact. The
+blast radius is small, and smaller than the review first supposed: the
+production statistics path takes its scores by autodiff
+(`_wfst_scores_smooth`), `_es_numerator` has no callers at all, and
+`train_pfam.py`'s only call sits inside an `if E_S < 0:` logging block, so
+`_score_derivatives_general` reaches production through `vjp.py`'s three
+backward passes alone. **The γ sign error is the one to fix next**;
+log(1-γ) = log r - log(1+μtr) - log φ has no cancellation and uses quantities
+already computed three lines above.
+
+Two tests went vacuous and were left in place deliberately:
+`test_score_derivative_continuity` now measures a jump that is identically
+zero, and `test_limit_derivatives_match_numerical_limit` now checks the limit
+transcription against an exact general path rather than the reverse.
 
 The vectors still carry both `beta`/`beta_smooth` and `gamma`/`gamma_smooth`,
 now equal everywhere; `the_two_forms_are_identical` in
