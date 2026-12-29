@@ -1096,31 +1096,117 @@ MSTEP_PRIORS = [
 ]
 
 
+# The statistics the rate M-step consumes, frozen rather than recomputed.
+#
+# They were produced once by `tkf91_stats_from_counts` on the RATE_CASES and
+# COUNT_CASES above, so they are realistic rather than invented: each entry is
+# what an E-step on those counts at those rates actually yields. They are
+# written out as literals because `--check` regenerates the suite, and
+# recomputing them would put `jax.grad` back in the path. Two JAX builds agree
+# on `E[S]` to about 1e-9 absolute, which for the cases where `E[S]` is small
+# is poor relative agreement, and the M-step divides by it. The result was a
+# suite that failed `--check` across builds by up to 1.3e-6 while the M-step
+# itself was innocent: perturbing its inputs by one ulp moves its output by
+# 3.8e-13 relative at worst, measured over all 132 cases.
+#
+# They were produced with `jax_enable_x64` on, which `generate_all` turns on
+# and module import does not. A script that imports the reference directly and
+# forgets it gets float32 gradients and no warning: the first version of this
+# table was built that way and had `E_B` wrong in the fifth significant digit,
+# 0.0002966451644897533 against the correct 0.00029655958863746. The assertion
+# in the regeneration snippet below is there because the symptom is a plausible
+# number rather than an error.
+#
+# Freezing them puts the division of labour where it belongs. The statistics
+# suites pin counts to statistics; this one pins statistics to parameters;
+# nothing needs a single vector to pin both at once.
+MSTEP_STATS = {
+    ("typical", "single-match"): (0.00029655958863746, 0.00029655958863746, 0.500049139928051, 1.0, 1.0, 0.5),
+    ("typical", "match-run"): (0.0008896787659126576, 0.0008896787659126576, 2.500147419784161, 5.0, 1.0, 0.5),
+    ("typical", "with-indels"): (3.0015293576360143, 2.0015293576360143, 4.243003175940561, 8.0, 1.0, 0.5),
+    ("typical", "insert-only"): (4.000541399054942, 0.0005413990549419379, 0.9942895189177887, 0.0, 1.0, 0.5),
+    ("typical", "delete-only"): (0.0005413990549647738, 4.000541399054965, 0.9942895189185791, 4.0, 1.0, 0.5),
+    ("typical", "empty"): (0.00014827979431873, 0.0001482797943187296, 2.4569964025486498e-05, 0.0, 1.0, 0.5),
+    ("fast", "single-match"): (0.05196469613374777, 0.05196469613374777, 1.0159866779586604, 1.0, 1.0, 1.0),
+    ("fast", "match-run"): (0.1558940884012428, 0.15589408840124297, 5.047960033875979, 5.0, 1.0, 1.0),
+    ("fast", "with-indels"): (3.2617965081521993, 2.2617965081521993, 8.387621448375766, 8.0, 1.0, 1.0),
+    ("fast", "insert-only"): (4.089918405414143, 0.08991840541414309, 1.8733277993957063, 0.0, 1.0, 1.0),
+    ("fast", "delete-only"): (0.0899184054141392, 4.0899184054141395, 1.8733277993956947, 4.0, 1.0, 1.0),
+    ("fast", "empty"): (0.025982348066873884, 0.025982348066873873, 0.00799333897933019, 0.0, 1.0, 1.0),
+    ("slow", "single-match"): (1.9998000283408084e-08, 1.9998000283408084e-08, 0.10000000066656677, 1.0, 1.0, 0.1),
+    ("slow", "match-run"): (5.999400084964149e-08, 5.999400084968215e-08, 0.5000000019996999, 5.0, 1.0, 0.1),
+    ("slow", "with-indels"): (3.000000103321222, 2.0000001033212214, 0.849987503886107, 8.0, 1.0, 0.1),
+    ("slow", "insert-only"): (4.0000000366616675, 3.6661667213557306e-08, 0.1999900016660504, 0.0, 1.0, 0.1),
+    ("slow", "delete-only"): (3.666144013143738e-08, 4.00000003666144, 0.19999000143956666, 4.0, 1.0, 0.1),
+    ("slow", "empty"): (9.999000141704042e-09, 9.999000141701416e-09, 3.3328338190381085e-10, 0.0, 1.0, 0.1),
+    ("short-time", "single-match"): (2.999890005914022e-09, 2.999890005914022e-09, 0.0010000000009999432, 1.0, 1.0, 0.001),
+    ("short-time", "match-run"): (8.999670017986012e-09, 8.99967001800634e-09, 0.005000000002999833, 5.0, 1.0, 0.001),
+    ("short-time", "with-indels"): (3.000000015498316, 2.000000015498316, 0.008499954152186295, 8.0, 1.0, 0.001),
+    ("short-time", "insert-only"): (4.000000005499725, 5.499725540689874e-09, 0.001999963335841956, 0.0, 1.0, 0.001),
+    ("short-time", "delete-only"): (5.497675700567742e-09, 4.000000005497676, 0.0019999632948491442, 4.0, 1.0, 0.001),
+    ("short-time", "empty"): (1.4999450029265179e-09, 1.4999450029236062e-09, 4.999710226990391e-13, 0.0, 1.0, 0.001),
+    ("long-time", "single-match"): (0.22890329970975754, 0.2289032997097576, 10.64470723000146, 1.0, 1.0, 10.0),
+    ("long-time", "match-run"): (0.6867098991292702, 0.6867098991292702, 51.93412169000433, 5.0, 1.0, 10.0),
+    ("long-time", "with-indels"): (4.123461455007088, 3.1234614550070883, 84.28567375373206, 8.0, 1.0, 10.0),
+    ("long-time", "insert-only"): (4.3722915746732305, 0.3722915746732305, 17.945712373982314, 0.0, 1.0, 10.0),
+    ("long-time", "delete-only"): (0.37229157467324037, 4.37229157467324, 17.945712373982513, 4.0, 1.0, 10.0),
+    ("long-time", "empty"): (0.11445164985487855, 0.11445164985487853, 0.32235361500072574, 0.0, 1.0, 10.0),
+    ("near-equal", "single-match"): (0.0011974069325457193, 0.0011974069325457193, 0.7002761728797057, 1.0, 1.0, 0.7),
+    ("near-equal", "match-run"): (0.0035922207993719577, 0.0035922207993719646, 3.5008285186738117, 5.0, 1.0, 0.7),
+    ("near-equal", "with-indels"): (3.006163587868104, 2.0061635878681034, 5.931240166901472, 8.0, 1.0, 0.7),
+    ("near-equal", "insert-only"): (4.002176834313249, 0.0021768343132495954, 1.3843569351703113, 0.0, 1.0, 0.7),
+    ("near-equal", "delete-only"): (0.0021768343437817764, 4.002176834343782, 1.384356935780934, 4.0, 1.0, 0.7),
+    ("near-equal", "empty"): (0.0005987034661861235, 0.0005987034661861235, 0.000138086438118122, 0.0, 1.0, 0.7),
+    ("equal", "single-match"): (0.0011973832528180406, 0.0011973832528180406, 0.7002761674718198, 1.0, 1.0, 0.7),
+    ("equal", "match-run"): (0.003592149758454115, 0.0035921497584540663, 3.500828502415458, 5.0, 1.0, 0.7),
+    ("equal", "with-indels"): (3.0061634661835748, 2.006163466183573, 5.9312403381642325, 8.0, 1.0, 0.7),
+    ("equal", "insert-only"): (4.002176791465378, 0.0021767914653776643, 1.3843570853462006, 0.0, 1.0, 0.7),
+    ("equal", "delete-only"): (0.002176791465379878, 4.002176791465376, 1.384357085346216, 4.0, 1.0, 0.7),
+    ("equal", "empty"): (0.0005986916264090203, 0.0005986916264090221, 0.00013808373590991005, 0.0, 1.0, 0.7),
+    ("equal-short-time", "single-match"): (2.4999916666412368e-11, 2.49999166672594e-11, 0.00010000000000083334, 1.0, 1.0, 0.0001),
+    ("equal-short-time", "match-run"): (7.499974999584897e-11, 7.499974999839007e-11, 0.0005000000000025, 5.0, 1.0, 0.0001),
+    ("equal-short-time", "with-indels"): (3.000000000129166, 2.0000000001248104, 0.0008499995833243974, 8.0, 1.0, 0.0001),
+    ("equal-short-time", "insert-only"): (4.000000000045834, 4.5832962698074135e-11, 0.00019999966666550388, 0.0, 1.0, 0.0001),
+    ("equal-short-time", "delete-only"): (4.583302563346915e-11, 4.000000000037121, 0.00019999966666476652, 4.0, 1.0, 0.0001),
+    ("equal-short-time", "empty"): (1.24999583336297e-11, 1.2499958333846834e-11, 4.1667068665600403e-16, 0.0, 1.0, 0.0001),
+    ("equal-long-time", "single-match"): (0.6666666666666665, 0.6666666666666665, 23.33333333333333, 1.0, 1.0, 20.0),
+    ("equal-long-time", "match-run"): (2.0, 2.0, 110.0, 5.0, 1.0, 20.0),
+    ("equal-long-time", "with-indels"): (6.166666666666668, 5.166666666666668, 173.33333333333334, 8.0, 1.0, 20.0),
+    ("equal-long-time", "insert-only"): (5.0, 1.0, 35.0, 0.0, 1.0, 20.0),
+    ("equal-long-time", "delete-only"): (1.0000000000000009, 5.000000000000001, 35.000000000000014, 4.0, 1.0, 20.0),
+    ("equal-long-time", "empty"): (0.33333333333333326, 0.3333333333333332, 1.6666666666666643, 0.0, 1.0, 20.0),
+    ("pfam-tkf92", "single-match"): (0.00015643477986010575, 0.00015643477986010575, 0.40002077100921063, 1.0, 1.0, 0.4),
+    ("pfam-tkf92", "match-run"): (0.00046930433956141743, 0.0004693043395614105, 2.00006231302703, 5.0, 1.0, 0.4),
+    ("pfam-tkf92", "with-indels"): (3.0008071593488173, 2.0008071593488173, 3.395937959483886, 8.0, 1.0, 0.4),
+    ("pfam-tkf92", "insert-only"): (4.00028592748057, 0.0002859274805703839, 0.7967025941128226, 0.0, 1.0, 0.4),
+    ("pfam-tkf92", "delete-only"): (0.00028592748322582226, 4.000285927483226, 0.7967025941975119, 4.0, 1.0, 0.4),
+    ("pfam-tkf92", "empty"): (7.821738992998956e-05, 7.821738992998953e-05, 1.038550460329598e-05, 0.0, 1.0, 0.4),
+    ("pfam-mixfrag", "single-match"): (0.00018651457828048473, 0.00018651457828048473, 0.40002475539616394, 1.0, 1.0, 0.4),
+    ("pfam-mixfrag", "match-run"): (0.0005595437348075421, 0.0005595437348075438, 2.0000742661875033, 5.0, 1.0, 0.4),
+    ("pfam-mixfrag", "with-indels"): (3.0009622434689063, 2.0009622434689063, 3.3955751990210885, 8.0, 1.0, 0.4),
+    ("pfam-mixfrag", "insert-only"): (4.000340811246103, 0.0003408112461030337, 0.7964032218354739, 0.0, 1.0, 0.4),
+    ("pfam-mixfrag", "delete-only"): (0.00034081124589538554, 4.000340811245896, 0.7964032218295932, 4.0, 1.0, 0.4),
+    ("pfam-mixfrag", "empty"): (9.325728914020594e-05, 9.325728914020552e-05, 1.2377698080899525e-05, 0.0, 1.0, 0.4),
+}
+
+
 def suite_m_step_indel():
     """The kappa-quadratic joint M-step on the two rates."""
-    import numpy as np
-    from tkfmixdom.jax.core.bdi import (
-        m_step_indel_quadratic, tkf91_stats_from_counts,
-        transition_count_groups)
+    from tkfmixdom.jax.core.bdi import m_step_indel_quadratic
 
     cases = []
-    for rate_name, lam, mu, t in RATE_CASES:
-        for count_name, counts in COUNT_CASES:
-            arr = np.asarray(counts, dtype=np.float64)
-            B, D, S = tkf91_stats_from_counts(arr, lam, mu, t)
-            g = transition_count_groups(arr)
-            L = float(np.asarray(g["log_kappa"]))
-            M = float(np.asarray(g["log_1mkappa"]))
+    for rate_name, _lam, _mu, _t in RATE_CASES:
+        for count_name, _counts in COUNT_CASES:
+            B, D, S, L, M, T = MSTEP_STATS[(rate_name, count_name)]
             for prior_name, a_lam, a_mu, beta in MSTEP_PRIORS:
                 ins, dele = m_step_indel_quadratic(
-                    B=B, D=D, S=S, L=L, M=M, T=t,
+                    B=B, D=D, S=S, L=L, M=M, T=T,
                     prior_alpha_lam=a_lam, prior_alpha_mu=a_mu,
                     prior_beta=beta)
                 cases.append({
                     "name": f"{rate_name}-{count_name}-{prior_name}",
                     "inputs": {
-                        "B": float(B), "D": float(D), "S": float(S),
-                        "L": L, "M": M, "T": float(t),
+                        "B": B, "D": D, "S": S, "L": L, "M": M, "T": T,
                         "prior_alpha_lam": a_lam,
                         "prior_alpha_mu": a_mu,
                         "prior_beta": beta,

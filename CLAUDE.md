@@ -166,6 +166,23 @@ Outside `jax/`, three directories carry the `tkf` CLI and what it dispatches to:
       hold `mu` above `lambda` does nothing because `1e20 + 1e-10` is `1e20`.
       The reference does the same and `degenerate-no-data` pins it; the Rust
       matches rather than repairs, deliberately.
+    - **`m_step_indel` reads frozen statistics, not recomputed ones.**
+      `MSTEP_STATS` in `generate.py` is a literal table, because `--check`
+      regenerates every suite and recomputing `B`, `D`, `S` would put
+      `jax.grad` back in the path: two JAX builds agree on `E[S]` to about
+      1e-9 absolute, which is poor relative agreement where `E[S]` is small,
+      and the M-step divides by it. That failed CI across builds by up to
+      1.3e-6 while the M-step itself was innocent, perturbing its inputs by
+      one ulp moving its output 3.8e-13 at worst over all 132 cases. The
+      stats suites pin counts to statistics and this one pins statistics to
+      parameters; no vector needs to pin both.
+    - **`jax_enable_x64` is turned on by `generate_all()`, not by importing
+      the module.** A script that imports the reference directly and forgets
+      it gets float32 gradients and no warning at all. The first version of
+      `MSTEP_STATS` was built that way and had `E_B` wrong in the fifth
+      significant digit, 0.0002966451644897533 against 0.00029655958863746.
+      The symptom is a plausible number, so assert the flag rather than
+      assume it.
     - **Jet division forms its value as `a / b`, never `a * (1/b)`**, and the
       Taylor branch of `expm1_ratio` **divides by its constants and associates
       left to right**, both to match the reference. Neither is cosmetic: that
