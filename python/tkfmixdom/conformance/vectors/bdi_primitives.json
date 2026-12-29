@@ -3,10 +3,10 @@
   {
    "expected": {
     "alpha": 0.9801986733067553,
-    "beta": 0.014741984557783853,
+    "beta": 0.01474198455778375,
     "beta_smooth": 0.01474198455778375,
-    "gamma": 0.007340280028603208,
-    "gamma_smooth": 0.007340280028610313,
+    "gamma": 0.007340280028607982,
+    "gamma_smooth": 0.007340280028607982,
     "kappa": 0.75
    },
    "inputs": {
@@ -20,9 +20,9 @@
   {
    "expected": {
     "alpha": 0.7408182206817179,
-    "beta": 0.15989342214694222,
+    "beta": 0.15989342214694227,
     "beta_smooth": 0.15989342214694227,
-    "gamma": 0.07462579409996539,
+    "gamma": 0.07462579409996517,
     "gamma_smooth": 0.07462579409996517,
     "kappa": 0.6666666666666667
    },
@@ -37,10 +37,10 @@
   {
    "expected": {
     "alpha": 0.9998000199986667,
-    "beta": 9.998500216634151e-05,
+    "beta": 9.998500216635423e-05,
     "beta_smooth": 9.998500216635423e-05,
-    "gamma": 4.9990001528388284e-05,
-    "gamma_smooth": 4.999000140137877e-05,
+    "gamma": 4.9990001458000144e-05,
+    "gamma_smooth": 4.9990001458000144e-05,
     "kappa": 0.5
    },
    "inputs": {
@@ -54,10 +54,10 @@
   {
    "expected": {
     "alpha": 0.999940001799964,
-    "beta": 4.9997250150588356e-05,
+    "beta": 4.999725015082506e-05,
     "beta_smooth": 4.999725015082506e-05,
-    "gamma": 2.499833805669205e-05,
-    "gamma_smooth": 2.4998333322479027e-05,
+    "gamma": 2.499833342484159e-05,
+    "gamma_smooth": 2.499833342484159e-05,
     "kappa": 0.8333333333333334
    },
    "inputs": {
@@ -71,9 +71,9 @@
   {
    "expected": {
     "alpha": 0.5488116360940265,
-    "beta": 0.3224073367661285,
+    "beta": 0.3224073367661286,
     "beta_smooth": 0.3224073367661286,
-    "gamma": 0.14251156485945904,
+    "gamma": 0.14251156485945882,
     "gamma_smooth": 0.14251156485945882,
     "kappa": 0.8333333333333334
    },
@@ -88,10 +88,10 @@
   {
    "expected": {
     "alpha": 0.9656047403340117,
-    "beta": 0.03381707857782125,
+    "beta": 0.03381641368526941,
     "beta_smooth": 0.03381641368526941,
-    "gamma": 0.01680990618421796,
-    "gamma_smooth": 0.016809573704627212,
+    "gamma": 0.0168095737046271,
+    "gamma_smooth": 0.0168095737046271,
     "kappa": 0.9999800003999921
    },
    "inputs": {
@@ -100,15 +100,15 @@
     "t": 0.7
    },
    "name": "near-equal",
-   "notes": "inside the public API's equal-rate window but not at lambda = mu, so beta and beta_smooth disagree; beta_smooth is the accurate one"
+   "notes": "inside what used to be the reference's equal-rate window: beta and beta_smooth agreed to 6.6e-7 before 2026-12-28 and are identical now"
   },
   {
    "expected": {
     "alpha": 0.9656054162575665,
     "beta": 0.033816425120772944,
     "beta_smooth": 0.033816425120772944,
-    "gamma": 0.016809583334113642,
-    "gamma_smooth": 0.016809583334113865,
+    "gamma": 0.01680958333411331,
+    "gamma_smooth": 0.01680958333411331,
     "kappa": 1.0
    },
    "inputs": {
@@ -117,15 +117,15 @@
     "t": 0.7
    },
    "name": "equal",
-   "notes": "lambda = mu exactly: beta is the limit lambda t / (1 + lambda t)"
+   "notes": "lambda = mu exactly, where the textbook quotient is 0/0; beta is the limit lambda t / (1 + lambda t)"
   },
   {
    "expected": {
     "alpha": 0.9999950000125,
     "beta": 4.9999750001249995e-06,
     "beta_smooth": 4.9999750001249995e-06,
-    "gamma": 2.499987594384301e-06,
-    "gamma_smooth": 2.499987594384301e-06,
+    "gamma": 2.499985416681838e-06,
+    "gamma_smooth": 2.499985416681838e-06,
     "kappa": 1.0
    },
    "inputs": {
@@ -134,14 +134,14 @@
     "t": 0.0001
    },
    "name": "equal-short-time",
-   "notes": "lambda = mu exactly: beta is the limit lambda t / (1 + lambda t)"
+   "notes": "lambda = mu exactly, where the textbook quotient is 0/0; beta is the limit lambda t / (1 + lambda t)"
   },
   {
    "expected": {
     "alpha": 0.36787944117144233,
     "beta": 0.5,
     "beta_smooth": 0.5,
-    "gamma": 0.20901164656533677,
+    "gamma": 0.20901164656533666,
     "gamma_smooth": 0.20901164656533666,
     "kappa": 1.0
    },
@@ -151,15 +151,15 @@
     "t": 20.0
    },
    "name": "equal-long-time",
-   "notes": "lambda = mu exactly: beta is the limit lambda t / (1 + lambda t)"
+   "notes": "lambda = mu exactly, where the textbook quotient is 0/0; beta is the limit lambda t / (1 + lambda t)"
   },
   {
    "expected": {
     "alpha": 0.987400052487593,
-    "beta": 0.012285691653859567,
+    "beta": 0.012285691653856248,
     "beta_smooth": 0.012285691653856248,
-    "gamma": 0.006129618267439185,
-    "gamma_smooth": 0.006129618267707526,
+    "gamma": 0.006129618267705861,
+    "gamma_smooth": 0.006129618267705861,
     "kappa": 0.9810725552050473
    },
    "inputs": {
@@ -173,10 +173,10 @@
   {
    "expected": {
     "alpha": 0.9862158830683597,
-    "beta": 0.01337647465360705,
+    "beta": 0.013376474653606599,
     "beta_smooth": 0.013376474653606599,
-    "gamma": 0.006672408549284969,
-    "gamma_smooth": 0.006672408549318387,
+    "gamma": 0.0066724085493151675,
+    "gamma_smooth": 0.0066724085493151675,
     "kappa": 0.9769452449567723
    },
    "inputs": {
@@ -186,12 +186,42 @@
    },
    "name": "pfam-mixfrag",
    "notes": ""
+  },
+  {
+   "expected": {
+    "alpha": 1.0,
+    "beta": 0.0,
+    "beta_smooth": 0.0,
+    "gamma": 0.0,
+    "gamma_smooth": 0.0,
+    "kappa": 0.7142857142857143
+   },
+   "inputs": {
+    "del_rate": 0.07,
+    "ins_rate": 0.05,
+    "t": 0.0
+   },
+   "name": "zero-time",
+   "notes": "t = 0: beta and 1 - alpha both vanish, so gamma is a 0/0 whose limit is 0, not 1"
+  },
+  {
+   "expected": {
+    "alpha": 0.0,
+    "beta": 0.000125,
+    "beta_smooth": 0.000125,
+    "gamma": 0.0,
+    "gamma_smooth": 0.0,
+    "kappa": 0.000125
+   },
+   "inputs": {
+    "del_rate": 0.8,
+    "ins_rate": 0.0001,
+    "t": 1000.0
+   },
+   "name": "overflow-regime",
+   "notes": "(mu - lambda) t is past the overflow point of exp; beta is lambda/mu to within 1e-130"
   }
  ],
- "field_tolerances": {
-  "gamma": 1e-11,
-  "gamma_smooth": 1e-11
- },
  "reference": "tkfmixdom (JAX), the reference implementation",
  "suite": "bdi_primitives",
  "tolerance": 1e-13

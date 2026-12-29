@@ -218,3 +218,72 @@ def test_msa_to_band_center():
     bc = msa_to_band_center(msa_x, msa_y, Lx=3)
     assert int(bc[0]) == 0  # i=0 → j=0
     assert int(bc[3]) == 3  # i=3 → j=3
+
+
+class TestZeroMassChart:
+    """A chart with no probability mass must report no counts.
+
+    Caught on 2026-12-28. `forward_backward_2d` normalizes every output by
+    subtracting `log_prob`, so on an empty chart it subtracted the NEG_INF
+    sentinel from itself; the cancellation gave exp(0) = 1 and the DP returned
+    a posterior of exactly 1.0 along with a full set of expected transition
+    counts, for a pair the model assigns zero probability. The counts were
+    finite and in range, so no downstream consumer could distinguish them from
+    real sufficient statistics, and the closed-form M-steps would have taken
+    them as such.
+
+    The same cases are pinned in Rust, in `rust/tkf-align/src/dp.rs`, where the
+    scaled DP reaches the condition by a different route and refuses outright.
+    """
+
+    @staticmethod
+    def _run(ext, t, ins_rate=0.03, del_rate=0.031):
+        Q, pi = rate_matrix_jc69(4)
+        sub_matrix = transition_matrix(Q, max(t, 0.0))
+        log_trans = safe_log(tkf92_trans(ins_rate, del_rate, t, ext))
+        state_types = jnp.array([S, M, I, D, E])
+        x = jnp.array([0, 1, 2, 3, 0, 1])
+        y = jnp.array([0, 2, 1, 3])
+        return forward_backward_2d(log_trans, state_types, x, y, sub_matrix, pi)
+
+    @pytest.mark.parametrize('ext,t,why', [
+        (1.0, 0.4, 'a fragment that never ends leaves no way to terminate'),
+        (0.6, 0.0, 'a zero-length branch admits no indel history'),
+    ])
+    def test_no_counts_without_mass(self, ext, t, why):
+        log_prob, posteriors, expected_trans = self._run(ext, t)
+        assert log_prob < -1e29, f'expected the zero sentinel ({why})'
+        assert float(jnp.max(jnp.abs(posteriors))) == 0.0, (
+            f'a chart of zero probability returned a posterior of '
+            f'{float(jnp.max(jnp.abs(posteriors)))}; {why}')
+        assert float(jnp.sum(jnp.abs(expected_trans))) == 0.0, (
+            f'a chart of zero probability returned '
+            f'{float(jnp.sum(jnp.abs(expected_trans)))} expected transitions, '
+            f'which the M-step would consume as sufficient statistics; {why}')
+        assert not bool(jnp.any(jnp.isnan(posteriors)))
+        assert not bool(jnp.any(jnp.isnan(expected_trans)))
+
+    def test_a_healthy_chart_is_untouched(self):
+        """The guard must not disturb the ordinary path."""
+        log_prob, posteriors, expected_trans = self._run(0.6, 0.4)
+        assert jnp.isfinite(log_prob) and log_prob < 0.0
+        assert float(jnp.sum(expected_trans)) > 0.0
+        # Expected transitions out of every state sum to the expected visits,
+        # so the total counts the path's steps: a real statistic, not a zero.
+        assert float(jnp.sum(expected_trans)) > 1.0
+
+    def test_the_gradient_stays_finite(self):
+        """The sentinel exists to keep gradients finite; the guard must too."""
+        Q, pi = rate_matrix_jc69(4)
+        state_types = jnp.array([S, M, I, D, E])
+        x = jnp.array([0, 1, 2, 3, 0, 1])
+        y = jnp.array([0, 2, 1, 3])
+
+        def ll(ins_rate):
+            sub_matrix = transition_matrix(Q, 0.4)
+            log_trans = safe_log(tkf92_trans(ins_rate, 0.031, 0.4, 0.6))
+            return forward_backward_2d(
+                log_trans, state_types, x, y, sub_matrix, pi)[0]
+
+        g = jax.grad(ll)(0.03)
+        assert bool(jnp.isfinite(g)), f'gradient went to {g}'

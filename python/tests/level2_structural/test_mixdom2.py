@@ -219,7 +219,7 @@ class TestConverter:
     """Test the ext_rates format converter."""
 
     def test_convert_v1_to_v2(self):
-        from convert_to_mixdom2 import convert_ext_rates_v1_to_v2
+        from tkfmixdom.scripts.convert_to_mixdom2 import convert_ext_rates_v1_to_v2
         ext_v1 = np.array([[0.2, 0.4], [0.3, 0.3]])
         ext_v2 = convert_ext_rates_v1_to_v2(ext_v1)
         assert ext_v2.shape == (2, 2, 2)
@@ -227,13 +227,13 @@ class TestConverter:
         np.testing.assert_allclose(ext_v2[1], np.diag([0.3, 0.3]))
 
     def test_ensure_idempotent(self):
-        from convert_to_mixdom2 import ensure_mixdom2_ext_rates
+        from tkfmixdom.scripts.convert_to_mixdom2 import ensure_mixdom2_ext_rates
         ext_3d = np.array([[[0.2, 0.1], [0.05, 0.3]]])
         result = ensure_mixdom2_ext_rates(ext_3d)
         np.testing.assert_allclose(result, ext_3d)
 
     def test_ensure_converts_2d(self):
-        from convert_to_mixdom2 import ensure_mixdom2_ext_rates
+        from tkfmixdom.scripts.convert_to_mixdom2 import ensure_mixdom2_ext_rates
         ext_2d = np.array([[0.3]])
         result = ensure_mixdom2_ext_rates(ext_2d)
         assert result.shape == (1, 1, 1)

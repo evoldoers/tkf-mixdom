@@ -5936,7 +5936,7 @@ def train_svi_bw(args):
             # them it used to fall back silently to recomputing W/U at a
             # single representative time t_rep (the per-pair-t
             # regression documented in
-            # .claude/examples/per_pair_t_chi_axis_recidivism.md).
+            # docs/per-pair-t-recidivism.md).
             for key in ['dom_match_counts', 'dom_insert_counts', 'dom_delete_counts',
                         'dom_W', 'dom_U',
                         'class_match_counts', 'class_insert_counts',

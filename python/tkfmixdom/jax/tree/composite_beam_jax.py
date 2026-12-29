@@ -661,7 +661,10 @@ def composite_beam_reconstruct_jax(
 
 if __name__ == "__main__":
     import sys
-    sys.path.insert(0, "/home/yam/tkf-mixdom/python")
+    # The package root, found from this file rather than named: this was a
+    # hardcoded path on one machine, which no other machine could satisfy.
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__))))))
 
     from tkfmixdom.jax.tree.composite_beam import (
         composite_beam_reconstruct,

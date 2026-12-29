@@ -854,7 +854,7 @@ def chi_q_from_bdi(params, exact_ss):
     NOTE: this function does NOT consume `delta['agg_n_chi']` or any
     other diagnostic aggregate. It uses the per-pair-t-correct BDI
     suff stats directly. See
-    `.claude/examples/per_pair_t_chi_axis_recidivism.md` for the
+    `docs/per-pair-t-recidivism.md` for the
     backstory on the agg_n_chi trap.
     """
     from ..core.params import M as M_idx, D as D_idx, E as E_idx

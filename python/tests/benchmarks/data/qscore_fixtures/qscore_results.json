@@ -1,0 +1,53 @@
+{
+ "note": "MUSCLE 5.3 default alignments scored with qscore (github.com/rcedgar/qscore, built 2026-11-08) using: qscore -test T -ref R -truncname -ignoretestcase -quiet -seqdiffwarn -ignoremissingseqs. qscore prints 3 significant digits.",
+ "cases": [
+  {
+   "bench": "bali3pdbm",
+   "family": "BB20033",
+   "test": "bali3pdbm_BB20033.test.afa",
+   "ref": "bali3pdbm_BB20033.ref.afa",
+   "qscore_Q": 0.933,
+   "qscore_TC": 0.9
+  },
+  {
+   "bench": "bali3pdbm",
+   "family": "BB12032",
+   "test": "bali3pdbm_BB12032.test.afa",
+   "ref": "bali3pdbm_BB12032.ref.afa",
+   "qscore_Q": 0.933,
+   "qscore_TC": 0.889
+  },
+  {
+   "bench": "sabrem",
+   "family": "twi_165",
+   "test": "sabrem_twi_165.test.afa",
+   "ref": "sabrem_twi_165.ref.afa",
+   "qscore_Q": 0.71,
+   "qscore_TC": 0.574
+  },
+  {
+   "bench": "sabrem",
+   "family": "sup_124",
+   "test": "sabrem_sup_124.test.afa",
+   "ref": "sabrem_sup_124.ref.afa",
+   "qscore_Q": 0.934,
+   "qscore_TC": 0.901
+  },
+  {
+   "bench": "oxm",
+   "family": "_118s1",
+   "test": "oxm__118s1.test.afa",
+   "ref": "oxm__118s1.ref.afa",
+   "qscore_Q": 0.967,
+   "qscore_TC": 0.95
+  },
+  {
+   "bench": "oxm",
+   "family": "_139s2",
+   "test": "oxm__139s2.test.afa",
+   "ref": "oxm__139s2.ref.afa",
+   "qscore_Q": 1.0,
+   "qscore_TC": 1.0
+  }
+ ]
+}

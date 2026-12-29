@@ -34,12 +34,11 @@
 % (e.g. bouchardc\^ot\'e citation in tkf-mixdom). Disable here.
 % \usepackage{microtype}
 
-% Graphics paths: same as main.tex so figures in the submodule
-% resolve.
-\graphicspath{%
-  {./}%
-  {../python/experiments/figures/}%
-}
+% Every figure this document uses lives beside it, in tex/. A second entry
+% here once pointed into the experiment tree, inherited from a driver that
+% no longer exists; nothing reachable from the \input list below resolved
+% through it.
+\graphicspath{{./}}
 
 % ---- Math, fonts, theorems (must precede preamble-shared) -----
 \usepackage{amsmath,amssymb,amsthm,bm}

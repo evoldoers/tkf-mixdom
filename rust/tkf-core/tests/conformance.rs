@@ -5,10 +5,11 @@
 //! Python: the agreement is mediated entirely by JSON, which is what makes
 //! it checkable in CI without a JAX install.
 //!
-//! Where the reference has two implementations that disagree, as it does
-//! for `beta` and `gamma` inside its equal-rate window, this crate follows
-//! the accurate one and the test says so explicitly rather than widening a
-//! tolerance until both pass.
+//! The reference once had two implementations of `beta` and `gamma` that
+//! disagreed by 6.6e-7 inside an equal-rate window, and this crate followed
+//! the accurate one. The reference adopted the accurate form on 2026-12-28,
+//! so the two agree to the last bit and `the_two_forms_are_identical` is
+//! what keeps them that way.
 
 use std::path::PathBuf;
 
@@ -57,13 +58,13 @@ fn tolerance(suite: &Value) -> f64 {
         .expect("no tolerance in the suite")
 }
 
-/// A field's own tolerance, where the suite gives one, else the suite's.
+/// A field's own tolerance, where the suite declares one, else the suite's.
 ///
-/// `gamma` has one because it divides by `1 - alpha`, which the reference
-/// forms by a subtraction that cancels for small `mu t`; two correct
-/// implementations can differ by 2e-12 there. Everything else in these
-/// suites agrees to a few units in the last place, so the override is
-/// per-field rather than a looser bound on the whole suite.
+/// No suite declares one at present. `gamma` used to, because it divides by
+/// `1 - alpha` and the reference formed that as `1 - exp(-mu t)`, a
+/// subtraction that cancels for small `mu t`: at `mu t = 5e-6` the two
+/// implementations parted by 2.2e-12. The reference now forms it as
+/// `-expm1(-mu t)`, as this crate always has, so the override came out.
 fn field_tolerance(suite: &Value, field: &str) -> f64 {
     suite
         .get("field_tolerances")
@@ -99,7 +100,6 @@ fn the_vectors_are_present_and_populated() {
 fn bdi_primitives_match() {
     let suite = load("bdi_primitives");
     let tol = tolerance(&suite);
-    let mut checked = 0;
     for case in cases(&suite) {
         let (inp, exp) = (&case["inputs"], &case["expected"]);
         let name = case["name"].as_str().unwrap();
@@ -118,96 +118,62 @@ fn bdi_primitives_match() {
             &format!("{name}: kappa"),
         );
 
-        // This crate implements the branch-free form, so it is checked
-        // against the reference's branch-free values. Inside the
-        // reference's equal-rate window the public `beta` differs from
-        // these by about 7e-7, and the branch-free value is the one that
-        // 50-digit arithmetic agrees with.
-        close(
-            tkf_beta(lam, mu, t),
-            f(exp, "beta_smooth"),
-            tol,
-            &format!("{name}: beta"),
-        );
-        close(
-            tkf_gamma(lam, mu, t),
-            f(exp, "gamma_smooth"),
-            field_tolerance(&suite, "gamma_smooth"),
-            &format!("{name}: gamma"),
-        );
-        checked += 1;
-    }
-    assert_eq!(checked, cases(&suite).len());
-}
-
-#[test]
-fn where_the_reference_has_no_window_the_public_values_match_too() {
-    // Outside |1 - kappa| < 1e-4 the reference's public beta and its
-    // branch-free beta are the same expression, so this crate must match
-    // both. This is what pins the port to the reference proper, rather than
-    // only to the form it happens to share.
-    let suite = load("bdi_primitives");
-    let tol = tolerance(&suite);
-    let mut outside = 0;
-    for case in cases(&suite) {
-        let (inp, exp) = (&case["inputs"], &case["expected"]);
-        let (lam, mu, t) = (f(inp, "ins_rate"), f(inp, "del_rate"), f(inp, "t"));
-        if (1.0 - lam / mu).abs() < 1e-4 {
-            continue;
-        }
-        let name = case["name"].as_str().unwrap();
+        // The reference's public and branch-free forms are one function
+        // since 2026-12-28, so this crate is checked against both fields.
         close(
             tkf_beta(lam, mu, t),
             f(exp, "beta"),
             tol,
-            &format!("{name}: public beta"),
+            &format!("{name}: beta"),
+        );
+        close(
+            tkf_beta(lam, mu, t),
+            f(exp, "beta_smooth"),
+            tol,
+            &format!("{name}: beta_smooth"),
         );
         close(
             tkf_gamma(lam, mu, t),
             f(exp, "gamma"),
             field_tolerance(&suite, "gamma"),
-            &format!("{name}: public gamma"),
+            &format!("{name}: gamma"),
         );
-        outside += 1;
+        close(
+            tkf_gamma(lam, mu, t),
+            f(exp, "gamma_smooth"),
+            field_tolerance(&suite, "gamma_smooth"),
+            &format!("{name}: gamma_smooth"),
+        );
     }
-    assert!(outside >= 6, "only {outside} cases fall outside the window");
 }
 
 #[test]
 fn tkf91_transition_matrices_match() {
     let suite = load("tkf91_trans");
-    let tol = tolerance(&suite);
     for case in cases(&suite) {
         let (inp, exp) = (&case["inputs"], &case["expected"]);
         let name = case["name"].as_str().unwrap();
         let (lam, mu, t) = (f(inp, "ins_rate"), f(inp, "del_rate"), f(inp, "t"));
 
-        let inside_window = (1.0 - lam / mu).abs() < 1e-4 && lam != mu;
-
         let mine = tkf91_trans(lam, mu, t);
         let theirs = matrix(exp, "trans");
         let mine_cond = tkf91_trans_cond(lam, mu, t);
         let theirs_cond = matrix(exp, "trans_cond");
-        let row_d = field_tolerance(&suite, "row_D");
         for r in 0..5 {
-            // Row D is computed from gamma, the rest from beta.
-            let base = if r == tkf_core::D { row_d } else { tol };
-            // Inside the reference's equal-rate window its beta differs
-            // from this crate's by ~7e-7, and that propagates here, so the
-            // comparison is loosened to just past it and the tightness is
-            // recovered by the bdi_primitives test.
-            let t_here = if inside_window { 1e-5 } else { base };
+            // Row D is computed from gamma, every other row from beta, so
+            // the two can in principle hold to different bounds.
+            let tol = field_tolerance(&suite, if r == tkf_core::D { "row_D" } else { "row" });
             for c in 0..5 {
                 close(
                     mine[r][c],
                     theirs[r][c],
-                    t_here,
+                    tol,
                     &format!("{name}: trans[{r}][{c}]"),
                 );
                 close(
                     mine_cond[r][c],
                     theirs_cond[r][c],
-                    t_here,
+                    tol,
                     &format!("{name}: trans_cond[{r}][{c}]"),
                 );
             }
@@ -218,7 +184,6 @@ fn tkf91_transition_matrices_match() {
 #[test]
 fn tkf92_transition_matrices_match() {
     let suite = load("tkf92_trans");
-    let tol = tolerance(&suite);
     for case in cases(&suite) {
         let (inp, exp) = (&case["inputs"], &case["expected"]);
         let name = case["name"].as_str().unwrap();
@@ -228,18 +193,15 @@ fn tkf92_transition_matrices_match() {
             f(inp, "t"),
             f(inp, "ext"),
         );
-        let inside_window = (1.0 - lam / mu).abs() < 1e-4 && lam != mu;
         let mine = tkf92_trans(lam, mu, t, ext);
         let theirs = matrix(exp, "trans");
-        let row_d = field_tolerance(&suite, "row_D");
         for r in 0..5 {
-            let base = if r == tkf_core::D { row_d } else { tol };
-            let t_here = if inside_window { 1e-5 } else { base };
+            let tol = field_tolerance(&suite, if r == tkf_core::D { "row_D" } else { "row" });
             for c in 0..5 {
                 close(
                     mine[r][c],
                     theirs[r][c],
-                    t_here,
+                    tol,
                     &format!("{name}: [{r}][{c}]"),
                 );
             }
@@ -248,32 +210,54 @@ fn tkf92_transition_matrices_match() {
 }
 
 #[test]
-fn the_equal_rate_window_is_the_only_place_the_two_forms_part() {
-    // A guard on the claim the other tests lean on. If the reference ever
-    // stops using a window, these differences go to zero and the loosened
-    // tolerances above can come out.
+fn the_two_forms_are_identical() {
+    // The reference once had two implementations of beta and gamma: a
+    // public pair that switched to the lambda = mu limit formula throughout
+    // |1 - kappa| < 1e-4, and a branch-free pair used on its gradient path.
+    // Inside that window the two differed by 6.6e-7, and 50-digit
+    // arithmetic put the branch-free one within 7e-18 of the truth. The
+    // public pair is now the branch-free pair.
+    //
+    // This is the guard on that. Should a threshold switch come back, the
+    // two fields part again and this fails, which is the signal to look at
+    // the reference rather than to widen a tolerance here.
     let suite = load("bdi_primitives");
-    let mut worst_inside: f64 = 0.0;
-    let mut worst_outside: f64 = 0.0;
+    let mut worst: f64 = 0.0;
+    let mut worst_case = String::new();
     for case in cases(&suite) {
-        let (inp, exp) = (&case["inputs"], &case["expected"]);
-        let (lam, mu) = (f(inp, "ins_rate"), f(inp, "del_rate"));
-        let gap = (f(exp, "beta") - f(exp, "beta_smooth")).abs();
-        if (1.0 - lam / mu).abs() < 1e-4 && lam != mu {
-            worst_inside = worst_inside.max(gap);
-        } else {
-            worst_outside = worst_outside.max(gap);
+        let exp = &case["expected"];
+        let gap = (f(exp, "beta") - f(exp, "beta_smooth"))
+            .abs()
+            .max((f(exp, "gamma") - f(exp, "gamma_smooth")).abs());
+        if gap > worst {
+            worst = gap;
+            worst_case = case["name"].as_str().unwrap_or("?").to_string();
         }
     }
-    assert!(
-        worst_outside < 1e-13,
-        "the two forms differ by {worst_outside:e} outside the window, \
-             where they should be the same expression"
+    assert_eq!(
+        worst, 0.0,
+        "the reference's public and branch-free forms differ by {worst:e} at {worst_case}; \
+         a threshold switch has come back"
     );
-    assert!(
-        worst_inside > 1e-9,
-        "the two forms no longer part inside the window (worst {worst_inside:e}); \
-             if the reference dropped its threshold, tighten the tolerances in \
-             tkf91_transition_matrices_match and tkf92_transition_matrices_match"
-    );
+}
+
+#[test]
+fn the_equal_rate_cases_are_exercised() {
+    // The vectors have to keep covering lambda == mu and its neighbourhood,
+    // or the hardest path through this crate would go unchecked while every
+    // test still passed.
+    let suite = load("bdi_primitives");
+    let mut exact = 0;
+    let mut near = 0;
+    for case in cases(&suite) {
+        let inp = &case["inputs"];
+        let (lam, mu) = (f(inp, "ins_rate"), f(inp, "del_rate"));
+        if lam == mu {
+            exact += 1;
+        } else if (1.0 - lam / mu).abs() < 1e-4 {
+            near += 1;
+        }
+    }
+    assert!(exact >= 3, "only {exact} cases at lambda == mu");
+    assert!(near >= 1, "no case near but not at lambda == mu");
 }

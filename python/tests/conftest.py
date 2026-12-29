@@ -177,10 +177,10 @@ def pytest_terminal_summary(terminalreporter, config):
 def require_checkpoint(filename, env_var=None):
     """Return a path to a trained checkpoint, or skip.
 
-    Checkpoints live on the Linux GPU box under python/pfam/ and are not in
-    git. Tests used to hardcode /home/yam/... and raised FileNotFoundError on
-    every other machine; they now skip. Set the env var (or drop the file in
-    python/pfam/) to run them.
+    Checkpoints are trained on a GPU box and are not in git, so these tests
+    skip unless one is to hand. Point TKF_CHECKPOINT_DIR at a directory
+    holding them, set the test's own env var, or drop the file into
+    python/pfam/.
     """
     import os
     import pytest
@@ -189,7 +189,11 @@ def require_checkpoint(filename, env_var=None):
         candidates.append(os.environ[env_var])
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     candidates.append(os.path.join(here, 'pfam', filename))
-    candidates.append(os.path.join('/home/yam/tkf-mixdom/python/pfam', filename))
+    # A shared checkpoint directory, if one is configured. This used to be a
+    # hardcoded path on one GPU box, which meant nothing to anyone else.
+    root = os.environ.get('TKF_CHECKPOINT_DIR')
+    if root:
+        candidates.append(os.path.join(root, filename))
     for p in candidates:
         if os.path.exists(p):
             return p

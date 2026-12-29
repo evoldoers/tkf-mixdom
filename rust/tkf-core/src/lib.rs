@@ -70,7 +70,14 @@ pub fn tkf_kappa(ins_rate: f64, del_rate: f64) -> f64 {
 #[inline]
 pub fn tkf_beta(ins_rate: f64, del_rate: f64, t: f64) -> f64 {
     let eps = del_rate - ins_rate;
-    let r = expm1_ratio(eps * t);
+    // `eps * t` is capped at 300. Above 709.78 `exp_m1` overflows, and the
+    // product `t * r` overflows below that for large `t`; either sends
+    // numerator and denominator both to infinity and `beta` to NaN. The cap
+    // costs nothing, because `beta` is `lambda/mu` to machine precision from
+    // about `eps * t = 40` upward: at 300 the omitted term is of order
+    // `exp(-300)`. The `overflow-regime` conformance case pins this, and
+    // caught this crate returning NaN there before the cap went in.
+    let r = expm1_ratio((eps * t).min(300.0));
     ins_rate * t * r / (del_rate * t * r + 1.0)
 }
 
@@ -85,11 +92,19 @@ pub fn tkf_gamma(ins_rate: f64, del_rate: f64, t: f64) -> f64 {
     let beta = tkf_beta(ins_rate, del_rate, t);
     // `1 - alpha` as `-expm1(-mu t)`, not as `1.0 - exp(-mu t)`. For small
     // `mu t` the subtraction loses most of its digits to cancellation, and
-    // gamma divides by the result: at `mu t = 2e-4` the naive form costs
-    // about 1e-13 absolute, which is the largest disagreement with the
-    // reference anywhere in the conformance vectors.
+    // gamma divides by the result: at `mu t = 5e-6` the naive form costs
+    // 2.2e-12 absolute. The reference formed it the naive way until
+    // 2026-12-28 and now forms it this way, so the two agree.
     let phi = -(-del_rate * t).exp_m1();
-    1.0 - del_rate * beta / (ins_rate * phi.max(1e-30))
+    // At t = 0 both beta and phi vanish and the quotient is 0/0. The limit
+    // is gamma -> 0, since beta ~ lambda t and phi ~ mu t make the quotient
+    // tend to 1. Without this the clamped phi gives 0/1e-30 = 0 and so
+    // gamma = 1, which is the wrong end of the interval. The reference
+    // guards the same way and at the same place.
+    if phi.abs() < 1e-30 {
+        return 0.0;
+    }
+    1.0 - del_rate * beta / (ins_rate * phi)
 }
 
 /// The TKF91 Pair HMM transition matrix.

@@ -1,6 +1,6 @@
 # Rust implementation
 
-Stage 3 of `RELEASE_PLAN.md`, in progress. The JAX implementation in
+In progress. The JAX implementation in
 `python/` stays the reference; this is a port, and it is checked against
 the reference rather than against itself.
 
@@ -15,15 +15,154 @@ cargo build --target wasm32-unknown-unknown --release
 | Crate | What it holds | State |
 |---|---|---|
 | `tkf-core` | BDI primitives, TKF91 and TKF92 transition matrices | done, conformant |
-| `tkf-align` | pair HMM, forward-backward, MEA | not started |
+| `tkf-align` | emissions, banded forward-backward, posteriors, Viterbi, MEA, consistency | all four decoders done and conformant; the memory policy is still unchecked |
 | `tkf-train` | sufficient statistics and M-steps | not started |
 | `tkf-gpu` | `wgpu` backend, native and WebGPU from one shader set | not started |
 | `tkf-cli` | the `tkf` command | not started |
 
-`tkf-core` compiles for `wasm32-unknown-unknown` today. It depends on
+Both crates compile for `wasm32-unknown-unknown` today and depend on
 nothing outside `core` and `std`'s float math, which is the discipline
-`machineboss/rust/fused-plan7` sets and the reason the wasm build needs no
-shim. `serde_json` is a dev-dependency only, for reading the vectors.
+`machineboss/rust/fused-plan7` sets and the reason the wasm build does not
+need a shim. `serde_json` is a dev-dependency only, for reading the
+vectors.
+
+Compiling for that target is not the same as producing a module a browser
+can load. Neither crate declares a `[lib] crate-type`, so the wasm32 build
+emits `libtkf_core.rlib` and `libtkf_align.rlib` and no `.wasm`. That is
+deliberate while both are libraries; the thin `cdylib` crate that produces
+the module is the next piece of work. Read the CI
+step as checking that the code holds no assumption the wasm32 target
+breaks, which is what it does.
+
+`tkf-align` is one level up in generality from `tkf-core`, deliberately.
+`tkf-core` deals in `[[f64; 5]; 5]`, because TKF91 and TKF92 have exactly
+five states; everything in `tkf-align` is runtime-sized, because MixDom has
+`5NK+2`, which is 12 for the `d2f1` model this repository ships and 27 for
+`d5f1`.
+
+### The DP is scaled, not logarithmic
+
+Each anti-diagonal is divided by its own largest entry and the logs of the
+divisors accumulate, so there is no `exp` or `ln` in the inner loop, only
+one correction per advance class per diagonal. Per-**cell** scaling does not
+work here: a Match at `(i, j)` reads diagonal `k-2` while an Insert and a
+Delete read `k-1`, so one cell's predecessors carry different accumulated
+factors. Per-diagonal scaling keeps that difference to a single known ratio.
+
+The reference works in logs, so this is the one place the two
+implementations differ in method rather than in arithmetic. Across all 42
+conformance cases, comparing the log partition function, every posterior and
+every expected transition count, the worst disagreement is **2.0e-14**
+against a tolerance of 1e-10. `the_dp_agrees_with_room_to_spare` measures
+that and fails if it ever comes within a factor of ten of the bound, so the
+tolerance is held to a measurement rather than to taste.
+
+### Viterbi is max-plus, so it stays in logs
+
+Decoding takes the maximum over paths rather than the sum, and a maximum of
+terms needs no scaling to stay in range: the logs simply add. So `viterbi.rs`
+shares the band, the emissions and the state typing with the
+forward-backward, and none of the per-diagonal scaling. It stores one number
+per cell, the winning predecessor state, because the predecessor cell follows
+from the destination state's type.
+
+Two conventions decide whether a port agrees, and both are pinned by
+vectors. **Ties go to the lowest state index**, because the reference picks
+its winner with `argmax`, which takes the first maximal entry, where Rust's
+`Iterator::max_by` takes the last; the loops here compare with a strict `>`.
+**The maximum runs over every predecessor state**, Start and End included,
+which is what lets the cells next to the origin work: the Start row alone
+holds zero while the rest hold the sentinel.
+
+The 42 TKF cases do not in fact produce any ties, which was established by
+flipping the rule and watching every one of them keep passing. The suite
+therefore carries a 43rd case, `tied-match-states`, which splits TKF91's
+Match state into two exactly interchangeable copies so that every match cell
+ties. With the rule flipped that case fails and the others do not, so the
+convention is pinned rather than merely documented.
+
+### MEA charges nothing for a gap
+
+Maximum expected accuracy maximizes the summed posterior of the residue pairs
+it commits to, and there is no gap penalty, no open-and-extend and no gap
+factor. One consequence reverses an expectation and is worth stating before
+anyone reads the code: with an all-zero score matrix the DP returns a **full
+diagonal matching** rather than an empty one, because a diagonal step scores
+the same as a skip and ties go to the diagonal. The gap factor that appears
+elsewhere in the reference belongs to sequence annealing, a different decoder,
+and must not be carried over.
+
+A profile-profile score is an unweighted sum over cross-group sequence pairs
+with no denominator, so entries exceed one freely. Nothing clamps or
+renormalizes them, and a port that stores them in a probability type is wrong.
+A sequence pair with no posterior contributes zero in silence, which is the
+common case rather than the exceptional one.
+
+Two orderings decide most of the output, and both are pinned by vectors that
+fail when they are flipped. **The DP's ties go diagonal, then up, then left**;
+flipping that order fails the `all-zero` case. **UPGMA takes the least
+distance, and on a tie the pair inserted first**, which is what Python's `min`
+over a dict gives; the insertion order starts lexicographic and then gains
+each merge's new cluster at the end, which is why the live distances are a
+`Vec` here rather than a map. Flipping that fails both the pure-tie matrix and
+one of the end-to-end cases.
+
+### What is an argument here rather than a draw
+
+The reference draws its refinement bipartitions from numpy's MT19937, and
+agreeing with it bit for bit would mean porting that generator. So
+`progressive_mea` takes the bipartitions as an argument, and the vectors carry
+the reference's own draws, made by the same numpy calls with the same seed. A
+caller in production supplies whatever it likes. The guide tree is handled the
+same way: `upgma_order` is available and `progressive_mea` takes the merge
+list, so the tree and the merge are checked apart.
+
+Every refinement round is accepted. There is no keep-or-reject test, because
+the previous alignment is itself feasible for the DP, so the objective cannot
+fall.
+
+### The consistency transform, and what a port gets wrong
+
+Each pair's posterior is re-estimated from what every other sequence says about
+it. Four parts are easy to get wrong and each is pinned.
+
+The direct term is counted **twice**, standing for the two witnesses `z = x`
+and `z = y` whose products are the identity times the pair. Counting it once
+halves the weight of the direct evidence against ProbCons and MUSCLE 5, which
+is what the reference did until 2026-11-07. Flipping it fails `two-seq` with
+0.425 against 0.85, exactly half.
+
+Rounds are **synchronous**: round `k+1` reads only round `k`'s matrices. The
+difference from an in-place variant appears *within* a single round, not only
+across rounds, because a pair transformed later in a round would read an
+earlier pair's new value. Five of the nine cases measure a gap large enough to
+catch it, from 8e-2 up to 3e4 at five rounds, and each case carries its
+measured `in_place_gap` so a reader can tell which ones settle the question.
+The four reporting zero have no witness product at all, so they cannot.
+
+Witnesses are the sequences **present in the supplied pairs**, ascending, not
+`0..n`, and one connected to only a single side contributes nothing.
+
+The divisor is the **full sequence count**, not the contributing witnesses and
+not `n - 2`, and nothing is renormalized afterwards. Total mass falls from
+round to round, which is the operator as defined rather than drift to correct.
+The transform is deterministic but not idempotent.
+
+One further point is a definition rather than an optimization: the reverse
+orientation is stored as the transpose of the forward one, never recomputed.
+Recomputing agrees only to about 1e-16, because `(AB)^T` and `B^T A^T` sum in
+different orders, and callers rely on exact symmetry.
+
+### lambda = mu is improper, and no DP case covers it
+
+The transition-to-End column is `(1 - beta)(1 - kappa)`, which vanishes
+identically at `kappa = 1`. The chain then never terminates and `P(x, y)` is
+zero for every finite pair: the sequence-length process is null recurrent.
+The reference reports its `-1e30` sentinel there and this crate reports
+`-inf`, and since both are log 0, pinning the point would pin one sentinel
+against another. The vectors go as close as `kappa = 1 - 2e-5` instead. The
+transition matrices at `lambda = mu` are pinned, by `tkf-core`, where they
+are finite and meaningful.
 
 ## How agreement with the reference is checked
 
@@ -43,37 +182,48 @@ and the reference's own test, `test_conformance_vectors.py`, fails if the
 committed vectors stop matching the code they came from. A change in the
 numerics therefore shows up as a changed vector file in the diff.
 
-## Two places this crate deliberately differs from the reference
+## Two places this crate used to differ from the reference
 
-Both are documented in the vectors themselves, and both make this crate
-the more accurate of the two. They are recorded here because a port that
-silently disagrees with its reference is indistinguishable from a broken
-one.
+Both are closed: the reference adopted this crate's form in each case, so
+the two now agree to the last bit at every case in the vectors. The history
+is kept because it is the reason the vectors carry two fields for the same
+quantity, and because a port that silently disagrees with its reference is
+indistinguishable from a broken one.
 
-**The equal-rate window.** The reference's public `tkf_beta` and
-`tkf_gamma` switch to the exact `lambda == mu` limit whenever
-`|1 - kappa| < 1e-4`, so inside that window they return the limit rather
-than the value at the `kappa` they were given. At `kappa = 0.99998` that
-costs 6.6e-7, which 50-digit arithmetic confirms. This crate uses the
-reparameterization
+**The equal-rate window, closed.** The reference's public `tkf_beta` and
+`tkf_gamma` used to switch to the exact `lambda == mu` limit whenever
+`|1 - kappa| < 1e-4`, so inside that window they returned the limit rather
+than the value at the `kappa` they were given, which at `kappa = 0.99998`
+cost 6.6e-7. This crate instead used
 
 ```text
 beta = lambda t r / (mu t r + 1),   r = expm1(eps t) / (eps t),  eps = mu - lambda
 ```
 
-which is exact at `lambda == mu` and accurate either side of it, with no
-window at all. The reference has that form too, as `_tkf_beta_smooth`, and
-uses it on its gradient path; the vectors carry both values, and this
-crate is checked against the accurate one. Outside the window the two
-agree and the crate is checked against both.
+which is not an approximation: it is the textbook quotient rearranged,
+since `eta - alpha = alpha eps t r` and `mu eta - lambda alpha =
+alpha eps (1 + mu t r)`. It is also defined at `eps = 0`, where `r = 1`
+gives the limit, so one expression covers both regimes. 50-digit arithmetic
+puts it within 7e-18 of the truth at that point against the window's
+6.6e-7.
 
-**`1 - alpha`.** `gamma` divides by it, and the reference forms it as
-`1.0 - exp(-mu t)`, which cancels for small `mu t`. This crate forms it as
-`-expm1(-mu t)`. At `mu t = 5e-6` the two differ by 2.2e-12, and the
-accurate one is nearer the truth, so `gamma` and the D row of each
-transition matrix carry their own looser tolerance in the vectors rather
-than the whole suite being loosened to cover a difference that affects one
-quantity.
+The reference adopted this form on 2026-12-28, so the two implementations
+now agree to the last bit and the vectors' `beta` and `beta_smooth` are
+equal everywhere. `the_two_forms_are_identical` is the guard: it fails if a
+threshold switch ever comes back.
 
-Neither is fixed in the reference here: `bdi.py` is not changed without
-review, by the project's own rule.
+**`1 - alpha`, also closed.** `gamma` divides by it, and the reference
+formed it as `1.0 - exp(-mu t)`, which cancels for small `mu t`; this crate
+forms it as `-expm1(-mu t)`. At `mu t = 5e-6` the two differed by 2.2e-12,
+enough that `gamma` and the D row of each transition matrix carried their
+own looser tolerance. The reference now forms it the same way, the override
+is gone, and every suite holds to 1e-13 with nothing loosened anywhere.
+
+**What the agreement cost.** Two bugs in this crate, both found by adding
+the case that would catch them rather than by reading the code. `zero-time`
+caught `tkf_gamma` returning 1 at `t = 0`, the far end of the interval from
+the limit, because it clamped the vanishing denominator instead of
+returning the limit. `overflow-regime` caught `tkf_beta` returning NaN once
+`(mu - lambda) t` passes 709.78 and `exp_m1` overflows; both sides now cap
+the argument at 300, where `beta` is already `lambda/mu` to within
+1e-130.

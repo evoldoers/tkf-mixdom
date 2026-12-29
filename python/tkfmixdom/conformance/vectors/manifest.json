@@ -3,11 +3,27 @@
  "reference": "tkfmixdom (JAX)",
  "suites": {
   "bdi_primitives": {
-   "cases": 11,
-   "field_tolerances": {
-    "gamma": 1e-11,
-    "gamma_smooth": 1e-11
-   },
+   "cases": 13,
+   "tolerance": 1e-13
+  },
+  "consistency": {
+   "cases": 9,
+   "tolerance": 1e-13
+  },
+  "mea": {
+   "cases": 16,
+   "tolerance": 1e-13
+  },
+  "pair_hmm_dp": {
+   "cases": 42,
+   "tolerance": 1e-10
+  },
+  "pair_hmm_emit": {
+   "cases": 7,
+   "tolerance": 1e-13
+  },
+  "pair_hmm_viterbi": {
+   "cases": 43,
    "tolerance": 1e-13
   },
   "tkf91_stats": {
@@ -16,9 +32,6 @@
   },
   "tkf91_trans": {
    "cases": 11,
-   "field_tolerances": {
-    "row_D": 1e-11
-   },
    "tolerance": 1e-13
   },
   "tkf92_stats": {
@@ -27,9 +40,6 @@
   },
   "tkf92_trans": {
    "cases": 55,
-   "field_tolerances": {
-    "row_D": 1e-11
-   },
    "tolerance": 1e-13
   }
  }

@@ -20,35 +20,50 @@ VECTOR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vectors")
 # they live here and travel in manifest.json. These are absolute, on
 # quantities that are probabilities or O(1) statistics.
 #
-# Most quantities here agree between independent implementations to within
-# a few units in the last place. One does not: gamma divides by 1 - alpha,
-# and the reference forms that as `1 - exp(-mu t)`, which for small mu t
-# throws away most of its significant digits. At the `equal-short-time`
-# case (mu t = 5e-6) an implementation forming the same quantity as
-# -expm1(-mu t), which is accurate, differs from the reference by 2.2e-12,
-# and 60-digit arithmetic puts the accurate one nearer the truth.
+# Absolute, on quantities that are probabilities or O(1) statistics.
 #
-# Loosening the whole suite to cover that would stop it noticing a real
-# error of 1e-13 in alpha or beta, so gamma carries its own bound, and so
-# do the transition-matrix entries that are computed from it: the D row,
-# which uses gamma where the other rows use beta.
-GAMMA_TOLERANCE = 1e-11
-
+# gamma used to carry a looser bound of its own. It divides by 1 - alpha,
+# which the reference formed as `1 - exp(-mu t)`, a subtraction that
+# cancels for small mu t: at mu t = 5e-6 an implementation forming the
+# same quantity accurately, as -expm1(-mu t), differed from the reference
+# by 2.2e-12. The reference now forms it that way too, so the override is
+# gone and gamma holds to the same bound as everything else.
 TOLERANCES = {
     "tkf91_trans": 1e-13,
     "tkf92_trans": 1e-13,
     "bdi_primitives": 1e-13,
     "tkf91_stats": 1e-10,
     "tkf92_stats": 1e-10,
+    # The emission table is one log of a product, so it holds to the same
+    # bound as the transition matrices.
+    "pair_hmm_emit": 1e-13,
+    # The DP sums over exponentially many paths, and the posteriors come
+    # from a forward and a backward table that meet. A different but
+    # equally valid summation order moves the last bits around, so this is
+    # looser than the closed forms above, and no looser than it has to be:
+    # the measured worst case is quoted in vectors/README.md.
+    "pair_hmm_dp": 1e-10,
+    # Viterbi is max-plus, so it adds logs along one path rather than summing
+    # over many, and it holds to the tighter closed-form bound. The bound
+    # applies to log_prob only: the path is discrete and must match exactly.
+    "pair_hmm_viterbi": 1e-13,
+    # MEA sums posteriors along one monotone pairing, so the scores and the
+    # distances hold to the closed-form bound. It applies to those alone: the
+    # pairings, the merge list and the column assignments are discrete and
+    # must match exactly.
+    "mea": 1e-13,
+    # The transform is sums of products of posteriors, so it holds to the
+    # closed-form bound. The matrix products sum in a different order here
+    # than in the reference's BLAS, which is what the last bits are for.
+    "consistency": 1e-13,
 }
 
 # Per-field overrides, read by any implementation checking itself against
-# these vectors. "row_D" names row index 3 of a transition matrix.
-FIELD_TOLERANCES = {
-    "bdi_primitives": {"gamma": GAMMA_TOLERANCE, "gamma_smooth": GAMMA_TOLERANCE},
-    "tkf91_trans": {"row_D": GAMMA_TOLERANCE},
-    "tkf92_trans": {"row_D": GAMMA_TOLERANCE},
-}
+# these vectors. None are needed at present; the mechanism stays because
+# the next suites (the sufficient statistics under autodiff) are likely to
+# want one, and because removing it would silently widen anything that
+# already reads it.
+FIELD_TOLERANCES = {}
 
 # (lambda, mu, t) triples. The equal-rate cases are deliberate: at
 # lambda = mu the textbook expressions for beta and gamma are 0/0, and the
@@ -69,6 +84,26 @@ RATE_CASES = [
     ("pfam-mixfrag", 0.0339, 0.0347, 0.4),
 ]
 
+# Degenerate cases, for the primitives suite only. They are kept out of
+# RATE_CASES because the sufficient-statistic suites run a DP at each case,
+# and t = 0 admits no indel history at all, so those suites would be
+# pinning -inf rather than a number.
+#
+# Both are here because an implementation can pass every case above and
+# still get these wrong, and one did: the Rust port returned gamma = 1 at
+# t = 0, the far end of the interval from the limit, because it clamped the
+# vanishing denominator instead of returning the limit.
+DEGENERATE_CASES = [
+    # t = 0: beta and 1 - alpha both vanish and gamma is their 0/0
+    # quotient. The limit is 0, since beta ~ lambda t and 1 - alpha ~ mu t
+    # make the quotient tend to 1.
+    ("zero-time", 0.05, 0.07, 0.0),
+    # (mu - lambda) t = 800, past the point where exp overflows a double.
+    # beta is lambda/mu here to within 1e-130, and an implementation that
+    # forms expm1((mu - lambda) t) uncapped returns NaN.
+    ("overflow-regime", 1e-4, 0.8, 1000.0),
+]
+
 EXT_CASES = [0.2, 0.5, 0.674, 0.86, 0.95]
 
 
@@ -83,38 +118,47 @@ def _tolist(a):
 def suite_bdi_primitives():
     """alpha, beta, gamma, kappa: everything else is built from these.
 
-    Two values are emitted for beta and gamma, because the reference has
-    two implementations of each and they do not agree everywhere.
+    ``beta_smooth`` and ``gamma_smooth`` are emitted alongside ``beta``
+    and ``gamma`` and are now equal to them, which is the point of
+    recording both.
 
-    ``beta`` and ``gamma`` are what the public ``tkf_beta`` and
-    ``tkf_gamma`` return. Those switch to the exact lambda = mu limit
-    whenever |1 - kappa| < 1e-4, so inside that window they return the
-    limit rather than the value at the kappa they were given.
+    Until 2026-12-28 the public ``tkf_beta`` and ``tkf_gamma`` switched to
+    the exact lambda = mu limit formula whenever |1 - kappa| < 1e-4, so
+    inside that window they returned the limit rather than the value at
+    the kappa they were given: at kappa = 0.99998 that was wrong by
+    6.6e-7. They now use the reparameterization
 
-    ``beta_smooth`` and ``gamma_smooth`` come from the reparameterization
-    beta = lambda t r / (mu t r + 1) with r = expm1(eps t)/(eps t),
-    eps = mu - lambda, which has no branch and is accurate at and around
-    kappa = 1 alike.
+        beta = lambda t r / (mu t r + 1),  r = expm1(eps t)/(eps t)
 
-    At the ``near-equal`` case, kappa = 0.99998, the two differ by 6.6e-7,
-    and 50-digit arithmetic puts the smooth one within 7e-18 of the truth.
-    **A port should implement the smooth form** and check against
-    ``beta_smooth``; ``beta`` is recorded so that agreement with today's
-    reference can also be measured.
+    with eps = mu - lambda, which is algebraically identical to the
+    textbook quotient and is also exact at eps = 0, so there is no window
+    and nothing to switch. The private ``_tkf_beta_smooth`` that the
+    gradient path used is now an alias of the public function.
+
+    Both fields are kept so that the two can be compared: a port, and the
+    reference itself, should find them equal to the last bit at every
+    case. ``rust/tkf-core`` asserts exactly that, so the window cannot
+    come back unnoticed.
     """
     from tkfmixdom.jax.core.bdi import (tkf_alpha, tkf_beta, tkf_gamma, tkf_kappa,
                                         _tkf_beta_smooth, _tkf_gamma_smooth)
     cases = []
-    for name, lam, mu, t in RATE_CASES:
+    for name, lam, mu, t in RATE_CASES + DEGENERATE_CASES:
         b, g = float(tkf_beta(lam, mu, t)), float(tkf_gamma(lam, mu, t))
         bs, gs = float(_tkf_beta_smooth(lam, mu, t)), float(_tkf_gamma_smooth(lam, mu, t))
-        inside = abs(1.0 - lam / mu) < 1e-4
-        if inside and lam != mu:
-            note = ("inside the public API's equal-rate window but not at "
-                    "lambda = mu, so beta and beta_smooth disagree; "
-                    "beta_smooth is the accurate one")
-        elif lam == mu:
-            note = "lambda = mu exactly: beta is the limit lambda t / (1 + lambda t)"
+        if lam == mu:
+            note = ("lambda = mu exactly, where the textbook quotient is 0/0; "
+                    "beta is the limit lambda t / (1 + lambda t)")
+        elif abs(1.0 - lam / mu) < 1e-4:
+            note = ("inside what used to be the reference's equal-rate "
+                    "window: beta and beta_smooth agreed to 6.6e-7 before "
+                    "2026-12-28 and are identical now")
+        elif t == 0.0:
+            note = ("t = 0: beta and 1 - alpha both vanish, so gamma is a "
+                    "0/0 whose limit is 0, not 1")
+        elif (mu - lam) * t > 709.78:
+            note = ("(mu - lambda) t is past the overflow point of exp; "
+                    "beta is lambda/mu to within 1e-130")
         else:
             note = ""
         cases.append({
@@ -228,12 +272,645 @@ def suite_tkf92_stats():
     return cases
 
 
+def _jc69_4():
+    """A 4-letter Jukes-Cantor rate matrix and its equilibrium.
+
+    Four letters rather than the protein alphabet's twenty, so that a whole
+    emission table fits in a vector file a person can read. The emission
+    builder is generic in the alphabet size: it pads the substitution matrix
+    to A+1 and puts the wildcard at index A.
+    """
+    from tkfmixdom.jax.core.ctmc import rate_matrix_jc69
+    return rate_matrix_jc69(4)
+
+
+# Sequence pairs for the DP suites, over the 4-letter alphabet.
+#
+# `padded` is the pair whose lengths are 9 and 9. The geometric bins in
+# dp/hmm.py run ... 8, 10, 12 ..., so 9 pads to 10 in both axes and the DP
+# runs on a grid a row and a column larger than the sequences. Padding must
+# not change the answer, and this is the case that would catch it if it did.
+DP_PAIRS = [
+    ("short", [0, 1, 2], [0, 2, 1, 3]),
+    ("equal-length", [0, 1, 2, 3], [3, 2, 1, 0]),
+    ("x-longer", [0, 1, 2, 3, 1, 0], [0, 3]),
+    ("y-longer", [2, 1], [2, 0, 1, 3, 3, 1]),
+    ("single", [1], [1]),
+    ("identical", [0, 1, 2, 3], [0, 1, 2, 3]),
+    ("padded", [0, 1, 2, 3, 0, 1, 2, 3, 0], [1, 2, 3, 0, 1, 2, 3, 0, 1]),
+]
+
+# Indel parameters for the DP suites.
+#
+# The last is kappa = 1 - 2e-5, as near lambda = mu as the DP can be taken.
+# **lambda = mu itself is not here, because the model is improper there.** The
+# transition-to-End column is (1 - beta)(1 - kappa), which vanishes identically
+# at kappa = 1, so the chain never terminates and P(x, y) = 0 for every finite
+# pair: the sequence-length process is null recurrent. The reference returns
+# its -1e30 sentinel and an implementation working in plain logs returns -inf,
+# and both are log 0, so pinning the point would be pinning one sentinel
+# against another rather than a number. The transition matrices at lambda = mu
+# are still pinned, by `tkf91_trans` and `tkf92_trans`, where they are finite
+# and meaningful.
+DP_RATES = [
+    ("typical", 0.03, 0.04, 0.5),
+    ("pfam-tkf92", 0.0311, 0.0317, 0.4),
+    ("near-equal", 0.05, 0.050001, 0.7),
+]
+
+
+def suite_pair_hmm_emit():
+    """The log emission table, which the 2D DP consumes.
+
+    Pinned separately from the recursion so that a port whose DP disagrees
+    can tell which half is at fault. Two conventions here are easy to get
+    wrong and are both pinned by these numbers: row 0 and column 0 hold a
+    dummy emission computed from residue index 0 rather than a neutral
+    value, because the grid cell (i,j) emits the pair that ARRIVES at it;
+    and the substitution matrix is padded to A+1 with log-probability 0 at
+    index A, so a wildcard residue emits with probability 1.
+    """
+    import jax.numpy as jnp
+    from tkfmixdom.jax.dp.hmm import pair_hmm_emissions
+    from tkfmixdom.jax.models.left_regular import make_tkf91_pair_hmm
+
+    Q, pi = _jc69_4()
+    _, state_types, sub_matrix, _ = make_tkf91_pair_hmm(0.03, 0.04, 0.5, Q, pi)
+    cases = []
+    for pair_name, x, y in DP_PAIRS:
+        emit = pair_hmm_emissions(
+            state_types, jnp.array(x), jnp.array(y), sub_matrix, pi)
+        cases.append({
+            "name": pair_name,
+            "inputs": {
+                "x": list(x),
+                "y": list(y),
+                "sub_matrix": _tolist(sub_matrix),
+                "pi": _tolist(pi),
+                "state_types": [int(v) for v in _tolist(state_types)],
+            },
+            "expected": {"log_emit": _tolist(emit)},
+            "notes": ("log_emit is (len(x)+1, len(y)+1, n_states), indexed "
+                      "[i][j][state]; state order S, M, I, D, E and type "
+                      "codes S=0, M=1, I=2, D=3, E=4. Rows and columns are "
+                      "NOT padded here: padding happens inside the DP."),
+        })
+    return cases
+
+
+def suite_pair_hmm_dp():
+    """Forward-backward on the 2D pair-HMM grid.
+
+    Each case gives the transition matrix and the emission inputs, and
+    expects the log partition function, the posterior occupancies and the
+    expected transition counts. The transition matrix is an INPUT rather
+    than something the port rebuilds, so that a failure here is a failure of
+    the recursion and not of `tkf91_trans`, which its own suite already
+    pins.
+
+    Three conventions a port gets wrong by default are pinned by these
+    numbers. The End state is found by scanning `state_types` for the code
+    4, not taken to be the last column: it is index 4 for TKF91 and TKF92
+    but index 1 for MixDom. The backward value at the real corner is set to
+    the transition-to-End column and carries no continuation mass. And the
+    answer must not depend on padding, which the `padded` pair, 9 against 9
+    where the bins step 8 to 10, is here to establish.
+
+    See `DP_RATES` for why lambda = mu is absent: the model is improper
+    there, and the suite would be pinning a sentinel rather than a value.
+    """
+    import jax.numpy as jnp
+    import numpy as np
+    from tkfmixdom.jax.dp.hmm import forward_backward_2d
+    from tkfmixdom.jax.models.left_regular import (
+        make_tkf91_pair_hmm, make_tkf92_pair_hmm)
+
+    Q, pi = _jc69_4()
+    cases = []
+    for rate_name, lam, mu, t in DP_RATES:
+        for model, ext in (("tkf91", None), ("tkf92", 0.674)):
+            if model == "tkf91":
+                lt, st, sm, _ = make_tkf91_pair_hmm(lam, mu, t, Q, pi)
+            else:
+                lt, st, sm, _ = make_tkf92_pair_hmm(lam, mu, t, ext, Q, pi)
+            for pair_name, x, y in DP_PAIRS:
+                xa, ya = jnp.array(x), jnp.array(y)
+                log_prob, post, exp_trans = forward_backward_2d(
+                    lt, st, xa, ya, sm, pi)
+                # Posteriors come back at the padded grid size; the real
+                # grid is what a port is asked to reproduce.
+                post = np.asarray(post)[:len(x) + 1, :len(y) + 1, :]
+                inputs = {
+                    "x": list(x),
+                    "y": list(y),
+                    "ins_rate": lam,
+                    "del_rate": mu,
+                    "t": t,
+                    "log_trans": _tolist(lt),
+                    "state_types": [int(v) for v in _tolist(st)],
+                    "sub_matrix": _tolist(sm),
+                    "pi": _tolist(pi),
+                }
+                if ext is not None:
+                    inputs["ext"] = ext
+                cases.append({
+                    "name": f"{model}-{rate_name}-{pair_name}",
+                    "inputs": inputs,
+                    "expected": {
+                        "log_prob": float(log_prob),
+                        "posteriors": _tolist(post),
+                        "expected_trans": _tolist(exp_trans),
+                    },
+                    "notes": ("posteriors are (len(x)+1, len(y)+1, "
+                              "n_states) on the REAL grid, trimmed from the "
+                              "padded one the reference returns; "
+                              "expected_trans is (n_states, n_states), "
+                              "indexed [from][to]"),
+                })
+    return cases
+
+
+def suite_pair_hmm_viterbi():
+    """Viterbi decoding: the single most probable path, and its score.
+
+    This suite differs from every other one in kind, because most of what it
+    pins is DISCRETE. The score is a float and holds to the usual bound, but
+    the path is a sequence of integer triples that must match exactly. A port
+    whose score agrees to 1e-13 while its path differs by one step has a real
+    disagreement, and only the path shows it.
+
+    Three conventions carry the suite, each of which a reasonable
+    implementation gets wrong by default.
+
+    Ties go to the LOWEST state index. The reference takes its winner with
+    ``jnp.argmax``, which returns the first maximal entry, where Rust's
+    ``Iterator::max_by`` returns the last. The TKF cases below do NOT produce
+    ties, which was established by flipping the rule and watching all of them
+    keep passing, so the last case, ``tied-match-states``, is built to force
+    them.
+
+    The maximum runs over EVERY predecessor state, Start and End included. At
+    a cell next to the origin the Start row wins, because it alone holds zero
+    while the rest hold the sentinel.
+
+    The path opens at ``(0, 0, start)`` and closes at ``(Lx, Ly, v)`` with v
+    the last emitting state. The End state is not a step of the path, though
+    the transition into it is in the score.
+
+    The reference is ``viterbi_2d``, which is a plain Python loop and is not
+    jitted, so it works at real sequence length with no geometric padding.
+    That is why these cases are small.
+    """
+    import jax.numpy as jnp
+    from tkfmixdom.jax.dp.hmm import viterbi_2d
+    from tkfmixdom.jax.models.left_regular import (
+        make_tkf91_pair_hmm, make_tkf92_pair_hmm)
+
+    Q, pi = _jc69_4()
+    cases = []
+    for rate_name, lam, mu, t in DP_RATES:
+        for model, ext in (("tkf91", None), ("tkf92", 0.674)):
+            if model == "tkf91":
+                lt, st, sm, _ = make_tkf91_pair_hmm(lam, mu, t, Q, pi)
+            else:
+                lt, st, sm, _ = make_tkf92_pair_hmm(lam, mu, t, ext, Q, pi)
+            for pair_name, x, y in DP_PAIRS:
+                log_prob, path = viterbi_2d(
+                    lt, st, jnp.array(x), jnp.array(y), sm, pi)
+                inputs = {
+                    "x": list(x),
+                    "y": list(y),
+                    "ins_rate": lam,
+                    "del_rate": mu,
+                    "t": t,
+                    "log_trans": _tolist(lt),
+                    "state_types": [int(v) for v in _tolist(st)],
+                    "sub_matrix": _tolist(sm),
+                    "pi": _tolist(pi),
+                }
+                if ext is not None:
+                    inputs["ext"] = ext
+                cases.append({
+                    "name": f"{model}-{rate_name}-{pair_name}",
+                    "inputs": inputs,
+                    "expected": {
+                        "log_prob": float(log_prob),
+                        "path": [[int(i), int(j), int(v)] for i, j, v in path],
+                    },
+                    "notes": ("path is a list of [i, j, state] triples from "
+                              "(0, 0, start) to (Lx, Ly, last emitting "
+                              "state), inclusive of both; the End state is "
+                              "not a step. It must match EXACTLY: it is "
+                              "discrete, so the suite tolerance applies to "
+                              "log_prob alone"),
+                })
+
+    # A machine built to force exact ties, because none of the cases above
+    # produce any: flipping the tie rule leaves every one of them passing,
+    # which was measured, so without this case the convention is documented
+    # and unpinned.
+    #
+    # TKF91's Match state is split into two that are exactly interchangeable.
+    # Every transition into Match is halved and given to each, and both carry
+    # the same outgoing row and the same emission, so the two score
+    # identically at every cell. The reference's argmax then takes the lower
+    # index, state 1, everywhere. A port whose tie goes the other way returns
+    # state 2 and the same score, which is why only the path catches it.
+    lt5, st5, sm5, _ = make_tkf91_pair_hmm(0.03, 0.04, 0.5, Q, pi)
+    import numpy as np
+    tkf = np.exp(np.asarray(lt5))
+    S_, M_, I_, D_, E_ = 0, 1, 2, 3, 4
+    src = [S_, M_, M_, I_, D_, E_]        # which old row each new state copies
+    dst = [S_, M_, M_, I_, D_, E_]        # which old column each new state is
+    split = [False, True, True, False, False, False]
+    t6 = np.zeros((6, 6))
+    for u in range(6):
+        for v in range(6):
+            w = tkf[src[u], dst[v]]
+            t6[u, v] = w / 2.0 if split[v] else w
+    with np.errstate(divide="ignore"):
+        lt6 = np.where(t6 > 0.0, np.log(t6), -1e30)
+    st6 = [0, 1, 1, 2, 3, 4]
+    x, y = [0, 1, 2, 3], [0, 2, 1]
+    log_prob, path = viterbi_2d(
+        jnp.asarray(lt6), jnp.asarray(st6),
+        jnp.array(x), jnp.array(y), sm5, pi)
+    cases.append({
+        "name": "tied-match-states",
+        "inputs": {
+            "x": x,
+            "y": y,
+            "ins_rate": 0.03,
+            "del_rate": 0.04,
+            "t": 0.5,
+            "log_trans": _tolist(lt6),
+            "state_types": st6,
+            "sub_matrix": _tolist(sm5),
+            "pi": _tolist(pi),
+        },
+        "expected": {
+            "log_prob": float(log_prob),
+            "path": [[int(i), int(j), int(v)] for i, j, v in path],
+        },
+        "notes": ("TKF91 with its Match state split into two exactly "
+                  "interchangeable copies, states 1 and 2, so every match "
+                  "cell ties. The reference breaks the tie toward the LOWER "
+                  "state index, so the path uses state 1 and never state 2. "
+                  "An implementation whose tie goes to the last maximal "
+                  "entry, which is what Rust's Iterator::max_by does, "
+                  "returns the identical score with state 2 in the path"),
+    })
+    return cases
+
+
+def suite_mea():
+    """Maximum expected accuracy: the DP, the guide tree and the progressive merge.
+
+    Almost everything here is DISCRETE. The pairings, the merge list and the
+    column assignments are integers that must match exactly; only the scores
+    and the distances carry a tolerance. A port that agrees on every score and
+    disagrees on one pairing has a real disagreement, and only the discrete
+    fields show it.
+
+    Three conventions carry the suite.
+
+    Gaps are FREE. There is no gap penalty, no open-and-extend and no gap
+    factor, so the only trade-off is one match score against another. The
+    ``all-zero`` case is here to make that unmissable: with nothing to gain
+    anywhere the DP still returns a FULL diagonal matching rather than an
+    empty one. A port carrying over the gap factor from sequence annealing,
+    which is a different decoder, fails that case immediately.
+
+    Ties go DIAGONAL, then up, then left, from the reference's
+    ``where(diag >= best, 1, where(up >= best, 2, 3))``. Since gaps cost
+    nothing and zeros are everywhere, ties are the normal case rather than the
+    exception, so this ordering decides most of the output. The ``uniform``
+    case consists of nothing but ties.
+
+    Profile-profile scores are an unweighted SUM over cross-group sequence
+    pairs with no denominator, so entries exceed one freely and must not be
+    clamped or renormalised. Pairs with no posterior contribute zero in
+    silence.
+
+    The refinement bipartitions are recorded as INPUTS rather than drawn.  The
+    reference takes them from numpy's MT19937, which a port would have to
+    reproduce bit for bit to agree; recording them keeps the comparison exact
+    without anyone porting a generator. They are drawn here by the same numpy
+    calls the reference makes, with the same seed, so the reference's own run
+    uses these very partitions. The merge list is recorded for the same
+    reason, and the distances alongside it, so that the guide tree and the
+    progressive merge can be checked apart.
+    """
+    import numpy as np
+    from tkfmixdom.jax.tree.fsa_anneal import (
+        _dense_posteriors, _mea_dp, _upgma_order, progressive_mea_align)
+
+    cases = []
+
+    # --- the pairwise DP, on score matrices given directly -----------------
+    def ridge(n, m, floor, peak, offs):
+        S = np.full((n, m), floor)
+        for r, c in offs:
+            S[r, c] = peak
+        return S
+
+    rng = np.random.RandomState(7)
+    dp_cases = [
+        ("all-zero", np.zeros((4, 4))),
+        ("uniform", np.full((3, 3), 0.5)),
+        ("clean-diagonal", np.eye(4) * 0.95),
+        ("ridge-offset", ridge(5, 4, 0.01, 0.9, [(1, 0), (2, 1), (3, 2)])),
+        ("one-row", np.array([[0.1, 0.8, 0.2, 0.4]])),
+        ("one-column", np.array([[0.1], [0.8], [0.2]])),
+        ("empty-rows", np.zeros((0, 3))),
+        ("empty-cols", np.zeros((3, 0))),
+        ("wide", rng.rand(3, 7)),
+        ("tall", rng.rand(7, 3)),
+        ("two-equal-ridges", ridge(4, 4, 0.0, 0.5,
+                                   [(0, 0), (1, 1), (0, 1), (1, 2)])),
+    ]
+    for name, S in dp_cases:
+        score, pairs = _mea_dp(np.asarray(S, dtype=np.float64))
+        cases.append({
+            "name": f"mea_dp-{name}",
+            "kind": "mea_dp",
+            "inputs": {
+                "n": int(S.shape[0]),
+                "m": int(S.shape[1]),
+                "score_matrix": _tolist(np.asarray(S, dtype=np.float64)),
+            },
+            "expected": {
+                "score": float(score),
+                "pairs": [[int(i), int(j)] for i, j in pairs],
+            },
+            "notes": ("score_matrix is n by m row-major; pairs are "
+                      "[row, col], strictly increasing in both. Gaps are "
+                      "free, so an all-zero matrix pairs everything"),
+        })
+
+    # --- UPGMA, including a matrix of nothing but ties ---------------------
+    tie = np.full((4, 4), 0.5)
+    np.fill_diagonal(tie, 0.0)
+    close = np.array([[0.0, 0.8, 0.1, 0.9],
+                      [0.8, 0.0, 0.7, 0.2],
+                      [0.1, 0.7, 0.0, 0.6],
+                      [0.9, 0.2, 0.6, 0.0]])
+    for name, D in (("ties", tie), ("distinct", close)):
+        merges = _upgma_order(D.shape[0], D)
+        cases.append({
+            "name": f"upgma-{name}",
+            "kind": "upgma",
+            "inputs": {"n": int(D.shape[0]), "dist": _tolist(D)},
+            "expected": {
+                "merges": [[[int(v) for v in A], [int(v) for v in B]]
+                           for A, B in merges],
+            },
+            "notes": ("merges are (group, group) with the root last. The "
+                      "least distance wins, and a tie goes to the pair "
+                      "inserted first, which starts lexicographic and then "
+                      "gains each merge's new cluster at the end"),
+        })
+
+    # --- the progressive merge, end to end --------------------------------
+    for case_name, n_seqs, lengths, seed, refine_iters in (
+            ("three-seq", 3, [5, 4, 6], 42, 0),
+            ("four-seq-refined", 4, [4, 5, 4, 3], 42, 3),
+            ("sparse-pairs", 4, [4, 4, 4, 4], 7, 2),
+    ):
+        r = np.random.RandomState(1000 + n_seqs)
+        pair_posteriors = {}
+        for x in range(n_seqs):
+            for y in range(x + 1, n_seqs):
+                # "sparse-pairs" leaves one pair absent, which is ordinary:
+                # the reference's pair selection leaves most pairs out, and a
+                # missing pair contributes zero rather than raising.
+                if case_name == "sparse-pairs" and (x, y) == (0, 3):
+                    continue
+                P = r.rand(lengths[x], lengths[y]) * 0.6
+                for d in range(min(lengths[x], lengths[y])):
+                    P[d, d] = 0.9
+                pair_posteriors[(x, y)] = P
+
+        # The reference's own bipartitions, drawn by the same numpy calls it
+        # makes, so its run and these vectors use the same ones.
+        rng_ref = np.random.RandomState(seed)
+        sides = []
+        for _ in range(refine_iters):
+            side = rng_ref.rand(n_seqs) < 0.5
+            if side.all() or (~side).all():
+                k = rng_ref.randint(n_seqs)
+                side[k] = ~side[k]
+            sides.append([bool(v) for v in side])
+
+        dense = _dense_posteriors(pair_posteriors)
+        dist = np.ones((n_seqs, n_seqs))
+        for x in range(n_seqs):
+            for y in range(x + 1, n_seqs):
+                P = dense.get((x, y))
+                if P is None or lengths[x] == 0 or lengths[y] == 0:
+                    continue
+                sc, _ = _mea_dp(P)
+                ea = sc / max(1, min(lengths[x], lengths[y]))
+                dist[x, y] = dist[y, x] = 1.0 - ea
+        merges = _upgma_order(n_seqs, dist)
+
+        cols, n_cols = progressive_mea_align(
+            n_seqs, lengths, pair_posteriors,
+            consistency_iters=0, refine_iters=refine_iters, seed=seed)
+
+        cases.append({
+            "name": f"progressive-{case_name}",
+            "kind": "progressive",
+            "inputs": {
+                "n_seqs": n_seqs,
+                "seq_lengths": [int(v) for v in lengths],
+                "pairs": [
+                    {
+                        "x": int(x), "y": int(y),
+                        "rows": int(P.shape[0]), "cols": int(P.shape[1]),
+                        "p": _tolist(P),
+                    }
+                    for (x, y), P in sorted(pair_posteriors.items())
+                ],
+                "merges": [[[int(v) for v in A], [int(v) for v in B]]
+                           for A, B in merges],
+                "refinements": sides,
+            },
+            "expected": {
+                "expected_accuracy_distances": _tolist(dist),
+                "col_assignments": [[int(c) for c in a] for a in cols],
+                "n_cols": int(n_cols),
+            },
+            "notes": ("refinements are one boolean per sequence per round, "
+                      "recorded rather than drawn, and are the very ones the "
+                      "reference's run used. merges is the guide tree with "
+                      "the root last. A port may either consume merges or "
+                      "rebuild it from the distances"),
+        })
+
+    return cases
+
+
+def suite_consistency():
+    """The probabilistic consistency transform.
+
+    Each pair's posterior is re-estimated from what every other sequence says
+    about it, which is the step that lets a pairwise decoder behave as though
+    it had seen the whole family. Four parts of it are easy to get wrong, and
+    each has a case here.
+
+    The direct term is counted TWICE, standing for the two witnesses z = x and
+    z = y whose products are the identity times the pair. The reference
+    counted it once until 2026-11-07, which halves the weight of the direct
+    evidence against ProbCons and MUSCLE 5. The ``two-seq`` case isolates the
+    factor: with no third sequence there is no witness, so the answer is
+    2P/n, and at n = 2 that is the input unchanged.
+
+    Rounds are SYNCHRONOUS. Round k+1 reads only round k's matrices, never one
+    already rewritten within round k+1. Reading and writing one store is a
+    different operator, and the difference appears WITHIN a single round, not
+    only across rounds, because a pair transformed later in a round would read
+    an earlier pair's new value. Each case therefore carries
+    ``in_place_gap``, the largest disagreement measured against an in-place
+    variant run here at generation time, so a reader can tell which cases
+    discriminate the two and which cannot. A case with no witness product at
+    all, such as ``two-seq`` or ``one-sided-witness``, necessarily reports
+    zero and settles nothing about round semantics; the cases with three or
+    more fully connected sequences report between 8e-2 and 3e4.
+
+    Witnesses are the sequences PRESENT IN THE SUPPLIED PAIRS, ascending, not
+    range(n_seqs), and one connected to only a single side contributes
+    nothing. ``one-sided-witness`` covers that.
+
+    The divisor is the FULL sequence count, not the number of contributing
+    witnesses and not n - 2, and nothing is renormalised afterwards: the total
+    mass falls from round to round, which is the operator as defined rather
+    than drift to correct. ``explicit-n`` pins the divisor by passing one
+    larger than the indices present.
+
+    The reverse orientation is the transpose of the forward one rather than a
+    second computation, so the output is exactly symmetric. A port that
+    recomputes it agrees only to about 1e-16 and breaks callers that rely on
+    the symmetry.
+    """
+    import numpy as np
+    from tkfmixdom.jax.tree.fsa_anneal import consistency_transform
+
+    def mk(n_seqs, lengths, seed, drop=()):
+        r = np.random.RandomState(seed)
+        out = {}
+        for x in range(n_seqs):
+            for y in range(x + 1, n_seqs):
+                if (x, y) in drop:
+                    continue
+                P = r.rand(lengths[x], lengths[y]) * 0.5
+                for d in range(min(lengths[x], lengths[y])):
+                    P[d, d] = 0.85
+                out[(x, y)] = P
+        return out
+
+    specs = [
+        ("two-seq", mk(2, [3, 3], 11), 1, None),
+        ("three-seq-1", mk(3, [3, 4, 3], 12), 1, None),
+        ("three-seq-2", mk(3, [3, 4, 3], 12), 2, None),
+        ("three-seq-5", mk(3, [3, 4, 3], 12), 5, None),
+        ("four-seq-ragged", mk(4, [2, 5, 3, 4], 13), 2, None),
+        ("one-sided-witness", mk(3, [3, 3, 3], 14, drop=((1, 2),)), 1, None),
+        ("explicit-n", mk(3, [3, 3, 3], 15), 1, 6),
+        ("zero-rounds", mk(3, [3, 3, 3], 16), 0, None),
+    ]
+
+    # Both orientations supplied for one pair, so the first-inserted wins and
+    # the output's symmetry can be read directly.
+    both = mk(3, [2, 3, 2], 17)
+    both[(1, 0)] = np.asarray(both[(0, 1)]).T.copy()
+    specs.append(("both-orientations", both, 1, None))
+
+    def _in_place(pp, n_iters, n_seqs=None):
+        """The operator a port writes by accident: one store, updated as it goes.
+
+        Here only to measure whether a case can tell it from the real
+        transform. Never a reference for anything.
+        """
+        dense = {(i, j): np.asarray(a, dtype=np.float64)
+                 for (i, j), a in pp.items() if i != j}
+        for (i, j) in list(dense):
+            dense.setdefault((j, i), dense[(i, j)].T)
+        seqs = sorted({k for key in dense for k in key})
+        n = n_seqs or max(seqs) + 1
+        for _ in range(int(n_iters)):
+            done = set()
+            for (x, y) in list(dense.keys()):
+                if (x, y) in done or (y, x) in done:
+                    continue
+                acc = 2.0 * dense[(x, y)]
+                for z in seqs:
+                    if z in (x, y):
+                        continue
+                    a, b = dense.get((x, z)), dense.get((z, y))
+                    if a is None or b is None:
+                        continue
+                    acc = acc + a @ b
+                P = acc / n
+                dense[(x, y)] = P          # written back now, not to a new store
+                dense[(y, x)] = P.T
+                done.add((x, y))
+        return {k: dense[k] for k in pp if k[0] != k[1] and k in dense}
+
+    cases = []
+    for name, pp, iters, n_seqs in specs:
+        out = consistency_transform(pp, n_iters=iters, n_seqs=n_seqs)
+        bad = _in_place(pp, iters, n_seqs)
+        gap = max((float(np.abs(np.asarray(out[k]) - np.asarray(bad[k])).max())
+                   for k in out), default=0.0)
+        cases.append({
+            "name": name,
+            "inputs": {
+                "n_iters": int(iters),
+                "n_seqs": n_seqs,
+                "pairs": [
+                    {
+                        "x": int(x), "y": int(y),
+                        "rows": int(np.asarray(P).shape[0]),
+                        "cols": int(np.asarray(P).shape[1]),
+                        "p": _tolist(np.asarray(P, dtype=np.float64)),
+                    }
+                    for (x, y), P in pp.items()
+                ],
+            },
+            "in_place_gap": gap,
+            "expected": {
+                "pairs": [
+                    {
+                        "x": int(x), "y": int(y),
+                        "rows": int(P.shape[0]), "cols": int(P.shape[1]),
+                        "p": _tolist(P),
+                    }
+                    for (x, y), P in out.items()
+                ],
+            },
+            "notes": ("pairs come back in the SAME orientations and the same "
+                      "order as the input, so a caller that supplied only "
+                      "(x, y) gets only (x, y). n_seqs null means infer it as "
+                      "one past the largest index present. in_place_gap is "
+                      "how far this case's answer sits from the one an "
+                      "in-place implementation gives, measured at generation "
+                      "time: zero means the case cannot discriminate the two"),
+        })
+    return cases
+
+
 SUITES = {
     "bdi_primitives": suite_bdi_primitives,
     "tkf91_trans": suite_tkf91_trans,
     "tkf92_trans": suite_tkf92_trans,
     "tkf91_stats": suite_tkf91_stats,
     "tkf92_stats": suite_tkf92_stats,
+    "pair_hmm_emit": suite_pair_hmm_emit,
+    "pair_hmm_dp": suite_pair_hmm_dp,
+    "pair_hmm_viterbi": suite_pair_hmm_viterbi,
+    "mea": suite_mea,
+    "consistency": suite_consistency,
 }
 
 

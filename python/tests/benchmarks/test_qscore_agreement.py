@@ -13,10 +13,17 @@ from tkfmixdom.jax.evaluate.metrics import sp_score, tc_score
 from tkfmixdom.jax.util.data import compute_sp_score, compute_tc_score
 
 HERE = os.path.join(os.path.dirname(__file__), 'data', 'qscore_fixtures')
-CASES = json.load(open(os.path.join(HERE, 'qscore_results.json')))['cases']
+_INDEX = os.path.join(HERE, 'qscore_results.json')
+# Read at import, so a missing fixture has to be handled here rather than in a
+# test body. Loading it unguarded aborts COLLECTION with FileNotFoundError,
+# which takes down the whole run and looks nothing like a missing fixture.
+CASES = json.load(open(_INDEX))['cases'] if os.path.exists(_INDEX) else []
+pytestmark = pytest.mark.skipif(
+    not CASES, reason=f'qscore fixtures are not present at {HERE}')
 
 
-@pytest.mark.parametrize('case', CASES, ids=[c['family'] for c in CASES])
+@pytest.mark.parametrize('case', CASES or [None],
+                         ids=[c['family'] for c in CASES] or ['no-fixtures'])
 def test_matches_qscore(case):
     test = parse_fasta(os.path.join(HERE, case['test']))
     ref = parse_fasta(os.path.join(HERE, case['ref']))

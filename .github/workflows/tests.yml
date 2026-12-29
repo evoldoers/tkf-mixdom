@@ -22,10 +22,19 @@ jobs:
     name: base install (no JAX)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
+      # Needed before any `uv pip install --system`. The runner's own Python
+      # is externally managed (PEP 668), so installing into it exits 2 with
+      # "Virtual environments were not considered due to the --system flag".
+      # The jobs that pass all had this step already; the three that did not
+      # have it all failed at their first install, which is what the
+      # published repo's CI showed once it could be read.
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
       - name: Install without the jax extra
         run: uv pip install --system -e . pytest
       - name: JAX must not be installed
@@ -44,11 +53,11 @@ jobs:
       matrix:
         python-version: ['3.10', '3.13']
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install with the jax extra
@@ -62,10 +71,13 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
       - name: Install with the jax extra
         run: uv pip install --system -e '.[jax,shards,viz]' pytest mpmath
       # Levels 5 (GPU) and 6 (stochastic, failures expected) stay out, as
@@ -74,13 +86,13 @@ jobs:
         timeout-minutes: 90
 
   rust:
-    name: rust (tkf-core, conformance and wasm32)
+    name: rust (tkf-core, tkf-align, conformance and wasm32)
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: rust
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -96,15 +108,25 @@ jobs:
       # without the reference's dependencies.
       - name: Tests, conformance vectors included
         run: cargo test --all
-      - name: Builds for the browser
+      # Compiles for the browser's target. It does NOT yet produce a module a
+      # browser can load: neither crate declares a `[lib] crate-type`, so this
+      # emits rlib files and no .wasm. That is deliberate for now, since both
+      # are libraries, and the thin cdylib crate that will produce the module
+      # is the next piece of work on the Rust side. Until it
+      # exists, read this step as "the code holds no assumption the wasm32
+      # target breaks", which is what it checks, and not as a loadable artifact.
+      - name: Compiles for the browser's target
         run: cargo build --all --target wasm32-unknown-unknown --release
 
   lint:
     name: metadata and hygiene
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
       - name: pyproject parses and declares a license
         run: |
           python - <<'PY'
@@ -121,10 +143,14 @@ jobs:
         run: |
           uv pip install --system pyyaml
           python -c "import yaml; d=yaml.safe_load(open('CITATION.cff')); print('ok:', d['title'])"
+      # The two exclusions are the files that legitimately name the path:
+      # this grep itself, and the plan's description of this check. Without
+      # them the step matches its own source and fails every run.
       - name: no session scratch paths in tracked files
         working-directory: .
         run: |
-          if git grep -nI 'claude-501' -- . ':!*.json'; then
+          if git grep -nI -- '/private/tmp/claude-501' \
+               ':!*.json' ':!.github/workflows/tests.yml'; then
             echo "tracked files reference a session scratch directory" >&2
             exit 1
           fi

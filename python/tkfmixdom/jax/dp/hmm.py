@@ -2130,6 +2130,37 @@ def forward_backward_2d(log_trans, state_types, x_seq, y_seq, sub_matrix, pi,
     log_count_E = F[Lx, Ly, :] + log_trans[:, e_idx] - log_prob
     expected_trans = expected_trans.at[:, e_idx].add(jnp.exp(log_count_E))
 
+    # A chart with no probability mass must report no counts.
+    #
+    # Every quantity above is normalized by subtracting log_prob. When the
+    # chart is empty, log_prob is the NEG_INF sentinel and so are F and B, so
+    # the subtraction is sentinel minus sentinel: the cancellation gives
+    # exp(0) = 1 and the DP returns a posterior of exactly 1.0 at the blocked
+    # cells, plus a full set of expected transition counts, for a pair the
+    # model assigns zero probability. Those counts are finite and in range, so
+    # nothing downstream can tell them from real sufficient statistics, and the
+    # closed-form M-steps would consume them as such.
+    #
+    # Two ordinary parameter values reach this, neither of them synthetic.
+    # t = 0 is a zero-length branch. ext -> 1 is the fragment-never-ends
+    # boundary, which an unconstrained extension fit can approach, and which
+    # r <- F/(F+E) hits exactly whenever E is zero. Measured on a 10x7 pair
+    # with trained TKF92 parameters: ext=1.0 produced 25 expected transitions
+    # and t=0.0 produced 127, both against log_prob = -1e30.
+    #
+    # The sentinel is not the cause and must not be replaced. Under -inf these
+    # same cases give NaN instead, and -inf also makes d(log_prob)/d(lambda)
+    # NaN, since logsumexp over a fully masked cell set has no finite
+    # derivative. The sentinel is what keeps the gradient finite.
+    #
+    # The 0.5 factor leaves room for sentinel drift, which reaches ~131x
+    # NEG_INF in the row-scan cores because the backward inner scan does not
+    # clamp. Real log-probabilities in this repository are a few thousand nats
+    # at most, so the test cannot fire on one.
+    _has_mass = log_prob > 0.5 * NEG_INF
+    posteriors = jnp.where(_has_mass, posteriors, 0.0)
+    expected_trans = jnp.where(_has_mass, expected_trans, 0.0)
+
     return log_prob, posteriors, expected_trans
 
 

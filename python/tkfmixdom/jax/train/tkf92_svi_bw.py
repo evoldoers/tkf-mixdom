@@ -292,7 +292,7 @@ def estep_batch_tkf92(xs_pad, ys_pad, ts, Lx_real, Ly_real,
                            aggregated chi matrix as a suff-stat
                            re-introduces the t_rep approximation pattern
                            documented in
-                           .claude/examples/per_pair_t_chi_axis_recidivism.md.
+                           docs/per-pair-t-recidivism.md.
     """
     xs_pad = jnp.asarray(xs_pad)
     ys_pad = jnp.asarray(ys_pad)

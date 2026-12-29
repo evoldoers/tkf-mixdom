@@ -410,7 +410,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--msa-dir", default="~/bio-datasets/data/pfam/seed")
     p.add_argument("--tree-dir", default="~/bio-datasets/data/pfam/trees")
-    p.add_argument("--out-dir", default="~/tkf-mixdom/python/pfam/cherries_tkf92")
+    p.add_argument("--out-dir", required=True,
+                   help="Where to write the per-family count tensors.")
     p.add_argument("--n-tau-bins", type=int, default=32)
     p.add_argument("--max-pairs-per-fam", type=int, default=None)
     p.add_argument("--workers", type=int, default=1)

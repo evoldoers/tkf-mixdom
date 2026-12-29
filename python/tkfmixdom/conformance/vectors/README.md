@@ -23,8 +23,15 @@ runs Python at `cargo test` time.
 ## Fields that need reading carefully
 
 `bdi_primitives` emits `beta` and `gamma`, which are what the reference's
-public API returns, and `beta_smooth` and `gamma_smooth`, which come from a
-reparameterization with no equal-rate branch. The two disagree by about
-7e-7 inside `|1 - kappa| < 1e-4`, where the public API substitutes the
-`lambda == mu` limit. **Port the smooth form** and check against
-`beta_smooth`. See `rust/README.md`.
+public API returns, and `beta_smooth` and `gamma_smooth`, which come from
+the reparameterization with no equal-rate branch. They are now the same
+function and so the four fields agree to the last bit; both are kept so
+that a port can check the agreement, and `rust/tkf-core` fails if they ever
+part again. Until 2026-12-28 the public pair switched to the `lambda == mu`
+limit throughout `|1 - kappa| < 1e-4` and the two differed by 6.6e-7 there.
+
+Two cases are degenerate and are in this suite alone, since a DP at `t = 0`
+has no indel history to score. `zero-time` pins `gamma = 0`, the limit of a
+0/0 whose other end is 1; `overflow-regime` pins `beta = lambda/mu` where
+`(mu - lambda) t` is past the overflow point of `exp`. Each caught a
+genuine error in the Rust port when it was added.

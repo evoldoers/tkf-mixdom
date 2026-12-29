@@ -1,9 +1,9 @@
 """Minimal MSA-benchmark utilities (parse_fasta, sp_tc_score).
 
-Extracted from `maraschino-paper/benchmarks/run_msa_benchmark.py` (the
-abandoned-paper directory) into the main codebase so we can delete
-`maraschino-paper/`. These two functions are everything that 10
-benchmark scripts in `python/experiments/` actually use from there.
+These two functions are the whole of what the alignment benchmarks need:
+parse a FASTA alignment, and score a prediction against a reference by
+sum-of-pairs and total-column. They were extracted from a benchmark runner
+in a paper directory so that directory could be deleted.
 """
 from __future__ import annotations
 

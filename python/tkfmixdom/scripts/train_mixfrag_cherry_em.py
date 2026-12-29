@@ -180,7 +180,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--counts-dir",
-                   default="~/tkf-mixdom/python/pfam/cherries_mixfrag",
+                   required=True,
                    help="Directory of per-family .npz tensors from "
                         "build_mixfrag_cherry_counts.")
     p.add_argument("--families", default=None,

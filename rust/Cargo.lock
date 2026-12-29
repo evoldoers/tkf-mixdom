@@ -86,6 +86,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tkf-align"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tkf-core",
+]
+
+[[package]]
 name = "tkf-core"
 version = "0.1.0"
 dependencies = [

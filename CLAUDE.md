@@ -1,0 +1,512 @@
+# CLAUDE.md
+
+Guidance for Claude Code (claude.ai/code) working in this repository.
+
+## What this repository is
+
+The TKF-MixDom library: JAX, Rust and (eventually) WebGPU implementations of
+the TKF family of sequence-evolution models, with the white paper that
+specifies them.
+
+- **`tex/tkf-mixdom-whitepaper.tex`** — **The TKF-MixDom White Paper**, the
+  technical reference, built by `tex/build.sh` (213 pages, clean: no undefined
+  refs, no duplicate labels, no undefined citations). Every fragment in `tex/`
+  belongs to it. When anything here says "the white paper", it means this.
+  There is one document in `tex/` and one name for it.
+
+Experiments, benchmark drivers, result files and the manuscripts live in a
+separate private repository and are not here. The library and its tests do not
+need them: the dependency runs one way, from the experiments to the library,
+and nothing in `python/tkfmixdom/` imports anything outside it. Two tests that
+did need the experiment tree moved there with it.
+
+## Build
+
+```
+# The TKF-MixDom White Paper
+cd tex && ./build.sh
+
+# Nothing else in tex/ is buildable on its own: the fragments there open at
+# \section level with no preamble, and the white paper is what inputs them.
+
+# Python tests
+cd python && python -m pytest tests/
+
+# Rust
+cd rust && cargo test --all && cargo clippy --all-targets -- -D warnings
+```
+
+## Structure
+
+- `python/tkfmixdom/` — the library; see the module map below
+- `python/tests/` — six levels; `tests/TESTING.md` explains them
+- `python/tutorials/` — two runnable worked examples, executed by
+  `tests/level3_thorough/test_tutorials.py`
+- `python/checks/` — numpy-only checks of white-paper propositions, with no
+  repo imports. `linear_space_em_check.py` is cited by name in
+  `tex/linear-space-em.tex`, so it has to stay reachable at that path
+- `python/params/best/` — the two reference indel fits, quoted in the README
+- `rust/` — the Rust port; `rust/README.md` has the detail
+- `docs/` — engineering notes the code cites by path. Read
+  `docs/math-stats-antipatterns.md` and `docs/per-pair-t-recidivism.md`
+  before touching any sufficient-statistic or likelihood code
+- `tex/` — the white paper and its fragments; `tex/README.md` says what it
+  covers. `tex/preamble-shared.tex` is the shared preamble, which the white
+  paper replicates inline rather than inputting; keep the two in step
+- `tex/holmes2005/` — a self-contained proof note with its sympy checks
+
+## Trained indel parameters (Pfam v1 train split)
+
+Reference TKF92 and MixFrag(F=2) indel parameters, fit by the summarised-count
+cherry EM (`python/tkfmixdom/scripts/train_mixfrag_cherry_em.py`) on the Pfam
+v1 train split (19,660 usable families, 361,930 cherries; LG08 substitution
+held fixed, indel and fragtype parameters fit). Committed under
+`python/params/best/` as `.npz` plus a sibling `.json` with the EM history:
+
+- `cem_tkf92_pfamTrain.npz` — **TKF92** (MixFrag F=1): λ=0.0311, μ=0.0317
+  (κ=0.980), r=0.674.
+- `cem_mixfrag_F2_pfamTrain.npz` — **MixFrag F=2**: λ=0.0339, μ=0.0347
+  (κ=0.978), exts=[0.414, 0.860], weights=[0.701, 0.299]. TKF92's single
+  fragment extension splits into a short-fragment type (r≈0.41, 70%) and a
+  long-fragment type (r≈0.86, 30%).
+
+Because F=1 reduces **exactly** to TKF92, both are fit by the identical EM and
+priors on identical count tensors, so the comparison is matched. F=2 improves
+held-out validation log-likelihood (2,161 families) by ≈ +9,900 (−23.051M
+against −23.061M for TKF92), well beyond the two-extra-parameter penalty, so
+the fragment mixture is justified.
+
+## Which MixDom fit to use: alignment vs visualization
+
+Two different goals, two different models, and the trade-offs do not
+coincide.
+
+- **Alignment: `mixdom_d2f1.npz`.** This is what paper 1 releases and
+  recommends. Accuracy plateaus at two domain types, and among the
+  configurations on that plateau d2f1 is the cheapest and is best or
+  tied on every benchmark, so a tie goes to the cheapest model
+  (`mbe_paper1.tex`, Results; `rel/mixdom/README.md`). More domain
+  types raise held-out likelihood but not alignment accuracy.
+- **Visualization: `mixdom_d5f1.npz`.** For colouring structures and
+  alignments by imputed rate, the richest model is the one to use: it
+  has the best held-out likelihood of the dNf1 series and the widest
+  range of within-domain rates (0.0012 to 0.3015 against d2f1's 0.0058
+  to 0.1767, summing each domain type's insertion and deletion rate), so
+  the posterior resolves more than two regimes. Nothing about alignment
+  accuracy applies to this use. Across the series the ranges are 0.0058
+  to 0.1767 (d2f1), 0.0015 to 0.2128 (d3f1), 0.0021 to 0.1642 (d4f1) and
+  0.0012 to 0.3015 (d5f1): the span is not monotone in the number of
+  domain types, and d4f1's is narrower than d2f1's at the top end.
+
+Do not carry the d2f1 recommendation into visualization work, or the
+d5f1 choice into alignment benchmarks.
+
+**Four of the series ship inside the package** as inference-only cards
+(`tkfmixdom/models/{d2f1,d3f1,d4f1,d5f1}.npz`, 70 KB in all), so
+`tkf models list` and `--model d3f1` need no download. Their held-out
+log-likelihoods per sequence pair, path-conditioned, transcribed from the
+`results/paper1-mixdom-2026-12-23` release table into
+`tkfmixdom/cli/models.py` and pinned by a test: val/test are -719.84 /
+-727.34 (d2f1), -718.02 / -726.42 (d3f1), -716.64 / -725.57 (d4f1),
+-716.52 / -725.57 (d5f1). Monotone in N on both splits; d4f1 and d5f1 tie
+on test. **The `best_val_ll` field inside these checkpoints is `-inf` with
+zero pairs** (val tracking was never populated in those runs), so it is not
+the source for any held-out claim: the release table is.
+
+The rate ranges above were corrected on 2026-12-28. They previously read
+0.0012 to 0.2792 and 0.0058 to 0.1690, which do not reproduce from the
+released checkpoints: the minima matched but both maxima were low. The
+figures now quoted are computed from the committed cards by summing each
+domain type's insertion and deletion rate, which is the reading the minima
+already agreed with.
+- `distill/` — distillation: `hmm.py` (HMM→order-1), `scfg.py` (SCFG→order-1), `wptt.py`
+- `tree/` — phylogenetic algorithms: composition, intersection, progressive alignment, ancestral reconstruction
+- `simulate/` — plain TKF91/TKF92 sequence simulation and MSA generation (`evolve.py`, `pair_hmm.py`, `msa.py`, `simulate.py`). The old MixDom branch-evolution simulator (`mixdom_sim.py`, `tree_sim.py`, `wfst_sim.py`) was removed in April 2026: its spec (inter-fragment Markov) diverged from the corrected MixDom2 spec (intra-fragment fragchar Markov). A fully-labeled MixDom2 simulator matching the corrected spec can be rebuilt; do not resurrect the old files.
+- `util/` — I/O, data loading, timing, MSA-benchmark scoring (`msa_benchmark.py: parse_fasta, sp_tc_score`)
+
+Outside `jax/`, three directories carry the `tkf` CLI and what it dispatches to:
+
+- `tkfmixdom/cli/` — the `tkf` command. `main.py` parses and dispatches; `DELEGATES` maps each `train`/`prep` subcommand to the module it hands its arguments to, and `--print-command` prints that call. `commands.py` implements `align`, `tree` and `models`; `models.py` loads the cards. Nothing imports JAX at import time, so `tkf --help` works in a base install.
+- `tkfmixdom/scripts/` — **the eight former top-level scripts of `python/`**, moved here so an installed wheel carries them: `train_pfam.py`, `train_mixfrag_cherry_em.py`, `maraschino.py`, `build_mixfrag_cherry_counts.py`, `build_tkf92_cherry_counts.py`, `precompile_pairs.py`, `build_train_trees_subset.py`, `check_marcounts_integrity.py`, plus `make_model_card.py`. Import them as `from tkfmixdom.scripts.train_pfam import ...`; run them as `python -m tkfmixdom.scripts.train_pfam` or through `tkf`. **Do not re-create them at `python/` top level.**
+- `tkfmixdom/models/` — the inference-only cards `d2f1.npz` and `d5f1.npz`, built from the release checkpoints by `make_model_card.py`, which drops training state and `dom_Qs` (exactly `dom_S_exch * dom_pis`, verified before it is dropped). `tests/level2_structural/test_model_card.py` fails if the committed cards stop matching the stripper's `KEEP` list.
+
+`python/tutorials/` holds two runnable worked examples, executed by `tests/level3_thorough/test_tutorials.py`.
+
+### Python module structure (`python/tkfmixdom/jax/`)
+
+- `core/` — types, BDI params, CTMC, protein/RNA alphabets
+- `grammar/` — SCFG rules, SCFG DP, null removal/restoration (`compile.py`)
+- `models/` — model definitions: `left_regular.py` (TKF91/92 HMMs), `mixdom.py`, `context_free.py` (TKFST), `compiled.py` (CompiledModel implementations)
+- `dp/` — DP algorithms: `hmm.py` (2D forward-backward), `hmm_beam.py`, `scfg_beam.py`, `scfg_factored.py`
+- `train/` — training: `em.py` (generic EM via TrainableModel), `vjp.py` (custom VJPs), `constrained.py` (MSA-guided 1D E-step), `likelihood.py`, `fit.py`, `optimizer.py`
+  - The svi-Baum–Welch entrypoint is `tkf train pair`, which is `python/tkfmixdom/scripts/train_pfam.py --svi-bw`; its 1D E-step builds per-pair emissions with a **batched, JIT'd per-length-bucket kernel** (`_get_batched_emit_*_jit`), ~10× faster than the old per-pair dispatch. Per-domain substitution matrices are trained with `--n-classes N --classdist-init identity --freeze-classdist`.
+
+### Conformance vectors and the Rust port (stage 3, started December 2026)
+
+- `tkfmixdom/conformance/` — generates JSON vectors from the JAX reference (`python -m tkfmixdom.conformance.generate`): 275 cases in five suites, with per-suite and per-field tolerances. **The vectors are generated, never hand-edited**; `tests/level4_rigorous/test_conformance_vectors.py` regenerates and diffs them, so a numerics change surfaces as a changed vector file.
+- `rust/` — the Rust workspace. `tkf-core` (BDI primitives, TKF91/TKF92 transition matrices) and `tkf-align` (emissions, banded anti-diagonal forward-backward, posteriors, expected transition counts) are done and conformant, both compile for the wasm32 target, and both read the vectors directly at `cargo test` time with no Python involved. `tkf-align` now has conformant Viterbi decoding (43 cases, score and exact path, including a `tied-match-states` case built to pin the lowest-index tie rule, since the TKF cases produce no ties) conformant MEA (16 cases: the pairwise DP, UPGMA, and the progressive merge end to end, with refinement) and the conformant consistency transform (9 cases). All four decoders of `fsa_anneal.py`'s progressive path are therefore ported; a checkpointed memory policy is not. **Compiling for wasm32 is not the same as producing a loadable module**: neither crate declares a `[lib] crate-type`, so the wasm32 build emits `.rlib` files and no `.wasm` at all. The thin `cdylib` crate that will produce one is the next piece of work. `tkf-train`, `tkf-gpu`, `tkf-cli` are not started. `rust/README.md` has the detail.
+  - **`tkf-align`'s DP is scaled, not logarithmic**: each anti-diagonal is divided by its largest entry and the logs accumulate, so no `exp`/`ln` sits in the inner loop. Per-cell scaling does not work, because a Match reads diagonal `k-2` while an Insert and a Delete read `k-1`, so one cell's predecessors carry different accumulated factors. This is the one place the two implementations differ in method; worst disagreement across the 42 DP cases is 2.0e-14 against a 1e-10 tolerance, measured and pinned by `the_dp_agrees_with_room_to_spare`.
+  - `band.rs` is adapted from `~/frameup/legacy/rust-vgm/src/band.rs`, which is model-independent window and wavefront arithmetic. Nothing else came from there: the codon model, the frameshift slips, the annotation phase machinery and the genetic code stayed put. That crate's `transitions.rs` reaches β and γ by a different algebraic route and agrees with `tkf-core` to 1e-16 against 60-digit arithmetic, so it is a useful second opinion, independent of the JAX vectors.
+
+**λ=μ is an improper point for the TKF pair HMM, not only for MixFrag's cherry EM.** The transition-to-End column is (1−β)(1−κ), which vanishes identically at κ=1, so the chain never terminates and P(x,y)=0 for every finite pair: the sequence-length process is null recurrent. The reference returns its −1e30 sentinel and a plain-log implementation returns −inf, both being log 0. The `pair_hmm_dp` vectors therefore stop at κ = 1 − 2e-5; the transition matrices at λ=μ are pinned separately, where they are finite.
+
+**The two `bdi.py` accuracy findings are fixed** (2026-12-28, with
+math-verifier review, which the project's rule on this file requires).
+
+1. Public `tkf_beta`/`tkf_gamma` substituted the exact λ=μ limit throughout
+   `|1-κ| < 1e-4`, returning the limit rather than the value at the given κ:
+   at κ=0.99998 that was wrong by **6.6e-7** against 50-digit arithmetic. Both
+   now use β = λtr/(μtr+1) with r = expm1(εt)/(εt), ε = μ-λ, everywhere. This
+   is the textbook quotient rearranged, not an approximation: η-α = α·εt·r and
+   μη-λα = α·ε(1+μtr), and at ε=0 it is still defined, with r=1 giving the
+   limit. Error at that point is now **6.9e-18**. `_tkf_beta_smooth` and
+   `_tkf_gamma_smooth`, which the gradient path used, are aliases of the public
+   functions, so the likelihood and its E-step gradient agree exactly for the
+   first time.
+2. `tkf_gamma` divided by `1 - alpha` formed as `1.0 - exp(-mu*t)`, which
+   cancels for small μt; it is now `-expm1(-mu*t)`. The gap had reached
+   **2.2e-12** at μt=5e-6.
+
+Two things the review turned up, both verified independently before acting:
+
+- The old general branch divided by μη-λα, which **underflowed below its
+  1e-30 guard and returned 0 in place of an O(1) answer** whenever
+  min(λt, μt) exceeded about 69: 2,943 of 13,520 cells on a log-grid over
+  λ, μ ∈ [1e-6, 1e6], t ∈ [1e-4, 1e6], silently. The new form has no such
+  region.
+- The new form overflows for εt past 709.78, and the product tr overflows
+  below that, so **εt is capped at 300** in both implementations. β is λ/μ
+  to within 1e-130 from εt≈40 upward, so the cap does not change a value. Without
+  it β is NaN in 3,438 cells of that grid; capping at 700 still leaves 192.
+
+`score_derivatives` keeps its own `EQUAL_RATE_THRESHOLD` branch, with an
+O(|1-κ|) ≤ 1e-4 relative error inside the window. That is not a new
+inconsistency: inside the old window the value path's β did not depend on λ
+at all, implying dβ/dλ = 0 against the score path's 19.66, so the gap is
+four orders of magnitude smaller than it was. A branch-free form of the
+derivatives would close it.
+
+The vectors still carry both `beta`/`beta_smooth` and `gamma`/`gamma_smooth`,
+now equal everywhere; `the_two_forms_are_identical` in
+`rust/tkf-core/tests/conformance.rs` fails if a threshold switch comes back.
+Every suite holds to 1e-13 with no per-field loosening left. Two degenerate
+cases live in `bdi_primitives` alone, since a DP at t=0 scores no indel
+history: `zero-time` and `overflow-regime`. Each caught a real bug in the
+Rust port on the day it was added, γ=1 instead of 0 and β=NaN respectively.
+
+## Implementation Targets
+
+1. **JAX** (primary, reference): differentiable, parallel. Maximize use of `jax.lax.scan` and `jax.vmap`. Implement first; use as reference for all others.
+2. **WebGPU** (secondary): for browser-based inference.
+3. **Rust → WASM** (fallback): when WebGPU unavailable. Rust also available natively on CPU.
+
+All implementations should have uniform API/functionality, cross-validated tests (including edge cases), architecture-tagged benchmarks with tables and plots (as in machineboss and subby), and thorough documentation. When a bug is caught in one implementation, add a test for it in all implementations.
+
+## Model Training & Inference Pipeline
+
+The workflow for any model (TKF91, TKF92, MixDom, TKFST, TKFBS) follows these stages:
+
+1. **Single SCFG training** — Train on single sequences to get stationary distribution statistics. May be skippable since the Pair SCFG training also yields stationary parameters.
+
+2. **Pair SCFG training** — Train on sequence pairs. For RNA models, constrain DP to bands around pairwise guide alignments (e.g. from a pretrained TKF92 model, or from existing alignments such as RFAM). This also yields Single SCFG stationary parameters.
+
+3. **Distillation** — The Single and Pair SCFGs generally have too much latent state for direct use on trees (state space blowup, undesirable branch interactions). Distill to order-1 HMMs/SCFGs/WFSTs/WPTTs that capture correlations without latent state.
+
+4. **Tree algorithms** — Use distilled models for beam search, progressive alignment, and profiling on phylogenetic trees.
+
+**Key distinction**: The WPTT pipeline (`wptt.py`, `beam_scfg.py`) exists for phylogenetic tree compositions (stage 4). It is NOT the mechanism for constructing Pair SCFGs from Single SCFGs (stage 2 uses grammar elaboration rules from the paper).
+
+### Band constraints for Pair SCFG training
+
+The alignment band can come from multiple sources depending on context:
+- Existing alignment (e.g. RFAM training data) — use directly
+- MSA envelope (natural for beam SCFG applications)
+- Pairwise alignment via TKF92 (for when only two sequences are supplied; not yet implemented)
+
+### Rate EM for Pair SCFGs
+
+Rate EM should:
+- Compute Inside-Outside transition and emission counts
+- Use these to weight Holmes-Rubin and BDI statistics for expected endpoint-conditioned substitution counts, dwell times, births, deaths, and time-integrated lengths
+- M-step applies to model parameters (not SCFG rule probabilities, which are derived from model params)
+
+### TKFBS design notes
+
+- The TKFBS uses latent boundaries to partition sequences into independently evolving zones (like MixDom). When marginalized over latent state, apparent sequential correlations emerge; distillation to order-1 models captures these as composable order-1 dependencies.
+- The stacked-pair CTMC (6x6 canonical basepairs) does NOT interact with the singlet substitution model for unpaired positions.
+- Unpaired positions should use a general REV substitution model (not JC69).
+
+### JIT cache reuse via geometric padding
+
+All JIT-compiled DP functions must pad input sequences to geometric bin sizes so that JAX reuses compiled functions instead of recompiling for every distinct sequence length. The padding convention:
+- Pad sequences with zeros to the next bin size
+- Mask padded positions to NEG_INF in emission tables
+- Run DP core at padded size, extract results at real positions
+- Implemented in `jax/dp/hmm.py` (`_pad_to_bin`, `_pad_seq`, `_emit_mask`)
+
+The bins are `_GEOM_BINS` in that file: every integer to 8, then a factor of
+`BIN_MULTIPLIER = 1.2` from `BIN_BASE = 4`, giving 44 entries that end at
+4899, above which `_pad_to_bin` falls back to the next power of two:
+
+```
+0 1 2 3 4 5 6 7 8 10 12 14 17 21 25 30 36 43 51 62 74 89 106 128 153 184
+221 265 318 382 458 549 659 791 950 1139 1367 1641 1969 2363 2835 3402 4083 4899
+```
+
+This section read `1,2,3,4,6,8,12,16,24,32,...` until 2026-12-28, which is
+neither the list nor its multiplier, and said the code was in `dp.py`, which
+is not a file. Both were corrected against `_GEOM_BINS` itself.
+
+Two more facts a port needs, neither of them obvious. **`NEG_INF` is -1e30,
+not `-inf`** (`jax/dp/hmm.py:108`), chosen so padded cells block probability
+flow while staying differentiable and NaN-free; two of them sum to -2e30
+rather than saturating, and only `_logsemiring_affine_compose` clamps back
+to the floor. **`_pad_seq` appends residue index 0**, a real alphabet
+symbol rather than the wildcard, so padded cells carry nonzero emission
+probabilities and correctness rests entirely on the NEG_INF mask.
+
+**Both were audited on 2026-12-28 and both stay as they are.** Do not
+"fix" either; the reasons are measured, not stylistic.
+
+- **`-inf` is not an option.** Under it the degenerate cases below give
+  NaN instead of a sentinel, and it also makes `d(log_prob)/d(lambda)` NaN,
+  because logsumexp over a fully masked cell set does not have a finite
+  derivative.
+  The sentinel is what keeps the gradient finite, which is the whole reason
+  it was chosen. Sentinel drift reaches about 131x NEG_INF in the row-scan
+  cores, because the backward inner scan does not clamp where the forward
+  one does; it is harmless, since drift only moves downward, a sentinel plus
+  a finite number is the sentinel exactly, and overflow would need ~3.4e8
+  additions in f32.
+- **The fill stays at residue 0.** Three `_pad_seq` call sites have no
+  `_emit_mask` beside them (`train/likelihood.py:129`, `:249`,
+  `tree/fsa_anneal.py:1207`), which is what a grep flags, but all three are
+  masked one call frame down inside `forward_backward_2d`, and the first two
+  build index vectors into an already-masked posterior rather than an
+  emission table. Padding invariance is bit-identical on every masked path.
+  A wildcard fill would be worse: the wildcard index is the alphabet size,
+  which is 4 for the JC69 tests and 21 for `core/protein_gap.py`, so no
+  constant is right for both, and JAX hides an out-of-bounds gather by
+  clamping where numpy raises.
+
+**A real defect lived next door and is fixed** (2026-12-28).
+`forward_backward_2d` normalizes every output by subtracting `log_prob`, so
+on a chart with no probability mass it subtracted the sentinel from itself:
+the cancellation gave `exp(0) = 1` and the DP returned a posterior of
+exactly 1.0 plus a full set of expected transition counts, for a pair of
+zero probability. The counts are finite and in range, so nothing
+downstream can tell them from real sufficient statistics, and the
+closed-form M-steps would consume them as such. Measured: 25 expected
+transitions at `ext=1.0` and 127 at `t=0`. Both are ordinary parameter
+boundaries, not synthetic: `t=0` is a zero-length branch, and `ext -> 1` is
+the fragment-never-ends boundary that `r <- F/(F+E)` hits exactly whenever
+`E` is zero. The fix zeroes both outputs when `log_prob` is at the
+sentinel, leaving the healthy path bit-identical in value and gradient.
+Regression tests: `TestZeroMassChart` in
+`tests/level2_structural/test_dp.py`, and
+`an_impossible_machine_yields_no_counts` plus
+`a_fragment_that_never_ends_yields_no_counts` in `rust/tkf-align/src/dp.rs`,
+where the scaled DP reaches the same condition and refuses outright.
+
+### Exact MixDom Baum-Welch via chain restoration
+
+The MixDom M-step is EXACT and closed-form at every level (top-level, per-domain, fragment extension, weights). This is achieved by restoring FB counts from the collapsed 5NK+2 model to the fully exploded model (all null states explicit), then extracting per-parameter BDI sufficient statistics.
+
+The approach (`exact_suffstats.py`):
+1. Build fully exploded model (`fully_exploded.py`) with all null states
+2. Forward chain: 6 elimination steps collapse to the standard model
+3. Reverse chain: 6 restoration steps (ghost-usage formula) recover exploded counts
+4. Sum exploded counts by parameter group → exact BDI suff stats
+
+Steps 1-5 have T_ZZ=0 (trivial). Step 6 has a 3×3 analytic DomEnd null closure.
+Verified against autodiff to 1e-14 precision for all parameter groups.
+
+Key files:
+- `models/fully_exploded.py` — builds the full exploded model
+- `models/elimination_steps.py` — step-by-step elimination with general restoration
+- `models/exact_suffstats.py` — production-ready exact suff stat computation
+- `tex/elimination-chain.tex` — specification of the 6-step chain, inputted by the white paper
+- `tex/exploded-mixdom.tex` — LaTeX spec of the exploded model
+- `tex/ghost-usage.tex` — general theory of null count restoration, inputted by the white paper
+
+Do NOT use `m_step_top_level` (L-BFGS through effective_trans) or line-search safeguards. Do NOT claim the domain-level M-step is approximate — it is exact via chain restoration.
+
+### MixFrag (TKF92 with fragment mixtures)
+
+MixFrag is TKF92 with the fragment-extension parameter promoted to a
+per-fragment categorical latent variable: each mortal link's fragment
+independently draws a fragtype `f ∈ {1..𝓕}` with weight `w_f`
+(`\fragdist`), then has geometric length with fragtype-specific extension
+`r_f` (`\ext`). Substitution model AND the BDI/links indel process are
+shared across fragtypes; the only new parameters are `{r_f}` and `{w_f}`.
+At `𝓕=1` (`w_1=1`) it reduces exactly to TKF92. It is the single-domain,
+shared-substitution precursor to MixDom (no null states, so no
+collapse/elimination step).
+
+**Paper (done).** `tex/mixfrag.tex` is the spec: model opening, the
+Singlet HMM (`2+𝓕` states `{S, I_f, E}`) and Pair HMM (`2+3𝓕` states
+`{S, M_f, I_f, D_f, E}`) transition matrices, and the Baum-Welch
+algorithm. The white paper inputs it. Construction (systematic from TKF91, as for TKF92):
+out of an emitting state × `(1-r_f)`; into an emitting state × `w_g`;
+plus a self-loop `r_f·δ_{fg}` (same state, same fragtype). Baum-Welch
+accumulates per-fragtype fragment-extension/end counts `F_f, E_f`
+(self-loop resolution denominator is `r_f + (1-r_f)·τ_{aa}·w_f` — the
+new-link branch re-draws the same fragtype, hence the `w_f`); M-step
+`r_f ← F_f/(F_f+E_f)`, `w_f ← E_f/Σ E_{f'}`.
+
+**Code (implemented, untrained).** The JAX implementation is in place and
+F=1-parity-tested against TKF92:
+- `core/params.py`: `mixfrag_trans` (3F+2-state Pair HMM),
+  `mixfrag_singlet_trans` (F+2-state Singlet HMM), `mixfrag_pair_index`.
+- `models/left_regular.py`: `make_mixfrag_pair_hmm`,
+  `make_mixfrag_singlet_hmm` (state_types map M_f→M, I_f→I, D_f→D so the
+  generic Pair-HMM emission/DP code applies unchanged).
+- `train/mixfrag_svi_bw.py`: `svi_bw_mixfrag` + `estep_batch_mixfrag`. The
+  2D FB E-step on the chi matrix yields per-fragtype `F_f, E_f` (self-loop
+  resolution denominator `r_f + (1-r_f)·τ_aa·w_f`); BDI stats on the
+  fragtype-summed 5×5 counts; M-steps κ-quadratic (λ,μ shared), Beta
+  (ext_f), Dirichlet (w_f). Reuses `tkf92_svi_bw`'s bucketing + BDI.
+- `tests/test_mixfrag.py` (12 tests): F=1 reduction to TKF92 at the
+  transition matrix, FB log_p, and full E-step suff-stat level
+  (`F_f`↔`ext_count`, `E_f`↔`notext_count`); row-stochasticity; svi-BW smoke.
+
+Two training paths exist, both implemented. (1) **svi-BW**
+(`train/mixfrag_svi_bw.py`, above): fragtypes are latent, so `F_f, E_f` are not
+functions of the alignment alone — the plain TKF92 transition-count memoization
+does not apply, hence the per-pair FB E-step. (2) **Summarised-count EM**
+(supplement **B.6**, `tex/mixfrag-cherrytrain.tex`;
+`train/mixfrag_cherry_em.py` + data-prep `scripts/build_mixfrag_cherry_counts.py`): the
+fragtype-augmented transfer matrices have a rank-one off-diagonal, so each cherry
+alignment summarises, per discretised time bin, into count tensors — match-run
+lengths `N_match(k)`, gap `(i,j)` totals, plus boundary/empty counts — on which
+**exact** EM runs in time independent of corpus size (the Maraschino approach,
+recovered for MixFrag despite latent fragtypes). It does **one forward-backward
+per time bin** over the aggregated counts (not per cherry): the run factor
+`φ_a(k)` (generating function `M(z)/(1−τ_aa·M(z))`, a polynomial power-sum) and
+the gap factor `G_Y(i,j)` (the `P_I/P_D` prefix recursion, solved as an
+**antidiagonal fixed-point sweep up to that bin's max(i+j)** via causal-Toeplitz
+matmuls — *no `.at[]` scatter*, which otherwise SIGILLs the XLA-CPU LLVM JIT on
+repeated compiles). The §B.6 score-identity E-step is JAX autodiff of the per-bin
+log-partition: `n̂_ab = ∂logZ/∂log τ_ab` (resolved 5×5), `F_f = ∂/∂log r_f`,
+`E_f = ∂/∂log s_f` (split fragtype atoms `s=w, r, q=1−r`); it feeds
+`tkf91_stats_from_counts_batch` → `(B,D,S)` and the `sec:bw-mixfrag` closed-form
+M-step (κ-quadratic, Beta, Dirichlet — never gradient ascent). The per-bin
+value_and_grad is jitted (cached per grid shape) and the BDI is batched across
+bins. **κ=1 (λ=μ) is an improper point** (every `τ[·,E]=(1−β)(1−κ)=0` → −∞
+likelihood); `em_fit` nudges the init to keep κ<1. (Q,π) are held fixed, as in
+svi-BW. Tests: `tests/test_mixfrag_cherry_em.py` (13) — the DECISIVE one matches
+the factor log-L against an independent brute-force oracle that enumerates
+within-gap I/D orderings and runs a fragtype-summed forward pass (1e-9), plus
+F=1→TKF92, score-identity FD, the `Σ(F_f+E_f)=#columns` invariant, monotone
+likelihood, multi-bin parameter recovery (via `simulate/mixfrag_sim.py`), the
+κ=1-init guard, and the cross-path agreement test (see below).
+
+**Simulator + cross-path closure (done).** `simulate/mixfrag_sim.py`
+(`simulate_mixfrag_cherries`) is a forward-generative MixFrag sampler: walk the
+(3𝓕+2)-state Pair HMM, emit real residues under the shared `(S,π)` (match a~π,
+b~exp(Qt)[a]; insert b~π; delete a~π), returning both the unaligned int sequences
+AND the true alignment. The cross-path test
+(`test_em_and_svibw_agree_on_simulated_data`) simulates one corpus and fits it
+with **both** `em_fit` (alignment-given → tight recovery) and `svi_bw_mixfrag`
+(alignment-marginalised → looser, but recovers λ/μ and orders the fragtypes the
+same way), confirming the two trainers + the simulator mutually agree on the true
+generative θ.
+
+**Training entrypoint (done).** `scripts/train_mixfrag_cherry_em.py` is the *fit* half of
+the build→fit pipeline: it aggregates the chosen families' per-family count
+`.npz` (from `build_mixfrag_cherry_counts`), loads a fixed substitution model
+(`core/protein.rate_matrix_lg`/`_wag` — already in the alphabetical AA order the
+count tensors use), runs `em_fit`, optionally reports a held-out `--val-split`
+log-likelihood, and saves the fit (`.npz` + `.json`). Core is the importable
+`train_mixfrag(counts_paths, …)`. Tests: `tests/test_train_mixfrag_cherry_em.py`
+(3 — multi-file aggregate+fit+val, save round-trip, split resolution).
+
+**Still TODO (code):** a generated markdown module map, to replace the
+module and test-count inventory that `tex/implementations.tex` used to hold
+before the standalone paper drivers were deleted.
+
+### NEVER revert to gradient ascent or line search M-steps
+
+All TKF-based models (TKF91, TKF92, MixDom) have exact closed-form M-steps.
+Do NOT revert to gradient ascent, L-BFGS, or line-search safeguards when
+a test fails. If the closed-form M-step produces wrong results, the
+implementation has a bug — fix the bug, don't abandon the approach.
+The count decomposition for TKF92 (fragEnd→new-fragment split) and
+MixDom (6-step chain restoration) are solved problems.
+
+### Per-pair-t threading (SOLVED — do not regress)
+
+Per-pair-t correctness is enforced via
+`exact_suffstats_per_pair_batch` in `tkfmixdom/jax/models/exact_suffstats.py`,
+which produces the BDI sufficient statistics
+(B, D, L, M, S, T computed PER PAIR at that pair's own t_p, then summed)
+in `delta['exact_ss']`. The TKF Q-function in BDI form (`tex/body-tkf91.tex`, eq
+lines 783-786) is **t-parameter-free** — `t` enters only through the
+aggregated `S` and `T`. The SVI-BW M-step
+(`m_step_indel_quadratic` + `scripts/train_pfam.py` per-pair-t branch around
+the `exact_suffstats_per_pair_batch` call sites — search the file for
+that function name) consumes this correctly.
+
+**TRAP**: `delta['agg_n_chi']` (a sum of per-pair `n_chi` tensors) is
+produced by `_process_pairs_batched(_2d)` for **diagnostic logging
+only**. It is NOT a sufficient statistic. Do not consume it in any
+likelihood / gradient / M-step path. Doing so re-introduces the t_rep
+approximation that was previously fixed. The chi-axis Q has no `t`
+parameter; if a proposed loss has `params['t'] = t_rep` and reads
+`delta['agg_n_chi']`, that is a regression — see
+`docs/per-pair-t-recidivism.md` for the full
+backstory and WRONG/RIGHT code snippets.
+
+### Math/stats antipatterns reference
+
+`docs/math-stats-antipatterns.md` lists Categories A-F of
+recurring math/stats errors caught on this project (averaging across
+latent variables, distilled-where-exact, double-counting, biased
+sampling, wrong hierarchy level, tautological tests). The
+`rigor-auditor` agent walks these in addition to its six failure-mode
+categories. Read both files before introducing any new sufficient-stat
+or likelihood code.
+
+### BDI stats at equal rates (λ=μ)
+
+The E[S] formula (eq:ES-formula in tex/lhopital-limits.tex) has a 0/0 singularity at λ=μ, but this is a RESOLVABLE L'Hôpital limit (eq:ES-limit), requiring second derivatives of log P. The code should implement this proper limit, not an epsilon-clamp fallback.
+
+## Key Notation
+
+The paper defines extensive custom LaTeX macros for mathematical notation. Key ones:
+- `\insrate`/`\delrate` — insertion/deletion rates (λ/μ)
+- `\dom`/`\frag`/`\class` — domain, fragment, and substitution class indices
+- `\tkftrans` — TKF91 Pair HMM transition matrix (τ)
+- `\exptrans` — exploded 7×7 transition matrix with null states (υ)
+- `\nonemptytrans` — effective 5×5 matrix with nulls summed out (T)
+- `\transnest` — final nested Pair HMM transition matrix (χ)
+
+## FSA decoding: progressive MEA, iterative refinement, consistency (where to look)
+
+All in `python/tkfmixdom/jax/tree/fsa_anneal.py`:
+
+- `consistency_transform(pair_posteriors, n_iters, n_seqs)` — ProbCons probabilistic-consistency
+  transformation of the pairwise match posteriors (direct term counted twice, as in ProbCons; `n_iters`
+  rounds, MUSCLE/ProbCons default 2). **Rounds are synchronous**: the function reads `dense` and writes
+  `new_dense`, so round k+1 is a function of round k alone. An in-place variant is a different operator
+  and differs by up to 3e4 after five rounds, measured and recorded per case as `in_place_gap` in the
+  `consistency` conformance vectors. The difference shows up *within* a single round too, since a pair
+  transformed later would read an earlier pair's new value. The reverse orientation is stored as the
+  transpose rather than recomputed, so the output is exactly symmetric.
+- `progressive_mea_align(n_seqs, seq_lengths, pair_posteriors, consistency_iters=0, refine_iters=0, seed=42)`
+  — progressive maximum-expected-accuracy alignment: optional consistency rounds, UPGMA guide tree on
+  1 - expected accuracy (`_upgma_order`), profile-profile MEA DP at each merge (`_mea_dp`,
+  `_profile_score_matrix`, `_merge_groups`, anti-diagonal vectorised), then `refine_iters` rounds of
+  random-bipartition iterative refinement (split the sequences in two, realign the two profiles by the same
+  MEA DP; **every round is accepted unconditionally**, there being no keep-or-reject test in the code,
+  since the monotonicity is a property of the construction rather than something checked: `_score_alignment`
+  is called only under `if verbose`, to print). Returns column assignments like
+  `sequence_annealing`. This is the reference decoding of MBE paper 1's models table.
+- `sequence_annealing(...)` — AMAP sequence annealing with a gap factor (the alternative decoder, row A of
+  the paper's decoding table); `_refine_one_sequence` is its own leave-one-out polish, unrelated to the
+  random-bipartition refinement above.
+- `compute_pairwise_posteriors(...)`, `fsa_align(...)` — posteriors and the end-to-end wrapper.
+
+The benchmark drivers that call these live with the experiments, in the
+private repository, not here. The Rust port of all four decoders is in
+`rust/tkf-align/`, pinned against generated conformance vectors.

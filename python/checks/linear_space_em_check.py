@@ -25,7 +25,7 @@ fit, which is where the quoted figures come from.
    reports how many cells it fails on, since that is the one subtlety in the
    proof.
 
-Run: ``python3 python/experiments/linear_space_em_check.py``
+Run: ``python3 python/checks/linear_space_em_check.py``
 No JAX, no repo imports; numpy only, so it stands alone as a check on the
 written mathematics rather than on the library.
 """

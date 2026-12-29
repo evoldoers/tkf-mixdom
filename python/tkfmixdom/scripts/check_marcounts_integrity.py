@@ -7,7 +7,7 @@ multiprocessing worker) are reported and optionally deleted.
 
 Usage:
     uv run python check_marcounts_integrity.py \\
-        --dir /home/yam/bio-datasets/data/pfam-seed/ \\
+        --dir /path/to/pfam-seed/ \\
         [--delete-bad]
 """
 

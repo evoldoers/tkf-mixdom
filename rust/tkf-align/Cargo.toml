@@ -1,0 +1,18 @@
+[package]
+name = "tkf-align"
+description = "Pair-HMM alignment: emissions, banded forward-backward, posteriors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+# Same discipline as tkf-core: the sweep touches nothing outside core and std's
+# float math, so this compiles to wasm32 with no shim. tkf-core supplies the
+# transition matrices and is itself dependency-free. serde_json is test-only,
+# for reading the conformance vectors.
+[dependencies]
+
+[dev-dependencies]
+serde_json = "1"
+tkf-core = { path = "../tkf-core" }

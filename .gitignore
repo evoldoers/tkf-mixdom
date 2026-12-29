@@ -1,3 +1,4 @@
+# LaTeX build products
 *.aux
 *.bbl
 *.bcf
@@ -5,10 +6,14 @@
 *.log
 *.out
 *.pdf
-# ...but keep experiment figure PDFs: paper build artifacts consumed by
-# the TKF-DP paper (evoldoers/tkfdp) via submodule \graphicspath. See
-# CLAUDE.md "Canonical (dev) vs. published copy".
-!python/experiments/figures/*.pdf
+# ...but the figures the white paper builds against, and the proof note's
+# typeset copy, are tracked. These negations are what keeps them so: without
+# them the files are tracked only because someone ran `git add -f`, and a
+# fresh clone-and-commit silently drops them.
+# Named rather than globbed: `!tex/*.pdf` would also track the built
+# white paper, which is 1.7 MB of output regenerated on every build.
+!tex/pfam_closedform.pdf
+!tex/holmes2005/proof.pdf
 *.run.xml
 *.synctex.gz
 *.toc
@@ -28,48 +33,16 @@ venv/
 .pytest_cache/
 dist/
 build/
-data/
-python/pfam_counts.npz
-python/pfam/
-.claude/worktrees/
-misc/.claude/
 python/.cache/
-plots/
-python/results/*_plots/
-python/results/maraschino/*.npz
 
-# Training params: only params/best/ and params/test/ are committed
-# Everything else (pfam/*.npz, results/*.npz) is transient
+# Trained checkpoints are not in git. The two reference indel fits under
+# python/params/best/ are the exception: they are quoted in the README, so
+# they are tracked, and the negation below is what tracks them.
 python/params/*.npz
 !python/params/best/
-!python/params/test/
-
-# Per-Pfam-family derived data — large, rebuildable, lives in S3.
-# `scripts/sync_data_from_s3.sh` pulls the canonical copy when needed.
-python/gamma_labels/
-python/gamma_labels_G6/
+python/pfam/
+python/pfam_counts.npz
 python/results/
-
-# Per-experiment result JSONs/logs — keep out of git; live in S3.
-# `scripts/upload_results_to_s3.sh` writes them to
-# s3://tkf-mixdom-gpu-<AWS_ACCOUNT>/results/<run-id>/.
-python/experiments/*.json
-python/experiments/*.log
-python/experiments/*.tsv
-python/experiments/results/
-# But the canonical entry-list spec files ARE tracked (they are
-# benchmark inputs, not outputs — without them, the benchmark scripts
-# can't pick which families to score).
-!python/experiments/*_spec.json
-!python/experiments/architectural_comparison_protocol.md
-
-# AWS state
-.aws/
-
-# Paper-1 result files ship as a release (python/experiments/figs/README.md), not in the tree
-python/experiments/profile_mixture/results/fsa_c20_balibase/*
-!python/experiments/profile_mixture/results/fsa_c20_balibase/README.md
-python/experiments/figs/paper1_out/
 
 # Rust build output
 rust/target/

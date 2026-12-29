@@ -35,7 +35,7 @@ t_p inside `exact_suffstats_per_pair_batch`, then summed across the
 minibatch. Substitution / π / classdist axes use per-pair-HR
 aggregates (`dom_W` / `dom_U` / `class_W` / `class_U` / ...). NO
 `t_rep`. NO consumption of `delta['agg_n_chi']` (a diagnostic
-aggregate; see `.claude/examples/per_pair_t_chi_axis_recidivism.md`).
+aggregate; see `docs/per-pair-t-recidivism.md`).
 """
 
 import time
@@ -276,7 +276,7 @@ def log_prior(uc, ins_prior=(2.0, 10.0), del_prior=(2.0, 10.0),
 #
 # `chi_q_from_bdi` does NOT consume `delta['agg_n_chi']` — that is the
 # diagnostic aggregate (a t_rep trap; see
-# `.claude/examples/per_pair_t_chi_axis_recidivism.md`).
+# `docs/per-pair-t-recidivism.md`).
 #
 # JIT signature: parameter-shape only — δ enters as a leaf input
 # treated as a fixed tensor by autograd.

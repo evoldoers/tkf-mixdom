@@ -1,16 +1,26 @@
 """Indel model: TKF91/TKF92 BDI parameters and score derivatives.
 
 Mirrors subst.py for the indel component of Rate EM.
-All functions handle the λ≈μ regime via L'Hôpital limits
-(see lhopital-limits.tex for derivations).
+
+β and γ are continuous through λ=μ by construction and take no branch
+there; see `tkf_beta`. E[S] and the score derivatives still resolve their
+0/0 at λ=μ by an L'Hôpital limit, switched in by EQUAL_RATE_THRESHOLD
+below (see lhopital-limits.tex for those derivations).
 """
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-# Threshold for switching to L'Hôpital limit formulas.
-# When |1 - κ| < threshold, use limit formulas for β, γ, and score derivatives.
+# Threshold for switching to L'Hôpital limit formulas in the score
+# derivatives. β and γ no longer use it: they took the limit formula
+# throughout |1 - κ| < threshold, which returned the limit rather than the
+# value at the κ given and was wrong by 6.6e-7 at κ = 0.99998, and they are
+# now branch-free (see `tkf_beta`). Inside this window `score_derivatives`
+# keeps an O(|1-κ|) relative error, at most 1e-4, against the exact
+# derivative; that is four orders of magnitude smaller than the
+# inconsistency it replaced, where the value path's β did not depend on λ
+# at all and so implied dβ/dλ = 0 against the score path's 19.66.
 EQUAL_RATE_THRESHOLD = 1e-4
 
 # Threshold for switching E[S] computation from direct division
@@ -43,52 +53,86 @@ def tkf_alpha(del_rate, t):
 
 
 def tkf_beta(ins_rate, del_rate, t):
-    """Offspring parameter β, with L'Hôpital limit at λ=μ.
+    """Offspring parameter β.
 
-    General: β = λ(η-α)/(μη-λα) where η=exp(-λt), α=exp(-μt).
-    Limit:   β → s/(1+s) where s=μt.
+    The textbook form is β = λ(η-α)/(μη-λα) with η=exp(-λt), α=exp(-μt),
+    which is 0/0 at λ=μ. It is evaluated here in the algebraically
+    identical form
+
+        β = λ t r / (μ t r + 1),    r = expm1(εt)/(εt),    ε = μ - λ
+
+    which is a reparameterization, not an approximation. Writing
+    α = exp(-μt) and η = α·exp(εt),
+
+        η - α   = α·(exp(εt) - 1)        = α·εt·r
+        μη - λα = α·(μ·exp(εt) - λ)
+                = α·(μ(1 + εt·r) - λ)    = α·ε·(1 + μt·r)
+
+    so the quotient is λtr/(1 + μtr) identically, for every ε ≠ 0. At ε=0
+    the expression is still defined, because r is continuous there with
+    r=1, and gives β = λt/(μt+1) = s/(1+s), which is the L'Hôpital limit.
+    One expression therefore covers both regimes exactly.
+
+    This replaced a threshold switch to the λ=μ limit formula whenever
+    |1-κ| < EQUAL_RATE_THRESHOLD. Inside that window the switch returned
+    the limit rather than the value at the κ it was given, which at
+    κ = 0.99998 is wrong by 6.6e-7 (checked against 50-digit arithmetic).
+    The form above has no window and is accurate to 7e-18 at that point.
+
+    The denominator μtr + 1 needs no guard: r > 0 for every real
+    argument, so for non-negative rates and times it is at least 1. The
+    old general branch divided by μη - λα, which vanishes as ε → 0 and so
+    did need one, and which underflowed below that guard whenever
+    min(λt, μt) was greater than about 69, returning 0 in place of an
+    O(1) answer. On a log-grid over λ, μ ∈ [1e-6, 1e6] and t ∈ [1e-4,
+    1e6] that happened in 2,943 of 13,520 cells, silently.
+
+    εt is capped at 300. Above εt = 709.78 exp overflows, and the
+    product tr overflows below that for large t, either of which sends
+    numerator and denominator both to inf and β to NaN; without the cap β
+    is NaN in 3,438 cells of that grid, and capping at 700 still leaves
+    192. The cap costs nothing, because β reaches λ/μ to machine
+    precision at about εt = 40: at εt = 300 the omitted term is of order
+    exp(-300), or 1e-130. The derivative is flat there for the same
+    reason. 300 also leaves tr below the overflow threshold for every t
+    up to about 1e180.
+
+    One difference from the old formula, for inputs the model does not
+    admit: at κ > 1, which TKF forbids since the sequence-length process
+    is then not stationary, β can come out as 1 + 1 ulp where the old
+    code returned exactly 1 (860 cells of that grid, all with λ > μ).
+    `1 - β` is then -2e-16 rather than 0. It is not clamped here, because
+    κ > 1 is a caller error and silently rounding it away would hide it.
     """
-    s = del_rate * t
-    eta = jnp.exp(-ins_rate * t)
-    alpha = jnp.exp(-s)
-
-    # General formula
-    numer = ins_rate * (eta - alpha)
-    denom = del_rate * eta - ins_rate * alpha
-    denom_safe = jnp.where(jnp.abs(denom) < 1e-30, 1.0, denom)
-    beta_general = jnp.where(jnp.abs(denom) < 1e-30, 0.0, numer / denom_safe)
-
-    # L'Hôpital limit
-    beta_limit = s / (1.0 + s)
-
-    kappa = ins_rate / del_rate
-    return jnp.where(jnp.abs(1.0 - kappa) < EQUAL_RATE_THRESHOLD,
-                     beta_limit, beta_general)
+    eps = del_rate - ins_rate
+    r = _expm1_ratio(jnp.minimum(eps * t, 300.0))
+    return ins_rate * t * r / (del_rate * t * r + 1.0)
 
 
 def tkf_gamma(ins_rate, del_rate, t):
-    """Orphan parameter γ, with L'Hôpital limit at λ=μ.
+    """Orphan parameter γ = 1 - μβ/(λ(1-α)).
 
-    General: γ = 1 - μβ/(λ(1-α)).
-    Limit:   γ → 1 - 1/((1+s)φ) where φ=(1-e^{-s})/s.
+    Two things differ from a direct transcription.
+
+    1 - α is formed as -expm1(-μt) rather than as 1 - exp(-μt). The
+    subtraction cancels for small μt, and γ divides by the result: at
+    μt = 5e-6 the naive form costs 2.2e-12 absolute, and γ is the largest
+    source of disagreement between independent implementations of this
+    model anywhere in the conformance vectors.
+
+    No L'Hôpital branch is needed. With β exact at λ=μ (see `tkf_beta`),
+    substituting β = s/(1+s) and μ = λ into the expression above gives
+    1 - 1/((1+s)·φ) with φ = (1-e^{-s})/s, which is precisely the limit
+    formula the old threshold switched to.
+
+    The guard stays: as t → 0 both β and 1 - α vanish and the quotient is
+    0/0, with γ → 0.
     """
-    s = del_rate * t
-    alpha = tkf_alpha(del_rate, t)
     beta = tkf_beta(ins_rate, del_rate, t)
-    Phi = 1.0 - alpha
-
-    # General formula
-    gamma_general = jnp.where(
+    Phi = -jnp.expm1(-del_rate * t)
+    return jnp.where(
         jnp.abs(Phi) < 1e-30, 0.0,
         1.0 - del_rate * beta / (ins_rate * jnp.maximum(Phi, 1e-30)))
-
-    # L'Hôpital limit: φ = Φ/s = (1-e^{-s})/s
-    phi = jnp.where(s < 1e-10, 1.0 - s / 2.0, Phi / jnp.maximum(s, 1e-30))
-    gamma_limit = 1.0 - 1.0 / ((1.0 + s) * phi)
-
-    kappa = ins_rate / del_rate
-    return jnp.where(jnp.abs(1.0 - kappa) < EQUAL_RATE_THRESHOLD,
-                     gamma_limit, gamma_general)
 
 
 def tkf_kappa(ins_rate, del_rate):
@@ -109,29 +153,15 @@ def _expm1_ratio(x):
         jnp.expm1(x) / jnp.where(jnp.abs(x) < 1e-30, 1.0, x))
 
 
-def _tkf_beta_smooth(ins_rate, del_rate, t):
-    """β computed in a form that is both stable and differentiable at λ=μ.
-
-    Reparameterization: β = λ·t·r / (μ·t·r + 1)
-    where r = expm1(εt)/(εt) with ε = μ - λ.
-    At ε=0: r=1, β = λt/(μt+1) = s/(1+s). Smooth and correct.
-    """
-    eps = del_rate - ins_rate
-    r = _expm1_ratio(eps * t)
-    return ins_rate * t * r / (del_rate * t * r + 1.0)
-
-
-def _tkf_gamma_smooth(ins_rate, del_rate, t):
-    """γ computed in a form that is both stable and differentiable at λ=μ.
-
-    γ = 1 - μβ/(λ(1-α)), using smooth β.
-    At λ=μ: γ → 1 - 1/((1+s)φ) where φ = (1-e^{-s})/s.
-    """
-    alpha = jnp.exp(-del_rate * t)
-    beta = _tkf_beta_smooth(ins_rate, del_rate, t)
-    Phi = 1.0 - alpha
-    # Use safe denominator; when Phi→0 (t→0), γ→0
-    return 1.0 - del_rate * beta / (ins_rate * jnp.maximum(Phi, 1e-30))
+# `tkf_beta` and `tkf_gamma` are now these formulations. They were
+# separate while the public pair still switched to a limit formula inside
+# an equal-rate window and so was not differentiable through λ=μ; the
+# gradient path used the smooth pair and the value path the switched one,
+# which is how the two came to disagree by 6.6e-7 inside the window.
+# Keeping the private names as aliases, since callers reach for them by
+# name and the distinction they encoded no longer exists.
+_tkf_beta_smooth = tkf_beta
+_tkf_gamma_smooth = tkf_gamma
 
 
 def _logP_wfst_smooth(lam, mu, t, n_alpha, n_1malpha, n_beta, n_1mbeta,

@@ -269,7 +269,7 @@ def test_loss_independent_of_agg_n_chi():
     chi_q_from_bdi consumes delta['exact_ss'] (per-pair-t correct, BDI
     form), NOT the diagnostic delta['agg_n_chi']. If a future refactor
     accidentally fed agg_n_chi back into the loss, this test fails.
-    See `.claude/examples/per_pair_t_chi_axis_recidivism.md`.
+    See `docs/per-pair-t-recidivism.md`.
     """
     n_dom, n_frag = 2, 2
     params = _mixdom1_init_params(n_dom, n_frag)

@@ -158,7 +158,7 @@ python/
     util/         I/O, data loading, MSA-benchmark scoring
     cli/          the `tkf` command
     scripts/      the training and data-preparation entry points
-    models/       the two built-in fitted model cards
+    models/       the four built-in fitted model cards
   checks/       numpy-only checks of white-paper propositions
   tests/        six levels; see tests/TESTING.md
   params/best/  the committed reference fits
