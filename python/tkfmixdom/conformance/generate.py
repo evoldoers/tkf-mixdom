@@ -955,9 +955,33 @@ def _dumps(payload):
     return json.dumps(payload, indent=1, sort_keys=True) + "\n"
 
 
+# `--check` compares a freshly generated reference against the committed
+# vectors, and in CI the two come from different JAX and NumPy builds. That is
+# a weaker guarantee than the one the vectors exist for, which is that an
+# independent implementation reproduces them on one machine, and it needs its
+# own floor: the suite tolerances stay as they are, so the Rust tests keep
+# reading them unchanged.
+#
+# The floor is set by E[S] near lambda = mu. E[S] there is a resolvable
+# L'Hopital limit requiring second derivatives of log P, so it is the least
+# well conditioned quantity in the suites, and it is the only one that has
+# exceeded a suite tolerance across builds: CI measured absolute gaps of
+# 3.19e-10, 4.44e-10 and 5.69e-10 on values between 0.70 and 5.93, which is a
+# relative error of 1e-10 to 4e-10, against a 1e-10 suite tolerance. A real
+# numerics change is orders of magnitude larger than this floor: a changed
+# state in a Viterbi path is a gap of at least 1, and a changed scalar input
+# of at least 1e-3.
+CROSS_BUILD_FLOOR = 1e-8
+
+
 def _field_tol(suite, field):
     """The tolerance for one field: its own override, else the suite's."""
     return suite.get("field_tolerances", {}).get(field, suite["tolerance"])
+
+
+def _check_tol(suite, field):
+    """The tolerance `--check` compares under, which is never tighter."""
+    return max(_field_tol(suite, field), CROSS_BUILD_FLOOR)
 
 
 def _numeric_gap(a, b, path, field, tol, problems, label):
@@ -1050,7 +1074,7 @@ def _compare_suite(name, on_disk, built):
             for field in ref_in:
                 worst = max(worst, _numeric_gap(
                     ref_in[field], disk_in[field], f"inputs.{field}", field,
-                    _field_tol(built, field), problems, label))
+                    _check_tol(built, field), problems, label))
         ref_exp, disk_exp = ref.get("expected", {}), disk.get("expected", {})
         if ref_exp.keys() != disk_exp.keys():
             problems.append(
@@ -1061,7 +1085,7 @@ def _compare_suite(name, on_disk, built):
         for field in ref_exp:
             worst = max(worst, _numeric_gap(
                 ref_exp[field], disk_exp[field], f"expected.{field}", field,
-                _field_tol(built, field), problems, label))
+                _check_tol(built, field), problems, label))
     return problems, worst
 
 

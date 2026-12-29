@@ -189,7 +189,21 @@ derivatives would close it.
 The vectors still carry both `beta`/`beta_smooth` and `gamma`/`gamma_smooth`,
 now equal everywhere; `the_two_forms_are_identical` in
 `rust/tkf-core/tests/conformance.rs` fails if a threshold switch comes back.
-Every suite holds to 1e-13 with no per-field loosening left. Two degenerate
+Every suite holds to 1e-13 with no per-field loosening left.
+
+**`generate --check` compares under its own floor, `CROSS_BUILD_FLOOR = 1e-8`,
+and not the suite tolerances.** The two comparisons are not the same guarantee.
+The Rust tests read the committed vectors on one machine, so they hold to the
+suite's own tolerance; `--check` regenerates the reference, and in CI that
+happens under jax 0.12 and numpy 2.6 against vectors generated here under 0.4
+and 2.4. E[S] near lambda = mu sets the floor, being a L'Hopital limit in the
+second derivatives of log P and so the least well conditioned quantity in the
+suites: CI measured gaps of 3.19e-10, 4.44e-10 and 5.69e-10 on values from 0.70
+to 5.93, past the 1e-10 suite tolerance. The floor is two orders above that and
+still far below any real change, since a changed Viterbi state is a gap of 1.
+`--check` compared the serialised JSON byte for byte until 2026-12-28, which
+failed on nine of ten suites for this reason and had nothing to do with the
+numerics. Two degenerate
 cases live in `bdi_primitives` alone, since a DP at t=0 scores no indel
 history: `zero-time` and `overflow-regime`. Each caught a real bug in the
 Rust port on the day it was added, γ=1 instead of 0 and β=NaN respectively.
