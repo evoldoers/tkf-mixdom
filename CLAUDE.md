@@ -498,9 +498,14 @@ log-likelihood, and saves the fit (`.npz` + `.json`). Core is the importable
 `train_mixfrag(counts_paths, …)`. Tests: `tests/test_train_mixfrag_cherry_em.py`
 (3 — multi-file aggregate+fit+val, save round-trip, split resolution).
 
-**Still TODO (code):** a generated markdown module map, to replace the
-module and test-count inventory that `tex/implementations.tex` used to hold
-before the standalone paper drivers were deleted.
+**The module map is generated** (2026-12-29): `docs/module-map.md`, written
+by `python -m tkfmixdom.scripts.make_module_map` and checked by CI, which
+fails if the committed file is stale. It replaces the hand-maintained
+inventory that drifted: `tests/TESTING.md` still says "1387 tests across 63
+test files" against 140 files and 1858 test definitions. Modules are **parsed,
+never imported**, so it runs with no JAX and lives in the cheapest CI job;
+test counts are definitions, so a parametrized test counts once and the
+numbers are deliberately not comparable with a pytest summary.
 
 ### NEVER revert to gradient ascent or line search M-steps
 

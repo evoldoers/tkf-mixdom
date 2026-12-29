@@ -200,6 +200,14 @@ jobs:
               + str(p['dependencies']))
           print('ok:', p['name'], p['version'])
           PY
+      # Standard library only, and it parses rather than imports, so it needs
+      # no JAX either. The inventory it replaces was maintained by hand and
+      # drifted: tests/TESTING.md still claimed 63 test files when there were
+      # 140, and nothing caught it. This does.
+      - name: the module map is current
+        working-directory: python
+        run: python3 -m tkfmixdom.scripts.make_module_map --check
+
       # Standard library only, so it belongs in the job with no JAX install.
       # It evaluates E[S] in 60-digit decimal arithmetic and fails if the
       # committed vectors drift further from it than they were when
