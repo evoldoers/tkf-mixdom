@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tkf-mixdom in the browser</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-palette="#257de0">
+<div class="viz-root">
+
+<header class="page-head">
+  <div>
+    <h1>tkf-mixdom in the browser</h1>
+    <p class="sub">TKF91, TKF92 and the GTR substitution model, compiled to
+    WebAssembly. Every number on this page is computed in the page, by the same
+    Rust that the conformance suite pins against the JAX reference. No server
+    does any of the arithmetic.</p>
+  </div>
+  <button id="theme" class="ghost" type="button" aria-label="Switch between light and dark">Dark</button>
+</header>
+
+<p id="boot" class="boot">Loading the module…</p>
+
+<main id="app" hidden>
+
+  <!-- ------------------------------------------------------------------ -->
+  <section class="card">
+    <h2>Align a pair of sequences</h2>
+    <p class="note">The pair HMM is TKF92: insertions and deletions arrive at
+    rates &lambda; and &mu; and run in fragments of geometric length. The
+    defaults are this project's trained fit on the Pfam train split, quoted in
+    the repository README.</p>
+
+    <div class="controls" role="group" aria-label="Model parameters">
+      <label>&lambda; <span class="hint">insertion rate</span>
+        <input id="lam" type="number" step="0.0001" min="0.0001" value="0.0311"></label>
+      <label>&mu; <span class="hint">deletion rate</span>
+        <input id="mu" type="number" step="0.0001" min="0.0001" value="0.0317"></label>
+      <label>r <span class="hint">fragment extension</span>
+        <input id="ext" type="number" step="0.01" min="0" max="0.999" value="0.674"></label>
+      <label>t <span class="hint">divergence time</span>
+        <input id="time" type="number" step="0.05" min="0" value="2.00"></label>
+      <label>substitution
+        <select id="submodel">
+          <option value="lg08" selected>LG08</option>
+          <option value="jc69">Jukes-Cantor</option>
+        </select></label>
+    </div>
+
+    <div class="seqs">
+      <label>Sequence X
+        <textarea id="seqx" rows="3" spellcheck="false"></textarea></label>
+      <label>Sequence Y
+        <textarea id="seqy" rows="3" spellcheck="false"></textarea></label>
+    </div>
+    <p class="note" id="seqnote"></p>
+
+    <button id="run" class="primary" type="button">Align</button>
+    <p id="alnerr" class="err" hidden></p>
+
+    <div id="alnout" hidden>
+      <div class="tiles">
+        <div class="tile"><span class="tile-k">Posterior log-probability</span>
+          <span class="tile-v" id="t-logp"></span>
+          <span class="tile-u">nats, summed over all alignments</span></div>
+        <div class="tile"><span class="tile-k">Viterbi log-probability</span>
+          <span class="tile-v" id="t-vit"></span>
+          <span class="tile-u">nats, the single best alignment</span></div>
+        <div class="tile"><span class="tile-k">Columns</span>
+          <span class="tile-v" id="t-cols"></span>
+          <span class="tile-u">in the Viterbi path</span></div>
+        <div class="tile"><span class="tile-k">Doubtful columns</span>
+          <span class="tile-v" id="t-conf"></span>
+          <span class="tile-u">matched, with posterior below 0.9</span></div>
+      </div>
+
+      <h3>The Viterbi alignment, shaded by posterior uncertainty</h3>
+      <p class="note">Shading is the posterior <em>uncertainty</em> of each
+      matched column, 1 &minus; p, on a log scale: pale where the pairing is
+      certain, dark where it is not. The posterior itself would show nothing,
+      because away from a gap there is only one sensible way to line residues
+      up and it sits near one almost everywhere however far apart the sequences
+      are pushed. Where the alignment is doubtful is the thing a posterior tells
+      you and the Viterbi path alone does not. Gaps are unshaded, having no
+      pairing to doubt.</p>
+      <div class="scale" aria-hidden="true">
+        <span class="scale-lab" id="scale-aln-lo"></span>
+        <span class="scale-bar" id="scale-aln"></span>
+        <span class="scale-lab" id="scale-aln-hi"></span>
+      </div>
+      <div class="aln-wrap"><div id="aln" class="aln" role="img"
+        aria-label="Pairwise alignment, each column shaded by posterior confidence"></div></div>
+      <details class="tv"><summary>Table view</summary>
+        <div class="tv-wrap"><table id="aln-table"><caption>Every column of the
+        Viterbi alignment, with its posterior where the column is a
+        match.</caption></table></div></details>
+    </div>
+  </section>
+
+  <!-- ------------------------------------------------------------------ -->
+  <section class="card">
+    <h2>The substitution kernel</h2>
+    <p class="note">exp(<em>Qt</em>) for the chosen model: the probability that
+    the row's amino acid is observed as the column's after time <em>t</em>.
+    This is the matrix a browser would otherwise need a matrix exponential to
+    get. Here the generator is diagonalized once, through its symmetric
+    similarity, and every <em>t</em> is served from that one factorization.</p>
+
+    <div class="controls" role="group" aria-label="Kernel controls">
+      <label class="wide">t <span class="hint">branch length</span>
+        <input id="kt" type="range" min="-3" max="1" step="0.02" value="-0.4">
+        <output id="ktv"></output></label>
+      <label>model
+        <select id="kmodel">
+          <option value="lg08" selected>LG08</option>
+          <option value="jc69">Jukes-Cantor (20)</option>
+        </select></label>
+    </div>
+
+    <div class="tiles">
+      <div class="tile"><span class="tile-k">Mean rate</span>
+        <span class="tile-v" id="k-rate"></span>
+        <span class="tile-u">substitutions per unit time</span></div>
+      <div class="tile"><span class="tile-k">Slowest decaying mode</span>
+        <span class="tile-v" id="k-eig"></span>
+        <span class="tile-u">largest non-zero eigenvalue</span></div>
+      <div class="tile"><span class="tile-k">Row sums</span>
+        <span class="tile-v" id="k-rows"></span>
+        <span class="tile-u">worst departure from one</span></div>
+      <div class="tile"><span class="tile-k">Stationary eigenvalue</span>
+        <span class="tile-v" id="k-zero"></span>
+        <span class="tile-u">exactly zero by construction</span></div>
+    </div>
+
+    <div class="scale" aria-hidden="true">
+      <span class="scale-lab" id="scale-k-lo"></span>
+      <span class="scale-bar" id="scale-k"></span>
+      <span class="scale-lab" id="scale-k-hi"></span>
+      <span class="scale-cap">probability, log scale, fitted to this matrix</span>
+    </div>
+    <div class="hm-wrap"><div id="hm" class="hm" role="img"
+      aria-label="Substitution probability matrix, rows are the starting amino acid"></div></div>
+    <p class="note">The scale is logarithmic because the diagonal dominates,
+    and its ends are fitted to this matrix rather than fixed: at t = 0.4 the
+    entries run from 2.2&times;10<sup>&minus;4</sup> to 0.85, so a fixed floor
+    at 10<sup>&minus;6</sup> would spend two decades where there is no data and
+    flatten the rest into one step. Hover any cell for its exact value.</p>
+    <details class="tv"><summary>Table view</summary>
+      <div class="tv-wrap"><table id="hm-table"><caption>exp(Qt), to four
+      significant figures.</caption></table></div></details>
+  </section>
+
+  <!-- ------------------------------------------------------------------ -->
+  <section class="card">
+    <h2>A progressive alignment</h2>
+    <p class="note">Pairwise posteriors for every pair, the probabilistic
+    consistency transform across them, a UPGMA guide tree on expected accuracy,
+    and a maximum-expected-accuracy merge at each node. The whole decoder runs
+    here, in the page.</p>
+
+    <label class="block">Sequences, one per line
+      <textarea id="msain" rows="5" spellcheck="false"></textarea></label>
+    <div class="controls" role="group" aria-label="Decoder settings">
+      <label>consistency rounds
+        <input id="citers" type="number" min="0" max="5" step="1" value="2"></label>
+      <label>posterior floor
+        <input id="floor" type="number" min="0" max="0.5" step="0.001" value="0.01"></label>
+    </div>
+    <button id="runmsa" class="primary" type="button">Build the alignment</button>
+    <p id="msaerr" class="err" hidden></p>
+
+    <div id="msaout" hidden>
+      <div class="tiles">
+        <div class="tile"><span class="tile-k">Sequences</span>
+          <span class="tile-v" id="m-seqs"></span></div>
+        <div class="tile"><span class="tile-k">Columns</span>
+          <span class="tile-v" id="m-cols"></span></div>
+        <div class="tile"><span class="tile-k">Guide-tree order</span>
+          <span class="tile-v small" id="m-order"></span>
+          <span class="tile-u">UPGMA on expected accuracy</span></div>
+      </div>
+      <div class="scale" aria-hidden="true">
+        <span class="scale-lab">0</span>
+        <span class="scale-bar" id="scale-msa"></span>
+        <span class="scale-lab">1</span>
+        <span class="scale-cap">column occupancy</span>
+      </div>
+      <div class="aln-wrap"><div id="msa" class="aln"></div></div>
+      <details class="tv"><summary>Table view</summary>
+        <div class="tv-wrap"><table id="msa-table"><caption>The alignment as
+        gapped rows.</caption></table></div></details>
+    </div>
+  </section>
+
+  <footer class="page-foot">
+    <p>Module <code id="ver"></code>. The arithmetic is checked against 401
+    generated conformance cases and the alignment decoders against the JAX
+    reference; see the repository for the suites and their tolerances.</p>
+  </footer>
+</main>
+</div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,184 @@
+/* Roles, not raw hex, through the body of the sheet: the light and dark values
+   swap in one place. The sequential ramp is the validated default blue,
+   100 to 700, and it is the only ramp here because everything this page colors
+   is the same quantity, a probability. Two ramps would say otherwise. */
+
+.viz-root {
+  color-scheme: light;
+  --surface-0: #fafafa;
+  --surface-1: #ffffff;
+  --text-primary: #191919;
+  --text-secondary: #666666;
+  --hairline: #e6e6e6;
+  --accent: #257de0;
+  --accent-ink: #ffffff;
+  --err: #c6282a;
+
+  --seq-100: #cce3fd; --seq-150: #b6d5f8; --seq-200: #9dc8f7;
+  --seq-250: #84b9f3; --seq-300: #6aabf1; --seq-350: #519ced;
+  --seq-400: #338ced; --seq-450: #257de0; --seq-500: #2370cd;
+  --seq-550: #1b64be; --seq-600: #1757ac; --seq-650: #0f4a96;
+  --seq-700: #0e3d7e;
+  /* Where a value is near zero the ramp is allowed to recede to the surface. */
+  --seq-000: var(--surface-1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root { color-scheme: dark;
+    --surface-0: #141414; --surface-1: #191919;
+    --text-primary: #efefef; --text-secondary: #9c9c9c;
+    --hairline: #2e2e2e; --accent: #338ced; --accent-ink: #0b1b2e;
+    --err: #eb6263;
+    --seq-100: #0e3d7e; --seq-150: #0f4a96; --seq-200: #1757ac;
+    --seq-250: #1b64be; --seq-300: #2370cd; --seq-350: #257de0;
+    --seq-400: #338ced; --seq-450: #519ced; --seq-500: #6aabf1;
+    --seq-550: #84b9f3; --seq-600: #9dc8f7; --seq-650: #b6d5f8;
+    --seq-700: #cce3fd;
+    --seq-000: var(--surface-1);
+  }
+}
+:root[data-theme="dark"] .viz-root { color-scheme: dark;
+  --surface-0: #141414; --surface-1: #191919;
+  --text-primary: #efefef; --text-secondary: #9c9c9c;
+  --hairline: #2e2e2e; --accent: #338ced; --accent-ink: #0b1b2e;
+  --err: #eb6263;
+  --seq-100: #0e3d7e; --seq-150: #0f4a96; --seq-200: #1757ac;
+  --seq-250: #1b64be; --seq-300: #2370cd; --seq-350: #257de0;
+  --seq-400: #338ced; --seq-450: #519ced; --seq-500: #6aabf1;
+  --seq-550: #84b9f3; --seq-600: #9dc8f7; --seq-650: #b6d5f8;
+  --seq-700: #cce3fd;
+  --seq-000: var(--surface-1);
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font: 15px/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  background: var(--surface-0);
+  color: var(--text-primary);
+}
+.viz-root { background: var(--surface-0); min-height: 100vh; padding: 0 0 4rem; }
+
+.page-head {
+  max-width: 68rem; margin: 0 auto; padding: 2.5rem 1.5rem 1rem;
+  display: flex; align-items: flex-start; gap: 1.5rem;
+}
+.page-head > div { flex: 1; }
+h1 { margin: 0 0 .5rem; font-size: 1.6rem; font-weight: 650; letter-spacing: -.01em; }
+h2 { margin: 0 0 .35rem; font-size: 1.12rem; font-weight: 620; }
+h3 { margin: 1.75rem 0 .35rem; font-size: .95rem; font-weight: 620; }
+.sub { margin: 0; color: var(--text-secondary); max-width: 60ch; }
+.note { margin: .35rem 0 1rem; color: var(--text-secondary); font-size: .875rem; max-width: 72ch; }
+.boot { max-width: 68rem; margin: 0 auto; padding: 1rem 1.5rem; color: var(--text-secondary); }
+.err { color: var(--err); font-size: .875rem; margin: .75rem 0 0; }
+
+main { max-width: 68rem; margin: 0 auto; padding: 0 1.5rem; }
+
+.card {
+  background: var(--surface-1);
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  padding: 1.5rem 1.5rem 1.75rem;
+  margin: 1.25rem 0;
+}
+
+/* Controls sit in one row above what they scope, never inside a figure. */
+.controls { display: flex; flex-wrap: wrap; gap: .9rem 1.25rem; margin: 0 0 1.1rem; }
+.controls label, .seqs label, label.block {
+  display: flex; flex-direction: column; gap: .3rem;
+  font-size: .8rem; font-weight: 600; color: var(--text-primary);
+}
+.controls label.wide { flex: 1 1 18rem; }
+.hint { font-weight: 400; color: var(--text-secondary); }
+input[type=number], select, textarea {
+  font: inherit; font-size: .875rem;
+  padding: .4rem .5rem;
+  background: var(--surface-1); color: var(--text-primary);
+  border: 1px solid var(--hairline); border-radius: 6px;
+}
+input[type=number] { width: 7.5rem; }
+input[type=range] { accent-color: var(--accent); }
+textarea {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: .78rem; line-height: 1.5; resize: vertical; width: 100%;
+  word-break: break-all;
+}
+.seqs { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+label.block { margin: 0 0 1rem; }
+output { font-variant-numeric: tabular-nums; color: var(--text-secondary); font-weight: 400; }
+
+button {
+  font: inherit; font-size: .875rem; font-weight: 600;
+  padding: .45rem 1rem; border-radius: 6px; cursor: pointer;
+  border: 1px solid var(--hairline); background: var(--surface-1);
+  color: var(--text-primary);
+}
+button.primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+button.ghost { color: var(--text-secondary); }
+button:hover { filter: brightness(.96); }
+button:focus-visible, input:focus-visible, select:focus-visible,
+textarea:focus-visible, summary:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
+
+/* Stat tiles. A single number is not a one-bar bar chart. */
+.tiles {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: 1px; background: var(--hairline);
+  border: 1px solid var(--hairline); border-radius: 8px;
+  overflow: hidden; margin: 1.1rem 0;
+}
+.tile { background: var(--surface-1); padding: .8rem .9rem; display: flex; flex-direction: column; gap: .15rem; }
+.tile-k { font-size: .72rem; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; letter-spacing: .04em; }
+.tile-v { font-size: 1.35rem; font-weight: 600; line-height: 1.25; }
+.tile-v.small { font-size: .95rem; font-weight: 500; font-family: ui-monospace, Menlo, monospace; }
+.tile-u { font-size: .72rem; color: var(--text-secondary); }
+
+/* Scale legend. A continuous ramp always ships one. */
+.scale { display: flex; align-items: center; gap: .5rem; margin: .5rem 0 .75rem; font-size: .72rem; color: var(--text-secondary); }
+.scale-bar { height: 8px; width: 11rem; border-radius: 4px; border: 1px solid var(--hairline); }
+.scale-lab { font-variant-numeric: tabular-nums; }
+.scale-cap { margin-left: .25rem; }
+
+/* Alignment rows */
+.aln-wrap, .hm-wrap, .tv-wrap { overflow-x: auto; }
+.aln {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 13px; line-height: 1.35; white-space: nowrap;
+  padding: .5rem 0 .25rem;
+}
+.aln-row { display: flex; }
+.aln-name {
+  position: sticky; left: 0; z-index: 1;
+  background: var(--surface-1); color: var(--text-secondary);
+  padding-right: .6rem; font-size: 11px; min-width: 5.5rem;
+  display: inline-block; text-align: right;
+}
+.cell { display: inline-block; width: 1ch; padding: 1px 0; text-align: center; }
+.cell.gap { color: var(--text-secondary); }
+.aln-ruler { color: var(--text-secondary); font-size: 10px; }
+
+/* Heatmap. 2px surface gap between cells rather than a border around each. */
+.hm { display: grid; gap: 2px; width: max-content; padding: .25rem 0 .5rem; }
+.hm-cell { width: 20px; height: 20px; border-radius: 3px; }
+.hm-cell:hover, .hm-cell:focus-visible { outline: 2px solid var(--text-primary); outline-offset: 1px; }
+.hm-lab { font-size: 10px; color: var(--text-secondary);
+  font-family: ui-monospace, Menlo, monospace; text-align: center; line-height: 20px; }
+.hm-lab.row { text-align: right; padding-right: 4px; }
+
+/* Table views, the WCAG-clean twin of every figure here. */
+.tv { margin-top: 1rem; }
+.tv summary { font-size: .8rem; font-weight: 600; color: var(--text-secondary); cursor: pointer; }
+.tv table { border-collapse: collapse; font-size: .75rem; margin-top: .6rem; }
+.tv caption { text-align: left; color: var(--text-secondary); font-size: .75rem; padding-bottom: .4rem; }
+.tv th, .tv td { border: 1px solid var(--hairline); padding: .2rem .45rem; text-align: right; font-variant-numeric: tabular-nums; }
+.tv th { font-weight: 600; color: var(--text-secondary); text-align: center; }
+.tv td.lab, .tv th.lab { text-align: left; font-family: ui-monospace, Menlo, monospace; }
+
+.page-foot { max-width: 68rem; margin: 1.5rem auto 0; padding: 0 1.5rem; }
+.page-foot p { color: var(--text-secondary); font-size: .8rem; max-width: 72ch; }
+code { font-family: ui-monospace, Menlo, monospace; font-size: .92em; }
+
+@media (max-width: 40rem) { .seqs { grid-template-columns: 1fr; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }

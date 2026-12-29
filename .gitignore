@@ -46,3 +46,8 @@ python/results/
 
 # Rust build output
 rust/target/
+
+# The browser demo's compiled module. wasm-pack also writes its own
+# .gitignore into the output directory, but naming it here keeps the intent
+# from depending on a generated file.
+web/pkg/
