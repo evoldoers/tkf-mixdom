@@ -37,16 +37,22 @@ dependencies = [
 
 [project.optional-dependencies]
 # Inference and training on CPU. Pick this on a laptop.
+# `optax>=0.2.7` would make this extra unresolvable wherever jaxlib 0.5 has
+# no wheel, because optax from 0.2.7 requires jaxlib>=0.5.3 while this extra
+# allows 0.4. x86_64 macOS is such a platform: jaxlib stops at 0.4.38 there,
+# so `pip install -e '.[jax]'` failed outright on an Intel Mac rather than
+# resolving to an older optax. The floor is the oldest version the suite has
+# been run against, and pip still prefers the newest available elsewhere.
 jax = [
     "jax>=0.4",
     "jaxlib>=0.4",
-    "optax>=0.2.7",
+    "optax>=0.2.5",
 ]
 # Inference and training on an NVIDIA GPU. Pulls several hundred MB of
 # CUDA wheels, which is why it is not the default.
 cuda = [
     "jax[cuda12]>=0.4",
-    "optax>=0.2.7",
+    "optax>=0.2.5",
 ]
 # Reading precompiled pair shards.
 shards = ["zstandard>=0.25.0"]
