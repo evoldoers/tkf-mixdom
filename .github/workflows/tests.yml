@@ -157,7 +157,12 @@ jobs:
       - name: The demo page's module builds
         working-directory: rust/tkf-wasm
         run: wasm-pack build --target web --release --out-dir ../../web/pkg
+      # `working-directory: .` because this job defaults to `rust`, and these
+      # paths are from the repository root. Without it the step looks for
+      # `rust/web/pkg` and reports that the build produced no loader, which
+      # was a lie about a build that had just succeeded.
       - name: The demo page refers to files that exist
+        working-directory: .
         run: |
           test -f web/pkg/tkf_wasm.js || {
             echo "the web target produced no loader" >&2; exit 1; }
