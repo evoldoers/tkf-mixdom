@@ -1034,10 +1034,23 @@ def _compare_suite(name, on_disk, built):
     worst = 0.0
     for ref, disk in zip(ref_cases, disk_cases):
         label = f"{name}/{ref['name']}"
-        # Inputs and notes are the specification, so they must match exactly.
-        for key in ("inputs", "notes"):
-            if ref.get(key) != disk.get(key):
-                problems.append(f"{label}: {key} differs from the reference")
+        # `notes` is prose, so it must match exactly. `inputs` is not purely
+        # specification: several suites pass a precomputed log_trans matrix in
+        # it, so it is compared the way expected values are. A real change to
+        # an input moves it by far more than a tolerance.
+        if ref.get("notes") != disk.get("notes"):
+            problems.append(f"{label}: notes differs from the reference")
+        ref_in, disk_in = ref.get("inputs", {}), disk.get("inputs", {})
+        if ref_in.keys() != disk_in.keys():
+            problems.append(
+                f"{label}: input fields differ "
+                f"(only in reference: {sorted(ref_in.keys() - disk_in.keys())}; "
+                f"only on disk: {sorted(disk_in.keys() - ref_in.keys())})")
+        else:
+            for field in ref_in:
+                worst = max(worst, _numeric_gap(
+                    ref_in[field], disk_in[field], f"inputs.{field}", field,
+                    _field_tol(built, field), problems, label))
         ref_exp, disk_exp = ref.get("expected", {}), disk.get("expected", {})
         if ref_exp.keys() != disk_exp.keys():
             problems.append(
