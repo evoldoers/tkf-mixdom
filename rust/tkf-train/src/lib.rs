@@ -54,6 +54,9 @@
 //! it: the `expm1` form of beta has no cancellation to speak of.
 
 pub mod jet;
+pub mod mstep;
+
+pub use mstep::{m_step_ext, m_step_indel, ExtPrior, IndelPrior, IndelStats};
 
 use jet::Jet;
 use tkf_core::{Trans, D, E, I, M, S};
@@ -127,14 +130,19 @@ pub struct Tkf92Stats {
     pub n_trans_resolved: Counts,
 }
 
-/// The six WFST count groups, each the total count multiplying one log
-/// parameter in the likelihood.
+/// The count groups, each the total count multiplying one log parameter in
+/// the likelihood.
 ///
 /// Every TKF91 transition probability is a product of `alpha`, `beta`,
 /// `gamma`, `kappa` and their complements, so the log-likelihood is a sum of
-/// counts times logs. Only the six that depend on the rates through `alpha`,
-/// `beta` and `gamma` are carried: the `kappa` groups cancel out of the score
-/// identity and the reference does not use them either.
+/// counts times logs.
+///
+/// The six rate-dependent groups are what the score identity differentiates;
+/// the two `kappa` groups drop out of it, carrying no `t` and so no
+/// derivative in either rate. They are still collected, because the M-step
+/// reads them: `log_kappa` is the expected ancestor length `L` and
+/// `log_1mkappa` the expected number of terminations `M`, which are two of
+/// the six quantities the kappa-quadratic needs.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Groups {
     /// Count multiplying `log alpha`.
@@ -149,6 +157,10 @@ pub struct Groups {
     pub log_gamma: f64,
     /// Count multiplying `log(1 - gamma)`.
     pub log_1mgamma: f64,
+    /// Count multiplying `log kappa`: the expected ancestor length, `L`.
+    pub log_kappa: f64,
+    /// Count multiplying `log(1 - kappa)`: expected terminations, `M`.
+    pub log_1mkappa: f64,
 }
 
 /// Collect a count matrix into the six groups.
@@ -172,6 +184,8 @@ pub fn transition_count_groups(n: &Counts) -> Groups {
             + n[I][E],
         log_gamma: n[D][I],
         log_1mgamma: n[D][M] + n[D][D] + n[D][E],
+        log_kappa: n[S][M] + n[S][D] + n[M][M] + n[M][D] + n[I][M] + n[I][D] + n[D][M] + n[D][D],
+        log_1mkappa: n[S][E] + n[M][E] + n[I][E] + n[D][E],
     }
 }
 
@@ -455,6 +469,9 @@ mod tests {
             log_1mbeta: 4.0,
             log_gamma: 0.5,
             log_1mgamma: 1.5,
+            // The kappa groups take no part in the likelihood these tests
+            // differentiate; the M-step is where they are read.
+            ..Groups::default()
         };
         let (lam, mu, t) = (0.031_f64, 0.037_f64, 0.7_f64);
         let lp = log_p_wfst(Jet::var_lambda(lam), Jet::var_mu(mu), t, &g);
@@ -483,6 +500,7 @@ mod tests {
             log_1mbeta: 3.0,
             log_gamma: 0.25,
             log_1mgamma: 2.0,
+            ..Groups::default()
         };
         let (lam, mu, t) = (0.05_f64, 0.05_f64, 1.3_f64);
         let lp = log_p_wfst(Jet::var_lambda(lam), Jet::var_mu(mu), t, &g);

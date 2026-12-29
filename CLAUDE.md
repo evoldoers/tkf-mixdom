@@ -155,7 +155,17 @@ Outside `jax/`, three directories carry the `tkf` CLI and what it dispatches to:
     and second partials in the two rates through the same expressions the
     reference differentiates. Do not replace it with hand-derived formulas:
     the second derivatives are read only at `lambda == mu`, so a wrong term
-    there moves 54 cases and nothing else.
+    there moves 54 cases and nothing else. **The closed-form M-steps are
+    there too** (`mstep.rs`): the kappa-quadratic on the rates and the Beta
+    posterior on the fragment extension, pinned by two new suites,
+    `m_step_indel` (134) and `m_step_ext` (14), generated on 2026-12-29. The
+    rule against gradient ascent and line search applies here as everywhere.
+    - **With no data and a flat prior the rate M-step returns
+      `lambda == mu == 1e20`**, which is `kappa = 1`, the improper point. Both
+      rates come out as `RATE_FLOOR / DENOM_FLOOR`, and the guard meant to
+      hold `mu` above `lambda` does nothing because `1e20 + 1e-10` is `1e20`.
+      The reference does the same and `degenerate-no-data` pins it; the Rust
+      matches rather than repairs, deliberately.
     - **Jet division forms its value as `a / b`, never `a * (1/b)`**, and the
       Taylor branch of `expm1_ratio` **divides by its constants and associates
       left to right**, both to match the reference. Neither is cosmetic: that

@@ -24,9 +24,31 @@ node tests/node.mjs
 | `tkf-core` | BDI primitives, TKF91 and TKF92 transition matrices, the GTR substitution model | done, conformant |
 | `tkf-align` | emissions, banded forward-backward, posteriors, Viterbi, MEA, consistency | all four decoders done and conformant; the memory policy is still unchecked |
 | `tkf-wasm` | the WebAssembly surface over the two above | done; emits a 153 KB module with generated TypeScript |
-| `tkf-train` | BDI sufficient statistics, by carried derivatives | `E[B]`, `E[D]`, `E[S]` and the TKF92 extension counts are done and conformant over 198 cases; the M-steps are not started |
+| `tkf-train` | BDI sufficient statistics and the closed-form M-steps | done and conformant over 346 cases: the statistics, the kappa-quadratic on the rates, and the Beta posterior on the fragment extension |
 | `tkf-gpu` | `wgpu` backend, native and WebGPU from one shader set | not started |
 | `tkf-cli` | the `tkf` command | not started |
+
+### The M-steps are closed form, and stay that way
+
+Nothing in `tkf-train::mstep` iterates, searches a line, or calls an
+optimizer, and a failing test is never a reason to add one. The rates come out
+together from the root in `(0, 1)` of a quadratic in `kappa`; the fragment
+extension is a Beta posterior mean. Both are transcribed from the reference
+including its rearrangements, which are not cosmetic either: the textbook forms
+lose the root as `b` approaches zero, where a `b` of one rounding unit returns
+`lambda = 0`, and lose digits near `b = -L`, which is where fits sit. Worst
+disagreement across the 134 rate cases is 3.4e-16, and across the 14 extension
+cases exactly zero.
+
+One boundary is matched rather than repaired, and is documented where a caller
+will see it. With no data at all and a flat prior, every augmented statistic is
+zero, both rates come out as `RATE_FLOOR / DENOM_FLOOR = 1e20`, and the guard
+meant to keep `mu` above `lambda` does nothing, because `1e20 + 1e-10` is
+`1e20` in f64. The result is `kappa == 1` exactly, the improper point. The
+reference does the same arithmetic in the same order and the
+`degenerate-no-data` vector pins it. A port that quietly disagreed with the
+reference on a boundary would be worse than one that agrees and says so;
+reaching it takes no data whatsoever.
 
 ### Derivatives without autodiff
 

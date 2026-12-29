@@ -1,0 +1,189 @@
+{
+ "cases": [
+  {
+   "expected": {
+    "ext": 0.6666666666666666
+   },
+   "inputs": {
+    "ext_count": 10.0,
+    "notext_count": 5.0,
+    "prior_alpha": 1.0,
+    "prior_beta": 1.0
+   },
+   "name": "typical-flat",
+   "notes": ""
+  },
+  {
+   "expected": {
+    "ext": 0.6111111111111112
+   },
+   "inputs": {
+    "ext_count": 10.0,
+    "notext_count": 5.0,
+    "prior_alpha": 2.0,
+    "prior_beta": 3.0
+   },
+   "name": "typical-beta23",
+   "notes": ""
+  },
+  {
+   "expected": {
+    "ext": 0.674
+   },
+   "inputs": {
+    "ext_count": 67.4,
+    "notext_count": 32.6,
+    "prior_alpha": 1.0,
+    "prior_beta": 1.0
+   },
+   "name": "pfam-tkf92-flat",
+   "notes": ""
+  },
+  {
+   "expected": {
+    "ext": 0.6640776699029127
+   },
+   "inputs": {
+    "ext_count": 67.4,
+    "notext_count": 32.6,
+    "prior_alpha": 2.0,
+    "prior_beta": 3.0
+   },
+   "name": "pfam-tkf92-beta23",
+   "notes": ""
+  },
+  {
+   "expected": {
+    "ext": 0.999
+   },
+   "inputs": {
+    "ext_count": 999.0,
+    "notext_count": 1.0,
+    "prior_alpha": 1.0,
+    "prior_beta": 1.0
+   },
+   "name": "extension-heavy-flat",
+   "notes": ""
+  },
+  {
+   "expected": {
+    "ext": 0.9970089730807578
+   },
+   "inputs": {
+    "ext_count": 999.0,
+    "notext_count": 1.0,
+    "prior_alpha": 2.0,
+    "prior_beta": 3.0
+   },
+   "name": "extension-heavy-beta23",
+   "notes": ""
+  },
+  {
+   "expected": {
+    "ext": 0.0
+   },
+   "inputs": {
+    "ext_count": 0.0,
+    "notext_count": 12.0,
+    "prior_alpha": 1.0,
+    "prior_beta": 1.0
+   },
+   "name": "extension-free-flat",
+   "notes": ""
+  },
+  {
+   "expected": {
+    "ext": 0.06666666666666667
+   },
+   "inputs": {
+    "ext_count": 0.0,
+    "notext_count": 12.0,
+    "prior_alpha": 2.0,
+    "prior_beta": 3.0
+   },
+   "name": "extension-free-beta23",
+   "notes": ""
+  },
+  {
+   "expected": {
+    "ext": 1.0
+   },
+   "inputs": {
+    "ext_count": 12.0,
+    "notext_count": 0.0,
+    "prior_alpha": 1.0,
+    "prior_beta": 1.0
+   },
+   "name": "never-ends-flat",
+   "notes": ""
+  },
+  {
+   "expected": {
+    "ext": 0.8666666666666667
+   },
+   "inputs": {
+    "ext_count": 12.0,
+    "notext_count": 0.0,
+    "prior_alpha": 2.0,
+    "prior_beta": 3.0
+   },
+   "name": "never-ends-beta23",
+   "notes": ""
+  },
+  {
+   "expected": {
+    "ext": 0.5
+   },
+   "inputs": {
+    "ext_count": 0.0,
+    "notext_count": 0.0,
+    "prior_alpha": 1.0,
+    "prior_beta": 1.0
+   },
+   "name": "empty-flat",
+   "notes": ""
+  },
+  {
+   "expected": {
+    "ext": 0.3333333333333333
+   },
+   "inputs": {
+    "ext_count": 0.0,
+    "notext_count": 0.0,
+    "prior_alpha": 2.0,
+    "prior_beta": 3.0
+   },
+   "name": "empty-beta23",
+   "notes": ""
+  },
+  {
+   "expected": {
+    "ext": 0.5
+   },
+   "inputs": {
+    "ext_count": 1e-12,
+    "notext_count": 1e-12,
+    "prior_alpha": 1.0,
+    "prior_beta": 1.0
+   },
+   "name": "tiny-flat",
+   "notes": ""
+  },
+  {
+   "expected": {
+    "ext": 0.33333333333344445
+   },
+   "inputs": {
+    "ext_count": 1e-12,
+    "notext_count": 1e-12,
+    "prior_alpha": 2.0,
+    "prior_beta": 3.0
+   },
+   "name": "tiny-beta23",
+   "notes": ""
+  }
+ ],
+ "reference": "tkfmixdom (JAX), the reference implementation",
+ "suite": "m_step_ext",
+ "tolerance": 1e-12
+}

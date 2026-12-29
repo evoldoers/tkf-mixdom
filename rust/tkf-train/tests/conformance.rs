@@ -316,3 +316,117 @@ fn the_equal_rate_cases_match_on_their_own() {
     );
     println!("the equal-rate limit was checked on {checked} cases");
 }
+
+/// The rate M-step, over statistics the reference derived from the same count
+/// cases the statistics suites use. A vector here is an end-to-end check of
+/// counts to statistics to parameters, which is the step an EM iteration
+/// takes, so a disagreement could come from either half; the statistics suites
+/// above are what separate the two.
+#[test]
+fn the_rate_m_step_matches_the_reference() {
+    let suite = load("m_step_indel");
+    let tol = tolerance(&suite);
+    let mut worst = (0.0f64, String::new());
+    let mut n_fallback = 0;
+
+    for case in cases(&suite) {
+        let inputs = case.get("inputs").expect("a case has no inputs");
+        let expected = case.get("expected").expect("a case has no expected");
+        let nm = name(case);
+        if nm.starts_with("degenerate-") {
+            n_fallback += 1;
+        }
+
+        let stats = tkf_train::IndelStats {
+            b: f(inputs, "B"),
+            d: f(inputs, "D"),
+            s: f(inputs, "S"),
+            l: f(inputs, "L"),
+            m: f(inputs, "M"),
+            t: f(inputs, "T"),
+        };
+        let prior = tkf_train::IndelPrior {
+            alpha_lam: f(inputs, "prior_alpha_lam"),
+            alpha_mu: f(inputs, "prior_alpha_mu"),
+            beta: f(inputs, "prior_beta"),
+        };
+        let (ins, del) = tkf_train::m_step_indel(&stats, &prior);
+
+        agree(
+            nm,
+            "ins_rate",
+            ins,
+            f(expected, "ins_rate"),
+            tol,
+            &mut worst,
+        );
+        agree(
+            nm,
+            "del_rate",
+            del,
+            f(expected, "del_rate"),
+            tol,
+            &mut worst,
+        );
+
+        // Beyond matching, the invariant the model needs: a stationary
+        // length process wants kappa strictly below one. The fallback branch
+        // is exempt and the exemption is not a formality: with no data at all
+        // both rates come back as 1e20, so kappa is exactly one. The
+        // documentation on `m_step_indel` says why that is left alone.
+        if !nm.starts_with("degenerate-") {
+            assert!(
+                ins > 0.0 && del > ins,
+                "{nm}: the rates came out unordered, lambda={ins} mu={del}"
+            );
+        }
+    }
+
+    assert_eq!(cases(&suite).len(), 134, "the suite changed size");
+    assert_eq!(
+        n_fallback, 2,
+        "the fallback branch's cases are not where they were; it is the branch \
+         admissible statistics never reach, so nothing else covers it"
+    );
+    println!(
+        "m_step_indel: {} cases ({n_fallback} on the fallback branch), worst \
+         scaled gap {:.3e} at {} against a tolerance of {tol:.1e}",
+        cases(&suite).len(),
+        worst.0,
+        worst.1
+    );
+}
+
+/// The fragment-extension M-step: a Beta posterior mean, including the empty
+/// posterior that falls back to one half.
+#[test]
+fn the_extension_m_step_matches_the_reference() {
+    let suite = load("m_step_ext");
+    let tol = tolerance(&suite);
+    let mut worst = (0.0f64, String::new());
+
+    for case in cases(&suite) {
+        let inputs = case.get("inputs").expect("a case has no inputs");
+        let expected = case.get("expected").expect("a case has no expected");
+        let nm = name(case);
+        let prior = tkf_train::ExtPrior {
+            alpha: f(inputs, "prior_alpha"),
+            beta: f(inputs, "prior_beta"),
+        };
+        let got = tkf_train::m_step_ext(f(inputs, "ext_count"), f(inputs, "notext_count"), &prior);
+        agree(nm, "ext", got, f(expected, "ext"), tol, &mut worst);
+        assert!(
+            (0.0..=1.0).contains(&got),
+            "{nm}: ext = {got} is outside the unit interval"
+        );
+    }
+
+    assert_eq!(cases(&suite).len(), 14, "the suite changed size");
+    println!(
+        "m_step_ext: {} cases, worst scaled gap {:.3e} at {} against a \
+         tolerance of {tol:.1e}",
+        cases(&suite).len(),
+        worst.0,
+        worst.1
+    );
+}

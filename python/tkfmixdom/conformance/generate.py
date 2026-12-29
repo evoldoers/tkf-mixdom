@@ -89,6 +89,10 @@ TOLERANCES = {
     # to about 1e-16, but they are not given their own override: a suite with
     # one tolerance is easier to reason about than one with three.
     "gtr_subst": 1e-12,
+    # Closed form from f64 inputs: no iteration, nothing ill conditioned
+    # left once the statistics are given, so these hold tightly.
+    "m_step_indel": 1e-12,
+    "m_step_ext": 1e-12,
 }
 
 # Per-field overrides, read by any implementation checking itself against
@@ -1074,6 +1078,115 @@ def suite_gtr_subst():
     return cases
 
 
+# The M-steps are closed form, so a port needs no optimizer and no autodiff;
+# what it needs is the exact algebra, including the rearrangements that avoid
+# cancellation. These two suites pin that.
+#
+# The sufficient statistics are not invented. Each case runs the count matrix
+# through `tkf91_stats_from_counts` first and feeds the result to the M-step,
+# so a vector is an end-to-end check of counts -> statistics -> parameters,
+# the step an EM iteration actually takes. `L` and `M` are the two kappa count
+# groups, which the statistics themselves do not use but the M-step does.
+
+# Gamma(alpha_lam, beta) on lambda and Gamma(alpha_mu, beta) on mu. The flat
+# setting exercises the bare MLE; the second is the training default.
+MSTEP_PRIORS = [
+    ("flat", 1.0, 1.0, 0.0),
+    ("gamma", 2.0, 2.0, 10.0),
+]
+
+
+def suite_m_step_indel():
+    """The kappa-quadratic joint M-step on the two rates."""
+    import numpy as np
+    from tkfmixdom.jax.core.bdi import (
+        m_step_indel_quadratic, tkf91_stats_from_counts,
+        transition_count_groups)
+
+    cases = []
+    for rate_name, lam, mu, t in RATE_CASES:
+        for count_name, counts in COUNT_CASES:
+            arr = np.asarray(counts, dtype=np.float64)
+            B, D, S = tkf91_stats_from_counts(arr, lam, mu, t)
+            g = transition_count_groups(arr)
+            L = float(np.asarray(g["log_kappa"]))
+            M = float(np.asarray(g["log_1mkappa"]))
+            for prior_name, a_lam, a_mu, beta in MSTEP_PRIORS:
+                ins, dele = m_step_indel_quadratic(
+                    B=B, D=D, S=S, L=L, M=M, T=t,
+                    prior_alpha_lam=a_lam, prior_alpha_mu=a_mu,
+                    prior_beta=beta)
+                cases.append({
+                    "name": f"{rate_name}-{count_name}-{prior_name}",
+                    "inputs": {
+                        "B": float(B), "D": float(D), "S": float(S),
+                        "L": L, "M": M, "T": float(t),
+                        "prior_alpha_lam": a_lam,
+                        "prior_alpha_mu": a_mu,
+                        "prior_beta": beta,
+                    },
+                    "expected": {
+                        "ins_rate": float(ins),
+                        "del_rate": float(dele),
+                    },
+                    "notes": "",
+                })
+
+    # The fallback estimator, which admissible statistics never reach. Every
+    # coefficient of the quadratic is zero under flat priors with no data, and
+    # a negative count makes the discriminant negative. Both were reachable in
+    # the reference before the rearranged forms went in, so both are pinned.
+    for name, kw in [
+        ("degenerate-no-data",
+         dict(B=0.0, D=0.0, S=0.0, L=0.0, M=0.0, T=0.0)),
+        ("degenerate-negative-count",
+         dict(B=-5.0, D=1.0, S=0.5, L=2.0, M=1.0, T=0.5)),
+    ]:
+        ins, dele = m_step_indel_quadratic(
+            prior_alpha_lam=1.0, prior_alpha_mu=1.0, prior_beta=0.0, **kw)
+        inputs = {k: float(v) for k, v in kw.items()}
+        inputs.update({"prior_alpha_lam": 1.0, "prior_alpha_mu": 1.0,
+                       "prior_beta": 0.0})
+        cases.append({
+            "name": name, "inputs": inputs,
+            "expected": {"ins_rate": float(ins), "del_rate": float(dele)},
+            "notes": "the fallback branch, which admissible statistics do not reach",
+        })
+    return cases
+
+
+def suite_m_step_ext():
+    """The Beta posterior mean for the fragment-extension probability."""
+    from tkfmixdom.jax.train.tkf92_svi_bw import m_step_ext
+
+    # (ext_count, notext_count) pairs: ordinary fits, both boundaries, and the
+    # empty case where the posterior falls back to one half.
+    COUNTS = [
+        ("typical", 10.0, 5.0),
+        ("pfam-tkf92", 67.4, 32.6),
+        ("extension-heavy", 999.0, 1.0),
+        ("extension-free", 0.0, 12.0),
+        ("never-ends", 12.0, 0.0),
+        ("empty", 0.0, 0.0),
+        ("tiny", 1e-12, 1e-12),
+    ]
+    PRIORS = [("flat", 1.0, 1.0), ("beta23", 2.0, 3.0)]
+
+    cases = []
+    for name, f, e in COUNTS:
+        for prior_name, a, b in PRIORS:
+            got = m_step_ext({"ext_count": f, "notext_count": e},
+                             prior_alpha=a, prior_beta=b)
+            cases.append({
+                "name": f"{name}-{prior_name}",
+                "inputs": {"ext_count": f, "notext_count": e,
+                           "prior_alpha": a, "prior_beta": b},
+                "expected": {"ext": float(got)},
+                "notes": "",
+            })
+    return cases
+
+
 SUITES = {
     "bdi_primitives": suite_bdi_primitives,
     "tkf91_trans": suite_tkf91_trans,
@@ -1086,6 +1199,8 @@ SUITES = {
     "mea": suite_mea,
     "consistency": suite_consistency,
     "gtr_subst": suite_gtr_subst,
+    "m_step_indel": suite_m_step_indel,
+    "m_step_ext": suite_m_step_ext,
 }
 
 
