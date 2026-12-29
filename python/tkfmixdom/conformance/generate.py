@@ -5,6 +5,16 @@ Run as a module:
 
 ``--check`` regenerates into memory and compares against what is on disk,
 exiting non-zero on any difference. That is what the test uses.
+
+The comparison is numeric, within each field's declared tolerance, which is
+the contract the vectors carry and the one the Rust tests read them under. It
+was a byte-exact comparison of the serialised JSON until 2026-12-28, which made
+the check a test of the local JAX and NumPy build rather than of the numerics:
+CI runs jax 0.12 against a development machine's 0.4, and nine of the ten
+suites differed in their last digits, so the gate was red on an unchanged
+reference. Structure is still compared exactly, so an added, removed or renamed
+suite, case or field fails, as does any change to a tolerance, an input or a
+note, and a numeric change past tolerance fails with the worst gap named.
 """
 
 from __future__ import annotations
@@ -945,6 +955,103 @@ def _dumps(payload):
     return json.dumps(payload, indent=1, sort_keys=True) + "\n"
 
 
+def _field_tol(suite, field):
+    """The tolerance for one field: its own override, else the suite's."""
+    return suite.get("field_tolerances", {}).get(field, suite["tolerance"])
+
+
+def _numeric_gap(a, b, path, field, tol, problems, label):
+    """Walk two expected-value trees together, recording the worst gap.
+
+    Returns the largest absolute difference seen. Shape and type differences
+    are structural, so they go to `problems` rather than being measured.
+    """
+    if isinstance(a, bool) or isinstance(b, bool):
+        if a != b:
+            problems.append(f"{label}: {path} is {b!r}, reference has {a!r}")
+        return 0.0
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        gap = abs(float(a) - float(b))
+        if not gap <= tol:
+            problems.append(
+                f"{label}: {path} differs by {gap:.3e}, past the {tol:.0e} "
+                f"tolerance for {field} (reference {a!r}, on disk {b!r})")
+        return gap
+    if isinstance(a, list) and isinstance(b, list):
+        if len(a) != len(b):
+            problems.append(
+                f"{label}: {path} has {len(b)} entries, reference has {len(a)}")
+            return 0.0
+        return max((_numeric_gap(x, y, f"{path}[{i}]", field, tol, problems,
+                                 label)
+                    for i, (x, y) in enumerate(zip(a, b))), default=0.0)
+    if isinstance(a, dict) and isinstance(b, dict):
+        if a.keys() != b.keys():
+            problems.append(
+                f"{label}: {path} keys differ "
+                f"(only in reference: {sorted(a.keys() - b.keys())}; "
+                f"only on disk: {sorted(b.keys() - a.keys())})")
+            return 0.0
+        return max((_numeric_gap(a[k], b[k], f"{path}.{k}", field, tol,
+                                 problems, label)
+                    for k in a), default=0.0)
+    if a != b:
+        problems.append(f"{label}: {path} is {b!r}, reference has {a!r}")
+    return 0.0
+
+
+def _compare_suite(name, on_disk, built):
+    """Compare one suite on disk against the regenerated reference.
+
+    Structure is compared exactly and numbers within each field's tolerance.
+    Returns the problems found and the worst numeric gap.
+    """
+    problems = []
+    if on_disk.keys() != built.keys():
+        problems.append(
+            f"{name}: suite keys differ "
+            f"(only in reference: {sorted(built.keys() - on_disk.keys())}; "
+            f"only on disk: {sorted(on_disk.keys() - built.keys())})")
+        return problems, 0.0
+    for key in ("suite", "reference", "tolerance", "field_tolerances"):
+        if key in built and on_disk.get(key) != built.get(key):
+            problems.append(
+                f"{name}: {key} is {on_disk.get(key)!r}, "
+                f"reference has {built.get(key)!r}")
+    if problems:
+        return problems, 0.0
+
+    ref_cases, disk_cases = built["cases"], on_disk["cases"]
+    ref_names = [c["name"] for c in ref_cases]
+    disk_names = [c["name"] for c in disk_cases]
+    if ref_names != disk_names:
+        problems.append(
+            f"{name}: case list differs "
+            f"(only in reference: {sorted(set(ref_names) - set(disk_names))}; "
+            f"only on disk: {sorted(set(disk_names) - set(ref_names))})")
+        return problems, 0.0
+
+    worst = 0.0
+    for ref, disk in zip(ref_cases, disk_cases):
+        label = f"{name}/{ref['name']}"
+        # Inputs and notes are the specification, so they must match exactly.
+        for key in ("inputs", "notes"):
+            if ref.get(key) != disk.get(key):
+                problems.append(f"{label}: {key} differs from the reference")
+        ref_exp, disk_exp = ref.get("expected", {}), disk.get("expected", {})
+        if ref_exp.keys() != disk_exp.keys():
+            problems.append(
+                f"{label}: expected fields differ "
+                f"(only in reference: {sorted(ref_exp.keys() - disk_exp.keys())}; "
+                f"only on disk: {sorted(disk_exp.keys() - ref_exp.keys())})")
+            continue
+        for field in ref_exp:
+            worst = max(worst, _numeric_gap(
+                ref_exp[field], disk_exp[field], f"expected.{field}", field,
+                _field_tol(built, field), problems, label))
+    return problems, worst
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -957,14 +1064,21 @@ def main(argv=None):
 
     if a.check:
         bad = []
+        worst = 0.0
         for name, payload in built.items():
             path = os.path.join(a.out, f"{name}.json")
             if not os.path.exists(path):
                 bad.append(f"{name}: missing")
                 continue
             with open(path) as fh:
-                if fh.read() != _dumps(payload):
-                    bad.append(f"{name}: differs from the reference")
+                try:
+                    on_disk = json.load(fh)
+                except json.JSONDecodeError as exc:
+                    bad.append(f"{name}: on disk is not valid JSON ({exc})")
+                    continue
+            problems, gap = _compare_suite(name, on_disk, payload)
+            bad.extend(problems)
+            worst = max(worst, gap)
         if bad:
             print("Conformance vectors are stale:")
             for line in bad:
@@ -972,7 +1086,8 @@ def main(argv=None):
             print("\nRegenerate with: python -m tkfmixdom.conformance.generate")
             return 1
         print(f"{len(built)} suites match the reference "
-              f"({sum(len(p['cases']) for p in built.values())} cases).")
+              f"({sum(len(p['cases']) for p in built.values())} cases, "
+              f"worst gap {worst:.2e}).")
         return 0
 
     os.makedirs(a.out, exist_ok=True)
