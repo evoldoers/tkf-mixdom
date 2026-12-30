@@ -216,3 +216,48 @@ class TestLambdaAboveMuIsRefused:
         assert 'tkf91_trans_cond' in message
         assert 'm_step_indel_conditioned' in message
         assert 'lambda == mu is' in message
+
+
+def test_no_trainer_defaults_to_the_improper_point():
+    """No trainer's default rates may sit at kappa = 1.
+
+    kappa = lambda/mu, and at kappa = 1 every `tau[., E]` is
+    `(1 - beta)(1 - kappa) = 0`: the chain never terminates and the indel
+    likelihood is log 0. `svi_bw_tkf92` and `svi_bw_mixfrag` both defaulted to
+    `init_lam = init_mu = 0.05`, and because the joint matrix floors its log at
+    1e-30, a caller who omitted the inits got a finite, meaningless first
+    E-step rather than an error. Both now default to mu = 0.051, which is
+    kappa = 0.980, the kappa of both committed reference fits.
+
+    Checked by introspection over every trainer that takes a rate pair, so a
+    new one cannot arrive on the boundary. Equal rates remain legal at the
+    matrix builders, which refuse only lambda > mu; this is about where a fit
+    starts, not about what the model permits.
+    """
+    import importlib
+    import inspect
+
+    # (module, function) for every entrypoint that takes a default rate pair.
+    trainers = [
+        ('tkfmixdom.jax.train.tkf92_svi_bw', 'svi_bw_tkf92'),
+        ('tkfmixdom.jax.train.mixfrag_svi_bw', 'svi_bw_mixfrag'),
+    ]
+    checked = 0
+    for mod_name, fn_name in trainers:
+        fn = getattr(importlib.import_module(mod_name), fn_name)
+        params = inspect.signature(fn).parameters
+        lam, mu = params.get('init_lam'), params.get('init_mu')
+        assert lam is not None and mu is not None, (
+            f'{fn_name} no longer takes init_lam and init_mu; update this test '
+            f'rather than deleting it')
+        lam, mu = lam.default, mu.default
+        assert lam is not inspect.Parameter.empty, f'{fn_name}: init_lam has no default'
+        assert mu is not inspect.Parameter.empty, f'{fn_name}: init_mu has no default'
+        checked += 1
+        assert lam < mu, (
+            f'{fn_name} defaults to init_lam={lam}, init_mu={mu}, which is '
+            f'kappa = {lam / mu if mu else float("inf")}. At kappa >= 1 the '
+            f'model is improper and the first E-step is meaningless rather '
+            f'than an error, the joint matrix flooring its log at 1e-30.')
+
+    assert checked == len(trainers)

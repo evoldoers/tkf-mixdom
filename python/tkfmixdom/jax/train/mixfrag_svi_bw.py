@@ -302,7 +302,7 @@ def _aggregate_batch_suff_mf(bd):
 
 
 def svi_bw_mixfrag(pair_iter, *, n_total_pairs, n_fragtypes,
-                   init_lam=0.05, init_mu=0.05,
+                   init_lam=0.05, init_mu=0.051,
                    init_exts=None, init_weights=None,
                    Q, pi,
                    n_iter=200, batch_size=50,

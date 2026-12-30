@@ -526,7 +526,7 @@ def _aggregate_batch_suff(batch_dict):
 
 
 def svi_bw_tkf92(pair_iter, *, n_total_pairs,
-                   init_lam=0.05, init_mu=0.05, init_ext=0.5,
+                   init_lam=0.05, init_mu=0.051, init_ext=0.5,
                    Q, pi,
                    n_iter=200, batch_size=50,
                    svi_tau=1.0, svi_kappa=0.7,
