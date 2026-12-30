@@ -11,11 +11,11 @@ meant to match one.
 
 | | |
 |---|---|
-| Python modules | 141 |
-| Python test files | 148 |
-| Python test definitions | 1947 |
+| Python modules | 142 |
+| Python test files | 149 |
+| Python test definitions | 1976 |
 | Rust crates | 5 |
-| Rust test definitions | 191 |
+| Rust test definitions | 197 |
 
 ## The package
 
@@ -237,6 +237,7 @@ Timing, shared helpers.
 | `precision.py` | Double precision for functions that promise it. |
 | `sto_index.py` | Fast random-access to Stockholm alignment sequences via byte-offset index. |
 | `timing.py` | Timing and benchmarking infrastructure. |
+| `training_alignment.py` | How every training reader turns an alignment into residues and cherry pairs. |
 
 ### `tkfmixdom/models/`
 
@@ -292,7 +293,7 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 
 ### `tests/level1_smoke/`
 
-29 files, 224 test definitions.
+30 files, 246 test definitions.
 
 | File | Tests |
 |---|---|
@@ -323,12 +324,13 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 | `test_round_robin_pairs.py` | 4 |
 | `test_t_grad_phase5b.py` | 10 |
 | `test_train_pfam_loads_mixdom2_warm_init.py` | 2 |
+| `test_training_alignment.py` | 22 |
 | `test_unit_normalized_warning.py` | 4 |
 | `test_wildcard.py` | 8 |
 
 ### `tests/level2_structural/`
 
-41 files, 490 test definitions.
+41 files, 497 test definitions.
 
 | File | Tests |
 |---|---|
@@ -354,9 +356,9 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 | `test_mixdom2.py` | 15 |
 | `test_mixdom2_per_class_capacity.py` | 3 |
 | `test_mixture_mstep.py` | 8 |
-| `test_model_card.py` | 8 |
+| `test_model_card.py` | 9 |
 | `test_mstep_monotone_pseudocount.py` | 5 |
-| `test_params.py` | 9 |
+| `test_params.py` | 15 |
 | `test_per_pair_t_coherence.py` | 8 |
 | `test_protein_gap.py` | 12 |
 | `test_protein_models.py` | 16 |
@@ -483,8 +485,8 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 | Crate | Test definitions | Files with tests |
 |---|---|---|
 | `tkf-align` | 75 | 9 |
-| `tkf-core` | 46 | 3 |
+| `tkf-core` | 50 | 3 |
 | `tkf-gpu` | 11 | 2 |
 | `tkf-train` | 45 | 5 |
-| `tkf-wasm` | 14 | 1 |
+| `tkf-wasm` | 16 | 1 |
 

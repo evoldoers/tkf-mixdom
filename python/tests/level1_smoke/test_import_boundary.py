@@ -65,6 +65,7 @@ JAX_FREE_MODULES = [
     'tkfmixdom.jax.util.pair_format',
     'tkfmixdom.jax.util.sto_index',
     'tkfmixdom.jax.util.timing',
+    'tkfmixdom.jax.util.training_alignment',
     'tkfmixdom.util.balibase_pair_cache',
     'tkfmixdom.util.expected_pair_f1',
     'tkfmixdom.util.history_traceback',

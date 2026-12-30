@@ -143,14 +143,14 @@ _AA_LUT = None
 
 
 def _aa_lut():
-    """uint8 -> residue index lookup (20 standard amino acids; anything
-    else -> 20, the wildcard slot)."""
+    """uint8 -> residue index lookup (20 standard amino acids, either case;
+    anything else -> 20, which ``decode_record_compact`` refuses)."""
     global _AA_LUT
     if _AA_LUT is None:
         from tkfmixdom.jax.util.pair_format import AA_TO_IDX
         lut = np.full(256, 20, dtype=np.int8)
         for c, i in AA_TO_IDX.items():
-            lut[ord(c)] = i
+            lut[ord(c)] = lut[ord(c.lower())] = i
         _AA_LUT = lut
     return _AA_LUT
 
@@ -168,6 +168,9 @@ def decode_record_compact(rec):
     lut = _aa_lut()
     x = lut[np.frombuffer(rec['x'].encode('ascii'), dtype=np.uint8)]
     y = lut[np.frombuffer(rec['y'].encode('ascii'), dtype=np.uint8)]
+    if (x == 20).any() or (y == 20).any():
+        raise ValueError(f"record {rec.get('id')} of {rec.get('fam')} holds a "
+                         f"letter that is not an amino acid")
     runs = _RLE_RE.findall(rec['a'])
     if runs:
         codes = np.array([{'M': 1, 'I': 2, 'D': 3}[c] for c, _ in runs], dtype=np.int8)
@@ -339,6 +342,8 @@ def main(argv=None):
     lam, mu, exts, weights, init_S, init_pi = load_init(args, F, log)
     start_iter = 0
     suff_init = None
+    from tkfmixdom.scripts.train_pfam import PrecompiledPairSource
+    residue_rule = PrecompiledPairSource(args.precompiled_pairs).residue_rule
     if args.resume and os.path.exists(args.checkpoint):
         ck, suff_init = load_checkpoint(args.checkpoint)
         if int(ck['n_fragtypes']) != F:
@@ -347,13 +352,20 @@ def main(argv=None):
         # trained under one --dp-mode must not be continued under another
         # (round-1 checkpoints carry no 'dp_mode' and were unaligned 2D).
         if '_config' in ck:
-            ck_mode = json.loads(str(ck['_config'])).get('dp_mode', 'unaligned')
+            ck_config = json.loads(str(ck['_config']))
+            ck_mode = ck_config.get('dp_mode', 'unaligned')
             if ck_mode != args.dp_mode:
                 raise SystemExit(
                     f'checkpoint {args.checkpoint} was trained with --dp-mode '
                     f'{ck_mode}; resuming under --dp-mode {args.dp_mode} would '
                     f'blend sufficient statistics from a different E-step '
                     f'(use --dp-mode {ck_mode}, or start fresh without --resume)')
+            if ck_config.get('residue_rule') != residue_rule:
+                raise SystemExit(
+                    f'checkpoint {args.checkpoint} and {args.precompiled_pairs} '
+                    f'were read under different rules for lower-case residues and '
+                    f'wildcards; resuming would blend the two (give another '
+                    f'--checkpoint)')
         lam, mu = float(ck['ins_rate']), float(ck['del_rate'])
         exts, weights = np.asarray(ck['exts']), np.asarray(ck['weights'])
         init_S, init_pi = np.asarray(ck['S_exch']), np.asarray(ck['pi'])
@@ -370,7 +382,7 @@ def main(argv=None):
     config = dict(vars(args))
     config.update({'n_total_pairs': n_total, 'n_pairs_loaded': len(pairs),
                    'max_len_effective': max_len, 'chunk_max_effective': chunk_max,
-                   'dp_mode': args.dp_mode,
+                   'dp_mode': args.dp_mode, 'residue_rule': residue_rule,
                    'model': 'MixFrag-S', 'A': int(init_pi.shape[-1])})
 
     def ckpt_fn(state):

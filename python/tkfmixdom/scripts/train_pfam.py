@@ -74,139 +74,10 @@ def _log(msg, end='\n'):
 # ============================================================
 # Stockholm parsing & cherry selection
 # ============================================================
-AMINO_ACIDS = "ACDEFGHIKLMNPQRSTVWY"
-AA = len(AMINO_ACIDS)
-AA_TO_IDX = {a: i for i, a in enumerate(AMINO_ACIDS)}
-
-
-def parse_stockholm(filepath):
-    """Parse Stockholm alignment. Returns list of aligned sequences (ordered)."""
-    import gzip
-    names = []
-    seqs = {}
-    opener = gzip.open if filepath.endswith('.gz') else open
-    with opener(filepath, 'rt') as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith('#') or line.startswith('//'):
-                continue
-            parts = line.split()
-            if len(parts) >= 2:
-                name, seq = parts[0], parts[1]
-                if name in seqs:
-                    seqs[name] += seq
-                else:
-                    names.append(name)
-                    seqs[name] = seq
-    return names, [seqs[n] for n in names]
-
-
-def _read_two_seqs(filepath, idx1, idx2):
-    """Read only two sequences (by row index) from a Stockholm file."""
-    import gzip
-    names_seen = []
-    seqs = {}
-    opener = gzip.open if filepath.endswith('.gz') else open
-    with opener(filepath, 'rt') as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith('#') or line.startswith('//'):
-                continue
-            parts = line.split()
-            if len(parts) >= 2:
-                name, seq = parts[0], parts[1]
-                if name not in seqs:
-                    names_seen.append(name)
-                    seqs[name] = seq
-                else:
-                    seqs[name] += seq
-    if idx1 >= len(names_seen) or idx2 >= len(names_seen):
-        return None, None
-    return seqs[names_seen[idx1]], seqs[names_seen[idx2]]
-
-
-def ungap(seq):
-    return ''.join(c for c in seq if c in AA_TO_IDX)
-
-
-def p_distance(seq1, seq2):
-    matches = mismatches = 0
-    for a, b in zip(seq1, seq2):
-        if a in AA_TO_IDX and b in AA_TO_IDX:
-            if a == b:
-                matches += 1
-            else:
-                mismatches += 1
-    total = matches + mismatches
-    return mismatches / total if total > 0 else 1.0
-
-
-def pdist_to_evo_time(pdist):
-    if pdist >= 0.95:
-        return 5.0
-    corrected = 1.0 - pdist * (AA / (AA - 1.0))
-    if corrected <= 0.01:
-        return 5.0
-    return -np.log(corrected)
-
-
-def select_cherries(n_seqs, dist_fn, max_pairs=None):
-    """Greedy nearest-neighbor cherry pairing. Returns list of (idx1, idx2).
-
-    dist_fn(i, j) returns distance between sequences i and j.
-    """
-    if n_seqs < 2:
-        return []
-
-    # Compute pairwise distances
-    dists = np.ones((n_seqs, n_seqs)) * 1e10
-    for i in range(n_seqs):
-        for j in range(i + 1, n_seqs):
-            d = dist_fn(i, j)
-            dists[i, j] = d
-            dists[j, i] = d
-
-    paired = set()
-    pairs = []
-    while len(paired) < n_seqs - 1:
-        best_d = 1e10
-        best_i, best_j = -1, -1
-        for i in range(n_seqs):
-            if i in paired:
-                continue
-            for j in range(i + 1, n_seqs):
-                if j in paired:
-                    continue
-                if dists[i, j] < best_d:
-                    best_d = dists[i, j]
-                    best_i, best_j = i, j
-        if best_i < 0:
-            break
-        pairs.append((best_i, best_j))
-        paired.add(best_i)
-        paired.add(best_j)
-        if max_pairs and len(pairs) >= max_pairs:
-            break
-    return pairs
-
-
-def _aa_composition(seq):
-    comp = np.zeros(AA)
-    for c in seq:
-        if c in AA_TO_IDX:
-            comp[AA_TO_IDX[c]] += 1
-    total = comp.sum()
-    if total > 0:
-        comp /= total
-    return comp
-
-
-def _aligned_pair_to_int_arrays(seq1, seq2):
-    """Convert string pair to gapped integer arrays (-1 = gap)."""
-    a = np.array([AA_TO_IDX.get(c, -1) for c in seq1], dtype=np.int32)
-    b = np.array([AA_TO_IDX.get(c, -1) for c in seq2], dtype=np.int32)
-    mask = (a >= 0) | (b >= 0)
-    return a[mask], b[mask]
+from tkfmixdom.jax.util.pair_format import AA
+from tkfmixdom.jax.util.training_alignment import (
+    RESIDUE_RULE, aligned_pair, cherry_pairs, parse_stockholm,
+)
 
 
 # ============================================================
@@ -310,6 +181,18 @@ MANIFEST_DTYPE = np.dtype([
 ])
 
 
+# Sequences refused for holding a wildcard, by file. A file may be read more
+# than once, so this holds a count for each rather than a running total.
+_REFUSED = {}
+
+
+def _log_refused():
+    n = sum(_REFUSED.values())
+    if n:
+        _log(f"  Refused {n} sequences holding a wildcard, in "
+             f"{sum(v > 0 for v in _REFUSED.values())} families")
+
+
 def _build_pairs_for_file(fi, msa_file, sto_index=None):
     """Build cherry pairs for a single MSA file.
 
@@ -318,46 +201,32 @@ def _build_pairs_for_file(fi, msa_file, sto_index=None):
     """
     if sto_index is not None:
         seqs = [sto_index.get_sequence(i) for i in range(len(sto_index))]
-        n = len(seqs)
     else:
-        names, seqs = parse_stockholm(msa_file)
-        n = len(seqs)
-    if n < 2:
-        return []
-
+        _, seqs = parse_stockholm(msa_file)
     # Cap sequences considered for cherry selection to avoid O(n²) blowup
-    MAX_SEQS_FOR_CHERRIES = 200
-    if n > MAX_SEQS_FOR_CHERRIES:
-        rng_sub = np.random.RandomState(fi)
-        subset = sorted(rng_sub.choice(n, MAX_SEQS_FOR_CHERRIES, replace=False))
-        seqs_sub = [seqs[i] for i in subset]
-        idx_map = subset  # map back to original indices
-    else:
-        seqs_sub = seqs
-        idx_map = list(range(n))
-    n_sub = len(seqs_sub)
-
-    if n_sub <= 50:
-        def dist_fn(i, j, _seqs=seqs_sub):
-            return p_distance(_seqs[i], _seqs[j])
-    else:
-        comps = np.array([_aa_composition(ungap(s)) for s in seqs_sub])
-        def dist_fn(i, j, _c=comps):
-            return float(np.sum((_c[i] - _c[j]) ** 2))
-
-    cherries = select_cherries(n_sub, dist_fn)
-    pairs = []
-    for idx1, idx2 in cherries:
-        # Map subset indices back to original
-        orig1, orig2 = idx_map[idx1], idx_map[idx2]
-        aln_i, aln_j = _aligned_pair_to_int_arrays(seqs[orig1], seqs[orig2])
-        n_cols = len(aln_i)
-        if n_cols == 0:
-            continue
-        pd = p_distance(seqs[orig1], seqs[orig2])
-        t_est = pdist_to_evo_time(pd)
-        pairs.append((int(orig1), int(orig2), float(t_est)))
+    pairs, _REFUSED[msa_file] = cherry_pairs(seqs, max_seqs=200, seed=fi)
     return pairs
+
+
+def _corpus_rule(precompiled_source):
+    """The rule the training pairs are read under: this code's, or for shards
+    the one they were built with (None if they are older than the rule)."""
+    if precompiled_source is None:
+        return RESIDUE_RULE
+    rule = precompiled_source.residue_rule
+    if rule != RESIDUE_RULE:
+        _log("  NOTE: these shards were built when lower-case residues and "
+             "wildcards were read as gaps")
+    return rule
+
+
+def _require_same_rule(saved_config, config, way_out):
+    """Stop, rather than add to a checkpoint what was read under another rule."""
+    if saved_config.get('residue_rule') != config['residue_rule']:
+        _log("ERROR: this checkpoint's pairs and the ones given now were read "
+             "under different rules for lower-case residues and wildcards.")
+        _log(f"  {way_out}")
+        sys.exit(1)
 
 
 def _round_robin_pairs(family_order, get_pairs):
@@ -386,31 +255,17 @@ def build_pair_manifest(msa_files):
     total_pairs = 0
     for fi, msa_file in enumerate(msa_files):
         fam = os.path.basename(msa_file).split('.')[0]
-        names, seqs = parse_stockholm(msa_file)
-        n = len(seqs)
-        if n < 2:
-            continue
-        if n <= 50:
-            def dist_fn(i, j, _seqs=seqs):
-                return p_distance(_seqs[i], _seqs[j])
-        else:
-            comps = np.array([_aa_composition(ungap(s)) for s in seqs])
-            def dist_fn(i, j, _c=comps):
-                return float(np.sum((_c[i] - _c[j]) ** 2))
-        cherries = select_cherries(n, dist_fn)
-        for idx1, idx2 in cherries:
-            aln_i, aln_j = _aligned_pair_to_int_arrays(seqs[idx1], seqs[idx2])
-            n_cols = len(aln_i)
-            if n_cols == 0:
-                continue
-            pd = p_distance(seqs[idx1], seqs[idx2])
-            t_est = pdist_to_evo_time(pd)
-            records.append((fi, idx1, idx2, t_est, min(n_cols, 65535)))
+        _, seqs = parse_stockholm(msa_file)
+        pairs, _REFUSED[msa_file] = cherry_pairs(seqs)
+        for row1, row2, t_est in pairs:
+            n_cols = len(aligned_pair(seqs[row1], seqs[row2])[0])
+            records.append((fi, row1, row2, t_est, min(n_cols, 65535)))
             total_pairs += 1
 
         if (fi + 1) % max(1, len(msa_files) // 20) == 0 or fi == len(msa_files) - 1:
             _log(f"  Manifest: {fi+1}/{len(msa_files)} MSAs, {total_pairs} pairs [{fam}]")
 
+    _log_refused()
     manifest = np.array(records, dtype=MANIFEST_DTYPE)
     if len(manifest) > 0:
         t_vals = manifest['t_est']
@@ -1005,7 +860,7 @@ class StockholmPairSource(PairSource):
                 pairs = _build_pairs_for_file(fi, msa_file)
             names, seqs = parse_stockholm(msa_file)
             for row1, row2, t_est in pairs:
-                x = _aligned_pair_to_int_arrays(seqs[row1], seqs[row2])
+                x = aligned_pair(seqs[row1], seqs[row2])
                 if len(x[0]) == 0:
                     continue
                 states, anc_chars, desc_chars = alignment_to_states(x[0], x[1])
@@ -1040,6 +895,9 @@ class PrecompiledPairSource(PairSource):
         self.shard_files = self.manifest['shard_files']
         self.n_pairs = self.manifest['n_pairs']
         self.n_families = self.manifest['n_families']
+        source = self.manifest.get('source')
+        self.residue_rule = (source.get('residue_rule')
+                             if isinstance(source, dict) else None)
         self._all_decoded = None  # lazy cache
 
     def _read_shard(self, shard_name):
@@ -1248,7 +1106,7 @@ def _process_file_pairs(msa_file, pairs_for_file, chi_params, st, Q_lg, pi_lg,
         for row1, row2, t_est in pairs_for_file:
             if row1 >= len(seqs) or row2 >= len(seqs):
                 continue
-            aln_i, aln_j = _aligned_pair_to_int_arrays(seqs[row1], seqs[row2])
+            aln_i, aln_j = aligned_pair(seqs[row1], seqs[row2])
             if len(aln_i) == 0:
                 continue
             # Process both directions for reversibility enforcement
@@ -3400,6 +3258,7 @@ def train(args):
     if getattr(args, 'precompiled_pairs', None):
         precompiled_source = PrecompiledPairSource(args.precompiled_pairs)
         _log(f"Using precompiled pairs: {precompiled_source.description}")
+    config['residue_rule'] = _corpus_rule(precompiled_source)
 
     # ---- Resolve MSA directory via bio-datasets if available ----
     # Only auto-resolve via bio-datasets when using the default msa-dir.
@@ -3496,6 +3355,7 @@ def train(args):
     t_rep = None  # representative t
     budget_files = None  # frozen family subset from budget sampling
     family_timings = None  # per-family E-step wall times
+    choose_again = False  # --rebuild-manifest: pairs not yet chosen in this run
     if os.path.exists(checkpoint_path) and not args.fresh:
         _log(f"Resuming from checkpoint: {checkpoint_path}")
         params, suff_stats, step_file_idx, em_iter, log_probs, \
@@ -3513,6 +3373,11 @@ def train(args):
             family_timings = None
             suff_stats = _zero_suff_stats(N, n_dom)
             step_file_idx = 0
+            choose_again = True
+        else:
+            _require_same_rule(saved_config, config,
+                               "Add --rebuild-manifest to choose the pairs again; "
+                               "the parameters and iteration count are kept.")
         _log(f"  EM iter {em_iter}, file_idx {step_file_idx}")
     else:
         mar_path = getattr(args, 'init_from_maraschino', None)
@@ -3712,7 +3577,8 @@ def train(args):
         # no global chi at t_rep is needed here.
 
         # ---- E-step ----
-        # On the first iteration with --budget-hours and no frozen subset yet,
+        # On the first iteration with --budget-hours and no frozen subset yet
+        # (or the first after --rebuild-manifest discarded the subset),
         # sample families randomly, time each, and stop when the cumulative
         # E-step time exceeds budget_hours/n_iter. Freeze the subset for
         # subsequent iterations. On all other iterations, iterate over the
@@ -3720,7 +3586,7 @@ def train(args):
 
         is_budget_sampling = (budget_hours is not None
                               and budget_files is None
-                              and em_iter == 0)
+                              and (em_iter == 0 or choose_again))
 
         if precompiled_source is not None:
             # Precompiled mode: skip iter_files setup
@@ -3865,6 +3731,7 @@ def train(args):
             else:
                 _log(f"\n  *** All pairs exhausted in {round_num} rounds")
             _log(f"  *** Frozen: {len(frozen_pairs)} pairs from {n_fams} families")
+            _log_refused()
             budget_files = frozen_pairs
             active_files = sorted(set(fp[0] for fp in frozen_pairs))
             family_timings = per_family_times
@@ -4467,7 +4334,7 @@ def _evaluate_on_split(params, split_name, split_fams, msa_dir, n_dom, n_frag,
             for row1, row2, t_est in pairs_raw[:max_pairs_per_fam]:
                 if row1 >= len(seqs) or row2 >= len(seqs):
                     continue
-                aln_i, aln_j = _aligned_pair_to_int_arrays(seqs[row1], seqs[row2])
+                aln_i, aln_j = aligned_pair(seqs[row1], seqs[row2])
                 if len(aln_i) == 0:
                     continue
                 for anc_aln, desc_aln in [(aln_i, aln_j), (aln_j, aln_i)]:
@@ -4866,6 +4733,7 @@ def train_adam(args):
     if getattr(args, 'precompiled_pairs', None):
         precompiled_source = PrecompiledPairSource(args.precompiled_pairs)
         _log(f"Using precompiled pairs: {precompiled_source.description}")
+    residue_rule = _corpus_rule(precompiled_source)
 
     if precompiled_source is not None:
         # Use streaming mode: one shard at a time, constant memory
@@ -4932,7 +4800,7 @@ def train_adam(args):
             pairs = _build_pairs_for_file(fi, msa_file)
             names, seqs = parse_stockholm(msa_file)
             for row1, row2, t_est in pairs:
-                x = _aligned_pair_to_int_arrays(seqs[row1], seqs[row2])
+                x = aligned_pair(seqs[row1], seqs[row2])
                 if len(x[0]) == 0:
                     continue
                 # Convert to gapped integer pair for alignment_to_states
@@ -4945,6 +4813,7 @@ def train_adam(args):
                 _log(f"  {fi+1}/{len(msa_files)} files, {len(all_pairs)} pairs")
 
         _log(f"  Total: {len(all_pairs)} pairs from {len(msa_files)} families")
+        _log_refused()
 
     # ---- Initialize params ----
     mar_path = getattr(args, 'init_from_maraschino', None)
@@ -5236,7 +5105,8 @@ def train_adam(args):
             _save_checkpoint(_kp, _np_constrained_params(uc), _zero_suff_stats(1, n_dom), 0,
                              len(history), [h['ll'] for h in history],
                              {'method': 'adam', 'n_dom': n_dom, 'n_frag': n_frag, 'lr': args.adam_lr,
-                              'batch_size': args.adam_batch, 'seed': args.seed, 'step': step},
+                              'batch_size': args.adam_batch, 'seed': args.seed, 'step': step,
+                              'residue_rule': residue_rule},
                              None, _t_median_for_meta, None, None)
 
         # Val callback (semantics matched to SVI-BW's val_every).
@@ -5274,7 +5144,7 @@ def train_adam(args):
                      len(history), [h['ll'] for h in history],
                      {'method': 'adam', 'n_dom': n_dom, 'n_frag': n_frag,
                       'lr': args.adam_lr, 'batch_size': args.adam_batch,
-                      'seed': args.seed},
+                      'seed': args.seed, 'residue_rule': residue_rule},
                      None, _t_median_for_meta, None, None)
     _log(f"\nSaved: {checkpoint_path}")
     _report_params(final_params, n_dom)
@@ -5333,6 +5203,8 @@ def train_svi_bw(args):
         'families': args.families,
         'method': 'svi_bw',
         'svi_tau': svi_tau, 'svi_kappa': svi_kappa, 'svi_batch': svi_batch,
+        # validation pairs are always read from the alignments, by this code
+        'val_residue_rule': RESIDUE_RULE,
         'pseudocounts': {
             'ins_prior': list(args.ins_prior),
             'del_prior': list(args.del_prior),
@@ -5352,6 +5224,7 @@ def train_svi_bw(args):
     if getattr(args, 'precompiled_pairs', None):
         precompiled_source = PrecompiledPairSource(args.precompiled_pairs)
         _log(f"Using precompiled pairs: {precompiled_source.description}")
+    config['residue_rule'] = _corpus_rule(precompiled_source)
 
     if precompiled_source is not None:
         from collections import defaultdict
@@ -5469,6 +5342,7 @@ def train_svi_bw(args):
             except Exception as e:
                 _log(f"  Warning: skipping {os.path.basename(msa_files[fi])}: {e}")
         _log(f"  Total pairs available: {len(all_pairs)} from {n_families} families")
+        _log_refused()
 
     if len(all_pairs) == 0:
         _log("ERROR: no pairs found")
@@ -5477,6 +5351,7 @@ def train_svi_bw(args):
     N_est = len(all_pairs)  # total dataset size
 
     # ---- Load checkpoint or initialize ----
+    saved_config = {}
     if os.path.exists(checkpoint_path) and not args.fresh:
         _log(f"Resuming from checkpoint: {checkpoint_path}")
         (params, suff_stats, step_file_idx, em_iter, log_probs, saved_config,
@@ -5485,6 +5360,9 @@ def train_svi_bw(args):
         if saved_config.get('n_dom') != n_dom or saved_config.get('n_frag') != n_frag:
             _log(f"ERROR: checkpoint n_dom/n_frag mismatch. Use --fresh.")
             sys.exit(1)
+        _require_same_rule(saved_config, config,
+                           "Its running statistics hold the earlier pairs. Give "
+                           "another --checkpoint, or --fresh to replace this one.")
         if t_rep_loaded is not None:
             t_rep = t_rep_loaded
 
@@ -5628,12 +5506,17 @@ def train_svi_bw(args):
     patience = getattr(args, 'patience', 5)
     val_every = getattr(args, 'val_every', 0)
     # Restore best_val_ll from checkpoint if available
-    if os.path.exists(checkpoint_path):
+    if os.path.exists(checkpoint_path) and not args.fresh:
         _ckpt_data = np.load(checkpoint_path, allow_pickle=True)
         best_val_ll = float(_ckpt_data['best_val_ll']) if 'best_val_ll' in _ckpt_data else -float('inf')
         val_no_improve = int(_ckpt_data['val_no_improve']) if 'val_no_improve' in _ckpt_data else 0
         best_val_n_pairs = int(_ckpt_data['best_val_n_pairs']) if 'best_val_n_pairs' in _ckpt_data else 0
         del _ckpt_data
+        if (np.isfinite(best_val_ll)
+                and saved_config.get('val_residue_rule') != RESIDUE_RULE):
+            _log("  [val pairs were read under another rule; resetting "
+                 "stopper baseline]")
+            best_val_ll, val_no_improve, best_val_n_pairs = -float('inf'), 0, 0
     else:
         best_val_ll = -float('inf')
         val_no_improve = 0

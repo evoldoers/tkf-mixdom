@@ -28,7 +28,8 @@ def _clear_jax_caches():
     yield
     jax.clear_caches()
 
-from tkfmixdom.scripts.build_tkf92_cherry_counts import AA, GAP_CHARS, TAU_MIN, TAU_MAX
+from tkfmixdom.jax.util.training_alignment import GAP_CHARS
+from tkfmixdom.scripts.build_tkf92_cherry_counts import AA, TAU_MIN, TAU_MAX
 from tkfmixdom.scripts.build_mixfrag_cherry_counts import (
     count_cherry_mixfrag, geom_bin_edges, discretize_tau,
 )

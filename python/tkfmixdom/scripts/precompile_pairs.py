@@ -36,9 +36,14 @@ import json
 import os
 import sys
 import time
+import zlib
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 import numpy as np
+
+from tkfmixdom.jax.util.training_alignment import (
+    RESIDUE_RULE, aligned_pair, cherry_pairs, parse_stockholm,
+)
 
 _log_start = time.monotonic()
 
@@ -47,116 +52,6 @@ def _log(msg, end='\n'):
     elapsed = time.monotonic() - _log_start
     sys.stderr.write(f"[{elapsed:8.1f}s] {msg}" + end)
     sys.stderr.flush()
-
-
-# ============================================================
-# Import functions from train_pfam.py (duplicated to avoid
-# importing JAX and its heavyweight deps)
-# ============================================================
-
-AMINO_ACIDS = "ACDEFGHIKLMNPQRSTVWY"
-AA = len(AMINO_ACIDS)
-AA_TO_IDX = {a: i for i, a in enumerate(AMINO_ACIDS)}
-
-
-def parse_stockholm(filepath):
-    """Parse Stockholm alignment. Returns list of (name, aligned_seq)."""
-    import gzip
-    names = []
-    seqs = {}
-    opener = gzip.open if filepath.endswith('.gz') else open
-    with opener(filepath, 'rt') as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith('#') or line.startswith('//'):
-                continue
-            parts = line.split()
-            if len(parts) >= 2:
-                name, seq = parts[0], parts[1]
-                if name in seqs:
-                    seqs[name] += seq
-                else:
-                    names.append(name)
-                    seqs[name] = seq
-    return names, [seqs[n] for n in names]
-
-
-def ungap(seq):
-    return ''.join(c for c in seq if c in AA_TO_IDX)
-
-
-def p_distance(seq1, seq2):
-    matches = mismatches = 0
-    for a, b in zip(seq1, seq2):
-        if a in AA_TO_IDX and b in AA_TO_IDX:
-            if a == b:
-                matches += 1
-            else:
-                mismatches += 1
-    total = matches + mismatches
-    return mismatches / total if total > 0 else 1.0
-
-
-def pdist_to_evo_time(pdist):
-    if pdist >= 0.95:
-        return 5.0
-    corrected = 1.0 - pdist * (AA / (AA - 1.0))
-    if corrected <= 0.01:
-        return 5.0
-    return -np.log(corrected)
-
-
-def _aa_composition(seq):
-    comp = np.zeros(AA)
-    for c in seq:
-        if c in AA_TO_IDX:
-            comp[AA_TO_IDX[c]] += 1
-    total = comp.sum()
-    if total > 0:
-        comp /= total
-    return comp
-
-
-def select_cherries(n_seqs, dist_fn, max_pairs=None):
-    """Greedy nearest-neighbor cherry pairing."""
-    if n_seqs < 2:
-        return []
-    dists = np.ones((n_seqs, n_seqs)) * 1e10
-    for i in range(n_seqs):
-        for j in range(i + 1, n_seqs):
-            d = dist_fn(i, j)
-            dists[i, j] = d
-            dists[j, i] = d
-    paired = set()
-    pairs = []
-    while len(paired) < n_seqs - 1:
-        best_d = 1e10
-        best_i, best_j = -1, -1
-        for i in range(n_seqs):
-            if i in paired:
-                continue
-            for j in range(i + 1, n_seqs):
-                if j in paired:
-                    continue
-                if dists[i, j] < best_d:
-                    best_d = dists[i, j]
-                    best_i, best_j = i, j
-        if best_i < 0:
-            break
-        pairs.append((best_i, best_j))
-        paired.add(best_i)
-        paired.add(best_j)
-        if max_pairs and len(pairs) >= max_pairs:
-            break
-    return pairs
-
-
-def _aligned_pair_to_int_arrays(seq1, seq2):
-    """Convert string pair to gapped integer arrays (-1 = gap)."""
-    a = np.array([AA_TO_IDX.get(c, -1) for c in seq1], dtype=np.int32)
-    b = np.array([AA_TO_IDX.get(c, -1) for c in seq2], dtype=np.int32)
-    mask = (a >= 0) | (b >= 0)
-    return a[mask], b[mask]
 
 
 def alignment_to_states_pure(ancestor_chars, descendant_chars, gap_token=-1):
@@ -196,71 +91,26 @@ def alignment_to_states_pure(ancestor_chars, descendant_chars, gap_token=-1):
 def _process_family(msa_file, max_seqs=500):
     """Process one MSA file: parse, select cherries, encode pairs.
 
-    Returns list of record dicts.
+    Returns (records, n_refused): the record dicts, and how many sequences
+    were refused for holding a wildcard.
     """
     from tkfmixdom.jax.util.pair_format import encode_pair
 
     fam = os.path.basename(msa_file).split('.')[0]
-    names, seqs = parse_stockholm(msa_file)
-    n = len(seqs)
-    if n < 2:
-        return []
-
-    # Cap sequences for cherry selection
-    max_for_cherries = min(n, max_seqs)
-    if n > max_for_cherries:
-        rng = np.random.RandomState(hash(fam) & 0x7FFFFFFF)
-        subset = sorted(rng.choice(n, max_for_cherries, replace=False))
-        seqs_sub = [seqs[i] for i in subset]
-        idx_map = list(subset)
-    else:
-        seqs_sub = seqs
-        idx_map = list(range(n))
-
-    n_sub = len(seqs_sub)
-
-    if n_sub <= 50:
-        def dist_fn(i, j, _seqs=seqs_sub):
-            return p_distance(_seqs[i], _seqs[j])
-    else:
-        comps = np.array([_aa_composition(ungap(s)) for s in seqs_sub])
-        def dist_fn(i, j, _c=comps):
-            return float(np.sum((_c[i] - _c[j]) ** 2))
-
-    cherries = select_cherries(n_sub, dist_fn)
+    names, rows = parse_stockholm(msa_file)
+    pairs, n_refused = cherry_pairs(rows, max_seqs, seed=zlib.crc32(fam.encode()))
     records = []
-
-    for idx1, idx2 in cherries:
-        orig1, orig2 = idx_map[idx1], idx_map[idx2]
-        aln_i, aln_j = _aligned_pair_to_int_arrays(seqs[orig1], seqs[orig2])
-        if len(aln_i) == 0:
-            continue
-
-        pd = p_distance(seqs[orig1], seqs[orig2])
-        t_est = pdist_to_evo_time(pd)
-
-        states, anc_chars, desc_chars = alignment_to_states_pure(aln_i, aln_j)
-        if not states:
-            continue
-
-        # Encode both directions for reversibility
-        for ac, dc, row1_name, row2_name in [
-            (anc_chars, desc_chars, names[orig1], names[orig2]),
-            (desc_chars, anc_chars, names[orig2], names[orig1]),
+    for i, j, t_est in pairs:
+        aln_i, aln_j = aligned_pair(rows[i], rows[j])
+        # Both directions, for reversibility
+        for anc, desc, anc_name, desc_name in [
+            (aln_i, aln_j, names[i], names[j]),
+            (aln_j, aln_i, names[j], names[i]),
         ]:
-            # For reverse direction, recompute states
-            if ac is desc_chars:
-                # Swap: ancestor becomes descendant and vice versa
-                rev_states, rev_anc, rev_desc = alignment_to_states_pure(
-                    aln_j, aln_i)
-                rec = encode_pair(rev_anc, rev_desc, rev_states, t_est, fam,
-                                  row1_name, row2_name)
-            else:
-                rec = encode_pair(ac, dc, states, t_est, fam,
-                                  row1_name, row2_name)
-            records.append(rec)
-
-    return records
+            states, anc_chars, desc_chars = alignment_to_states_pure(anc, desc)
+            records.append(encode_pair(anc_chars, desc_chars, states, t_est, fam,
+                                       anc_name, desc_name))
+    return records, n_refused
 
 
 # ============================================================
@@ -300,6 +150,7 @@ def _write_partial_manifest(out_dir, shard_files, n_pairs, n_families, n_process
         'shard_files': list(shard_files),
         'complete': False,
         'families_processed': n_processed,
+        'source': {'residue_rule': RESIDUE_RULE},
     }
     path = os.path.join(out_dir, 'manifest.json')
     with open(path, 'w') as f:
@@ -389,6 +240,7 @@ def main():
     shard_files = []
     shard_idx = 0
     total_pairs_written = 0
+    n_refused = 0
 
     if args.workers > 1:
         with ProcessPoolExecutor(max_workers=args.workers) as pool:
@@ -400,7 +252,8 @@ def main():
                 msa_file = futures[future]
                 fam = os.path.basename(msa_file).split('.')[0]
                 try:
-                    records = future.result()
+                    records, n_ref = future.result()
+                    n_refused += n_ref
                     if records:
                         all_records.extend(records)
                         families_with_pairs += 1
@@ -415,7 +268,9 @@ def main():
         for msa_file in msa_files:
             fam = os.path.basename(msa_file).split('.')[0]
             try:
-                records = _process_family(msa_file, args.max_seqs_per_family)
+                records, n_ref = _process_family(
+                    msa_file, args.max_seqs_per_family)
+                n_refused += n_ref
                 if records:
                     all_records.extend(records)
                     families_with_pairs += 1
@@ -452,6 +307,7 @@ def main():
     _log(f"Total: {total_pairs_written} pairs from "
          f"{families_with_pairs}/{families_processed} families, "
          f"{len(shard_files)} shards")
+    _log(f"Refused {n_refused} sequences holding a wildcard")
 
     if total_pairs_written == 0:
         _log("No pairs found, exiting")
@@ -472,6 +328,8 @@ def main():
             'msa_dir': os.path.abspath(args.msa_dir),
             'split': args.split,
             'max_seqs_per_family': args.max_seqs_per_family,
+            'residue_rule': RESIDUE_RULE,
+            'n_refused_sequences': n_refused,
         },
     }
 
