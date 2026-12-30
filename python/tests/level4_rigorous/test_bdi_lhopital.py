@@ -1128,6 +1128,11 @@ def test_the_gamma_mu_derivative_over_a_seam_crossing_grid():
     old seam), kappa = 1 and kappa > 1, with m over twelve decades and kappa
     over eighteen. The lambda session asked for it.
 
+    **Every figure below is the worst over THIS grid, not a bound on the
+    function.** Reading such a number as a bound is what let rounds two and
+    three ship: each quoted a worst case measured on the settings its own fix
+    was developed against. A wider grid has twice moved one of them by orders.
+
     Three bounds, one per region, each set from a measurement rather than from
     a round number:
 
@@ -1136,9 +1141,14 @@ def test_the_gamma_mu_derivative_over_a_seam_crossing_grid():
     - `m <= 2` with `|u| > 2`, which is `kappa > 1 + 2/m`, is also checked
       relatively, at 1e-13 against a measured 8.27e-15. The sum is sound here;
       it just sits outside the series' radius.
-    - `m > 2` is checked ABSOLUTELY, in units of t, at 1e-15 against a measured
-      1.49e-16, which is 0.68 of an ulp on the scale the whole derivative table
-      shares (`dlog_alpha/dmu = -t` exactly).
+    - `m > 2` is checked ABSOLUTELY, in units of t, at **3e-15** against a
+      measured **7.84e-16** (3.5 ulp, at m-2 = 1.3e-11, kappa = 0.937,
+      mu = 0.187). That figure stood here as 1.49e-16 until a review searched
+      near the seam rather than on a log grid, which left the old 1e-15 bound
+      1.28x from failing. The structural reason a few ulp of t is the right
+      scale: `1 + mr = e^u + lam*t*r >= e^u`, so `e^u/(1+mr) <= 1`, and
+      `T(x)` is in (0,1) for every real x, so both halves are bounded by t
+      whatever m, kappa, mu and t do.
 
       **Its relative error is unbounded there and the test deliberately does
       not check it**, reaching 2.78e+06 at m = 20, kappa = 1e-16. The quantity
@@ -1171,10 +1181,21 @@ def test_the_gamma_mu_derivative_over_a_seam_crossing_grid():
 
     ms = [10.0 ** k for k in _np.arange(-12.0, 0.1, 1.5)]
     ms += [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 5.0, 10.0, 20.0]
-    kappas = [1e-16, 1e-12, 1e-8, 1e-4, 0.5, 1.0, 1.0 + 1e-7, 1.5, 3.0, 100.0]
+    # **kappa must reach far past 100.** `|u| > 2` with `m <= 2` requires
+    # kappa > 1 + 2/m, so a grid stopping at 100 structurally excludes every
+    # m below 0.0202 from that region: its 24 live cells sat at seven (m, kappa)
+    # pairs and the 1e-13 bound below could not fail. A review found the region
+    # reaches 122% with the wrong sign at m = 1e-16, which needs kappa ~ 2e16.
+    kappas = [1e-16, 1e-12, 1e-8, 1e-4, 0.5, 1.0, 1.0 + 1e-7, 1.5, 3.0, 100.0,
+              1e6, 1e14, 2e16]
 
+    # **mu has to span more than three decades.** It was {1e-3, 1, 1e3}, which
+    # hid a floor on `del_rate` that corrupted selected values below 1e-150:
+    # 180% wrong at mu=1e-151 and 2.44e+03 at mu=1e-200, the one error in this
+    # entry that reached E[B], E[D] and E[S].
     worst_series, worst_sum, checked = 0.0, 0.0, 0
-    for mu in (1e-3, 1.0, 1e3):
+    n_series = n_wide_u = n_large_m = 0
+    for mu in (1e-3, 1.0, 1e3, 1e-151, 1e-200):
         for m_t in ms:
             for kappa in kappas:
                 t = m_t / mu
@@ -1188,6 +1209,10 @@ def test_the_gamma_mu_derivative_over_a_seam_crossing_grid():
                 if m_t <= 2.0:
                     rel = float(abs(got - want) / abs(want))
                     worst_series = max(worst_series, rel)
+                    if abs(u) <= 2.0:
+                        n_series += 1
+                    else:
+                        n_wide_u += 1
                     # Inside the radius the series runs; outside it the sum
                     # does, and both are sound relatively below m = 2.
                     bound = 1e-14 if abs(u) <= 2.0 else 1e-13
@@ -1195,13 +1220,18 @@ def test_the_gamma_mu_derivative_over_a_seam_crossing_grid():
                         f'm={m_t:g}, kappa={kappa:g}, mu={mu:g}, '
                         f'|u|={abs(u):.3g}: {rel:.3e} relative')
                 else:
+                    n_large_m += 1
                     per_t = float(abs(got - want)) / t
                     worst_sum = max(worst_sum, per_t)
-                    assert per_t < 1e-15, (
+                    assert per_t < 3e-15, (
                         f'm={m_t:g}, kappa={kappa:g}, mu={mu:g}: '
                         f'{per_t:.3e} absolute per unit t')
 
-    assert checked > 250, f'only {checked} points were live'
+    # Per-region counts, not one loose total: `checked > 250` on a 540-cell
+    # grid tolerated 54% attrition, so half the grid could go dark unnoticed.
+    assert n_series > 400, f'only {n_series} series-region points were live'
+    assert n_wide_u > 60, f'only {n_wide_u} wide-|u| points were live'
+    assert n_large_m > 300, f'only {n_large_m} large-m points were live'
 
 
 def test_the_gamma_mu_derivative_has_finite_gradients_across_the_seams():
@@ -1214,9 +1244,20 @@ def test_the_gamma_mu_derivative_has_finite_gradients_across_the_seams():
     polynomial overflowing for kappa > 1 with |u| past 6.4e31, and the series
     branch's own prefactor overflowing for m past 1e94. Both are closed.
 
-    Six cells past rate 1e40 are known to remain, where `_expm1_ratio2`'s
-    quotient forms `x*x` past 1.3e154; they are excluded by name, not by
-    narrowing the grid, so that a seventh would fail this test.
+    **The exception predicate this test used to carry fired on none of its
+    cells.** It excluded `|(mu-lam)*t| > 1e154`, said six cells were known to
+    remain, and so documented an exception that could not trigger; a review
+    measured zero exclusions out of 768. It also named the wrong quantity. The
+    non-finite region is set by **t**, through the `t^2` in the mu-derivative
+    of `t*alpha/Phi`, which overflows past t ~ 1.34e154 wherever alpha has not
+    underflowed: at mu=2e-300, t=1e300, kappa=0.5 that product is 1.0 and the
+    gradient is NaN, so a t-widened grid would have escaped the old predicate
+    entirely.
+
+    The grid is now stepped so that `m = mu*t` lands at 2, just above it, and
+    at 1e4, which no earlier version reached: mu stepped by 1e20 and t by 1e10,
+    so m only took powers of ten in steps of ten and the sum branch was never
+    gradient-checked near its own seam.
     """
     import numpy as _np
     import jax
@@ -1227,17 +1268,26 @@ def test_the_gamma_mu_derivative_has_finite_gradients_across_the_seams():
 
     grad = jax.jit(jax.grad(entry, argnums=(0, 1, 2)))
 
-    # The known exceptions, stated as a predicate rather than left out of the
-    # grid: rates so large that `(mu - lam) * t` passes 1.3e154.
+    # The exception is on t, which is what actually governs it: the
+    # mu-derivative carries t^2 and overflows past t ~ 1.34e154. Stated as a
+    # predicate so a failure anywhere else still fails the test.
     def known_bad(lam, mu, t):
-        return abs((mu - lam) * t) > 1e154
+        del lam, mu
+        return t > 1e154
 
-    bad, checked = [], 0
+    bad, checked, excluded = [], 0, 0
     for mu in [10.0 ** k for k in range(-160, 61, 20)]:
-        for t in [10.0 ** k for k in range(-10, 61, 10)]:
+        # t values chosen so m = mu*t lands on the sum branch's own seam and
+        # just above it, as well as spanning the decades.
+        ts = [10.0 ** k for k in range(-10, 61, 10)]
+        ts += [2.0 / mu, 2.001 / mu, 10.0 / mu, 1e4 / mu]
+        for t in ts:
             for kappa in (1e-100, 1e-8, 0.5, 1.0, 1.0 + 1e-8, 2.0, 1e10, 1e32):
                 lam = kappa * mu
-                if not _np.isfinite(lam) or known_bad(lam, mu, t):
+                if not _np.isfinite(lam) or not _np.isfinite(t):
+                    continue
+                if known_bad(lam, mu, t):
+                    excluded += 1
                     continue
                 checked += 1
                 value = float(entry(lam, mu, t))
@@ -1247,3 +1297,6 @@ def test_the_gamma_mu_derivative_has_finite_gradients_across_the_seams():
 
     assert not bad, f'{len(bad)} of {checked} cells non-finite, e.g. {bad[:3]}'
     assert checked > 500, f'only {checked} cells were live'
+    # The predicate must earn its place: if it excludes nothing it is documenting
+    # an exception that cannot trigger, which is what the last version did.
+    assert excluded > 0, 'the t exception excluded nothing; delete it or widen'

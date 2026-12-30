@@ -397,22 +397,57 @@ derivative table shares.
 guessed.** Three regions, three different answers:
 
 - Inside `(m ≤ 2) & (|u| ≤ 2)` the series holds to **7.81e-16** relative.
-- `m ≤ 2` with `|u| > 2`, which is `κ > 1 + 2/m`, is the sum and is sound:
-  **8.27e-15** relative over that grid. (At the far extreme of κ = 1e10 with
-  m = 1e-9 it reaches 3.6e-07.)
-- `m > 2` is the sum and keeps **1.49e-16 of absolute error per unit t**, 0.68
-  of an ulp on the scale the derivative table shares, while its **relative
-  error is unbounded, reaching 2.78e+06** at m = 20, κ = 1e-16. The quantity is
+- `m ≤ 2` with `|u| > 2`, which is `κ > 1 + 2/m`, is the sum and holds to
+  **2.82e-16** relative. **It was 122% wrong with the wrong sign until
+  2026-12-30**, at λ=2.0000001, μ=1e-16, t=1 returning -0.08885 against a true
+  +0.41115: that region takes the pair, and the pair's two O(1/μ) terms cancel
+  to an O(t/2) answer whatever u does, so excluding it from the series on |u|
+  alone left the m-dependent half of the cancellation in place. The pair **is**
+  `t·T(m)` exactly, so `_bernoulli_T` replaces it wherever m ≤ 2, which is
+  precisely where the cancellation lives. The claim that the sum was "sound
+  here, just outside the series' radius" was measured on a grid whose κ stopped
+  at 100, which structurally excludes every m below 0.0202 from this region.
+- `m > 2` is the sum and keeps **7.84e-16 of absolute error per unit t**, 3.5
+  ulp on the scale the derivative table shares, while its **relative error is
+  unbounded, reaching 1.27e+235** at m = 1e4, κ = 1e-16, μ = 1e-12. The
+  absolute figure read 1.49e-16 until a review searched near the seam rather
+  than on a log grid. The structural reason a few ulp of t is the right scale:
+  `1 + mr = e^u + λtr ≥ e^u`, so `e^u/(1+mr) ≤ 1`, and T(x) ∈ (0,1) for every
+  real x, so both halves are bounded by t whatever m, κ, μ and t do. The quantity is
   proportional to κ there, so the two statements are consistent. **Two earlier
   versions of this entry understated this region**, first as exponential
   smallness and then as "1.3e-07 at m = 5, κ = 1e-8"; both are what a grid
   stopping at κ = 1e-8 sees. Quote the absolute figure, or say which κ the
   relative one was measured at.
 
-Six cells of a 1656-cell grid still give a NaN gradient, all at rates past
-1e40, where `_expm1_ratio2`'s quotient forms `x*x` past 1.3e154 and overflows;
+**What reaches the statistics is one thing and one only.** The m > 2 region's
+unbounded relative error does not, and the reason is not that its weight
+vanishes: `n_log_1mgamma = n[D,M] + n[D,D] + n[D,E]` is largest exactly when κ
+is small and paths are delete-heavy. The entry enters `mu_score` as
+`n·μ·entry`, and the dominant error is `ulp(1/μ) = 1.1e-16/μ`, so **the μ weight
+cancels the 1/μ**: the absolute contribution is about `n·1e-16` whatever μ, t
+and m are, and E[S]'s division by (λ−μ) then gives a relative error of about
+`1e-16/|u|`, which is the near-equal conditioning already recorded above and
+nothing new. Measured over six flow-conserving count matrices, the worst
+`dE_S/|E_S|` traceable to this entry is 1.59e-16 even where the entry itself is
+3.12e+198 relative. **The rule, worth keeping: an error proportional to
+ulp(1/μ) is invisible downstream; an error proportional to 1/μ is not.** That
+is why the floor below was the one error here that did propagate.
+
+A floor of 1e-150 on `del_rate` was added on 2026-12-30 to stop `1/μ`'s
+derivative overflowing in the branch `jnp.where` discards, and **a floor
+changes the selected value too**: 180% wrong at μ=1e-151 with m=1e3, 2.44e+03
+at μ=1e-200, carrying 1.25e-03 to 4.37e-03 into all three statistics, and it
+was the only place the Rust mirror disagreed, Rust having no floor and being
+right. `jnp.where(m_mu > 2.0, del_rate, 1.0)` does the gradient's job without
+touching a value. **Neutralize a discarded branch; do not clamp a live one.**
+
+A handful of cells still give a non-finite gradient past t ~ 1.34e154, where
+the μ-derivative's own t² overflows;
 `test_the_gamma_mu_derivative_has_finite_gradients_across_the_seams` excludes
-them by a stated predicate, so a seventh fails. **No vector covers λ > μ at
+them by a predicate **on t**, and asserts that the predicate excludes something,
+because the version before it excluded zero of its 768 cells while claiming to
+name six. **No vector covers λ > μ at
 all**, in none of the 332 cases of the three statistics suites, which is why
 none of this moved a vector. κ > 1 is also unreachable through the trainers,
 the lambda session having checked that `adam_train.py` holds μ ≥ λ + 1e-6,

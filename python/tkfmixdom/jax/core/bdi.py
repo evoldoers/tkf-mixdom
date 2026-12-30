@@ -945,18 +945,38 @@ def _score_derivatives_general(ins_rate, del_rate, t):
     # `_G_diff` lesson is that a discarded branch still reaches the gradient.
     # Every argument is now held in range where its answer is thrown away.
     m_mu = del_rate * t
-    # Above the seam the pair is taken directly. Its 1/mu and t*alpha/Phi
-    # cancel only as m falls, and m > 1 there, so the subtraction is cheap.
-    # The closed form `mu*t^2*(1 - (1+m)*R2(-m))/Phi` that this branch used to
-    # carry is gone: below the seam the whole entry is now taken in one piece
-    # (see below), so that form had no selected caller left, and `_expm1_ratio2`
-    # of a large negative argument overflows its own discarded polynomial past
-    # |x| ~ 1e28, which would have been a NaN gradient reachable from here.
-    # `del_rate` is floored because 1/mu has derivative -1/mu^2, which overflows
-    # below mu ~ 1e-154, and `jnp.where` evaluates this side even where the
-    # series is selected.
-    pair_direct = 1.0 / jnp.maximum(del_rate, 1e-150) - t * alpha / Phi_safe
-    mu_pair = pair_direct
+    # **The pair `1/mu - t*alpha/Phi` is t*T(m) exactly**, T(x) = 1/x - 1/(e^x-1),
+    # so wherever `_bernoulli_T` applies it replaces the subtraction outright.
+    # Its domain is |m| <= 2, which is where the cancellation lives: the two
+    # terms are each O(1/mu) and the answer is O(t/2), so the relative loss
+    # grows as ulp(1/mu)/|f| ~ 2.2e-16/m.
+    #
+    # **Taking the pair directly below m = 2 was a defect** (fixed 2026-12-30,
+    # second math-verifier review). It survived the previous round because the
+    # series covers most of m <= 2 and was thought to cover all that mattered,
+    # but `|u| > 2` sends m <= 2 back to the pair, and there it fails exactly as
+    # it always did: at lambda=2.0000001, mu=1e-16, t=1 the entry was
+    # **-0.08885 against a true +0.41115, 122% wrong and the wrong sign**, and
+    # 2.97e-04 wrong at m = 1e-12. Using t*T(m) there takes the region from
+    # 3.42e+00 worst to 2.82e-16 and changes no value at m > 2.
+    #
+    # **The floor this line used to carry was worse than the gradient it was
+    # meant to fix.** `jnp.maximum(del_rate, 1e-150)` was added when a review
+    # found that 1/mu's derivative -1/mu^2 overflows below mu ~ 1e-154 in the
+    # branch `jnp.where` discards. But a floor changes the SELECTED value too:
+    # at mu=1e-151, m=1e3 it returned -3.995e+150 against a true +5.005e+150,
+    # 180% wrong, and at mu=1e-200 it was wrong by 2.44e+03 relative. That is
+    # the one error in this entry that reaches the statistics, carrying 1.25e-03
+    # to 4.37e-03 into E[B], E[D] and E[S], and the one place the Rust mirror
+    # disagreed, Rust having no floor and being right. Neutralizing the
+    # discarded side with `jnp.where` does the gradient's job without touching
+    # a value: 1/mu itself is finite down to mu ~ 1e-308, and m > 2 forces
+    # t > 2/mu, so the value is never evaluated where it could overflow.
+    _pair_live = jnp.where(m_mu > 2.0, del_rate, 1.0)
+    pair_direct = 1.0 / _pair_live - t * alpha / Phi_safe
+    mu_pair = jnp.where(m_mu <= 2.0,
+                        t * _bernoulli_T(jnp.clip(m_mu, 0.0, 2.0)),
+                        pair_direct)
 
     # Below the seam the whole entry is taken in one cancellation-free piece,
     # not as the sum above. Writing T(x) = 1/x - 1/(e^x - 1), three identities

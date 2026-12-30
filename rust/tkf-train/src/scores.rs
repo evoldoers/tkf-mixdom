@@ -328,7 +328,20 @@ pub fn score_derivatives(ins_rate: f64, del_rate: f64, t: f64) -> ScoreDerivs {
                     + u_raw.exp() * bernoulli_t_divided_difference(u_raw, m_mu))
                 / one_plus_mtr
         } else {
-            (1.0 / del_rate - t * alpha / phi_safe) + dlog_beta.dm
+            // The pair `1/mu - t*alpha/Phi` is `t*T(m)` exactly, so below
+            // m = 2 the series helper replaces the subtraction. Taking it
+            // directly there was a defect in both implementations: `|u| > 2`
+            // sends m <= 2 back to the pair, where the two O(1/mu) terms cancel
+            // to an O(t/2) answer and the loss grows as 2.2e-16/m. At
+            // lambda=2.0000001, mu=1e-16, t=1 this returned -0.08885 against a
+            // true +0.41115, 122% wrong and the wrong sign; t*T(m) gives
+            // 6.1e-19 and changes nothing at m > 2.
+            let pair = if m_mu <= 2.0 {
+                t * bernoulli_t(m_mu)
+            } else {
+                1.0 / del_rate - t * alpha / phi_safe
+            };
+            pair + dlog_beta.dm
         },
     };
 
