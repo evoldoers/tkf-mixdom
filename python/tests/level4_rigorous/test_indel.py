@@ -9,6 +9,8 @@ Tests:
   6. Score derivatives validated against Gillespie BDI simulations.
 """
 
+import math
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -383,3 +385,171 @@ def test_score_derivatives_no_nan():
         for name, (dl, dm) in derivs.items():
             assert not jnp.isnan(dl), f"{name} d/dλ is NaN at λ={ins}, μ={dele}"
             assert not jnp.isnan(dm), f"{name} d/dμ is NaN at λ={ins}, μ={dele}"
+
+
+class TestConditionedMStep:
+    """`eq:mstep-cond`, the ancestor-length-conditioned rate M-step.
+
+    It exists for the regime the joint model cannot express. At kappa > 1 the
+    geometric(kappa) prior on ancestor length is not normalizable, so P(x,y)
+    does not exist, while P_cond(x,y | |x|) is well-defined for every kappa > 0
+    (`tex/irreversible.tex`). The joint M-step solves the kappa-quadratic and
+    clamps so a fit returns mu > lambda, which is what production wants; this
+    one is unconstrained, which is what the conditioned model wants.
+    """
+
+    def test_it_is_the_joint_m_step_with_no_ancestor_length_terms(self):
+        """Deleting `L log kappa + M log(1-kappa)` leaves this estimator.
+
+        Expanding those two terms with kappa = lambda/mu turns eq:ell1's
+        `(B+L) log lambda + (D-L-M) log mu + M log(mu-lambda)` back into
+        `B log lambda + D log mu`, so the conditioned M-step is the joint one
+        at L = M = 0. The identity holds only where the joint's `mu > lambda`
+        guard cannot bind, which is B < D; past that the joint clamps and the
+        two must differ, which is the whole point of having both.
+        """
+        from tkfmixdom.jax.core.bdi import (m_step_indel_conditioned,
+                                            m_step_indel_quadratic)
+
+        agreed, clamped, worst = 0, 0, 0.0
+        for B in (0.5, 1.0, 3.0, 7.0, 12.0, 30.0):
+            for D in (0.5, 1.0, 3.0, 7.0, 12.0, 30.0):
+                for S, T in ((10.0, 1.0), (2.0, 0.3), (40.0, 5.0),
+                             (100.0, 20.0)):
+                    cond = m_step_indel_conditioned(B, D, S, T)
+                    joint = m_step_indel_quadratic(B, D, S, 0.0, 0.0, T)
+                    if cond[0] < cond[1]:
+                        agreed += 1
+                        for c, j in zip(cond, joint):
+                            worst = max(worst, abs(c - j) / max(abs(j), 1e-30))
+                    else:
+                        clamped += 1
+
+        assert worst < 1e-14, f'worst disagreement {worst:.3e}'
+        assert agreed > 70, f'only {agreed} settings could test the identity'
+        assert clamped > 40, (
+            f'only {clamped} settings reached the clamp; the test is not '
+            f'covering the case the two functions differ on')
+
+    def test_it_permits_lambda_above_mu(self):
+        """The property the joint M-step is built to deny.
+
+        `tex/irreversible.tex`: the conditioned M-step "is unconstrained in
+        lambda and delrate and permits lambda-hat > delrate-hat if the data
+        support it". A guard here would reproduce the defect that the joint
+        M-step's own fallback has, where the conditioned estimator is computed
+        and then forced back into mu > lambda.
+        """
+        from tkfmixdom.jax.core.bdi import m_step_indel_conditioned
+
+        # B greatly exceeding D is exactly the delete-light, insert-heavy data
+        # that a conditioned fit should be free to report as lambda > mu.
+        ins, dele = m_step_indel_conditioned(B=20.0, D=2.0, S=10.0, T=1.0)
+        assert ins > dele, f'lambda={ins} is not above mu={dele}'
+        assert ins == pytest.approx(20.0 / 11.0, rel=1e-15)
+        assert dele == pytest.approx(2.0 / 10.0, rel=1e-15)
+
+    def test_the_numerator_floors_at_zero_not_at_a_rate_floor(self):
+        """`max(0, .)` as the paper writes it.
+
+        It engages only for a sub-unit Gamma shape together with few expected
+        events: with c = B + alpha - 1 < 0 the objective c log lambda -
+        lambda(S+T+beta) is decreasing on (0, inf), so its supremum is on the
+        boundary and lambda-hat = 0 is the honest answer. The joint M-step's
+        fallback floors at 1e-10 instead, which reports a rate that the
+        likelihood does not support.
+        """
+        from tkfmixdom.jax.core.bdi import m_step_indel_conditioned
+
+        # Jeffreys, alpha = 1/2, with B below 1/2.
+        ins, dele = m_step_indel_conditioned(B=0.2, D=5.0, S=3.0, T=1.0,
+                                             prior_alpha_lam=0.5)
+        assert ins == 0.0, f'expected exactly zero, got {ins!r}'
+        assert dele > 0.0
+        # Haldane, alpha -> 0, where every finite B under 1 is clamped.
+        ins, _ = m_step_indel_conditioned(B=0.9, D=5.0, S=3.0, T=1.0,
+                                          prior_alpha_lam=1e-12)
+        assert ins == 0.0
+
+    def test_the_gamma_rate_is_per_rate(self):
+        """eq:mstep-cond subscripts beta per rate; MixDom shares one value.
+
+        `body-mixdom.tex` uses a single `beta_{lambda mu}`, which is the
+        special case beta_lam == beta_mu. Passing one value to both must
+        reproduce it, and passing two must move the rates independently.
+        """
+        from tkfmixdom.jax.core.bdi import m_step_indel_conditioned
+
+        shared = m_step_indel_conditioned(B=5.0, D=5.0, S=10.0, T=2.0,
+                                          prior_beta_lam=7.0,
+                                          prior_beta_mu=7.0)
+        assert shared[0] == pytest.approx(5.0 / (10.0 + 2.0 + 7.0), rel=1e-15)
+        assert shared[1] == pytest.approx(5.0 / (10.0 + 7.0), rel=1e-15)
+
+        split = m_step_indel_conditioned(B=5.0, D=5.0, S=10.0, T=2.0,
+                                         prior_beta_lam=7.0,
+                                         prior_beta_mu=20.0)
+        assert split[0] == shared[0], 'beta_mu moved lambda'
+        assert split[1] < shared[1], 'beta_mu did not move mu'
+
+    def test_no_data_under_flat_priors_returns_zero_rather_than_nan(self):
+        """0/0 is not an answer; the numerator is zero too, so zero is.
+
+        The joint M-step's no-data case is the documented wart where both
+        rates come back as 1e20, which is kappa = 1, the improper point. This
+        one has no quadratic to degenerate and returns the boundary.
+        """
+        from tkfmixdom.jax.core.bdi import m_step_indel_conditioned
+
+        ins, dele = m_step_indel_conditioned(B=0.0, D=0.0, S=0.0, T=0.0)
+        assert ins == 0.0 and dele == 0.0
+        assert math.isfinite(ins) and math.isfinite(dele)
+
+    def test_it_recovers_the_published_equal_rate_estimator(self):
+        """At B = D the two rates must straddle the equal-rate MLE.
+
+        `tex/lhopital-limits.tex` derives, for the conditional BDI bridge with
+        lambda = nu = mu, `mu-hat = (B + D)/(2S + t)`. That is a one-parameter
+        model, so it is not this M-step; but with B = D this one gives
+        lambda = B/(S+T) and mu = B/S, and the published single rate sits
+        between them, being their harmonic-style blend. Checked rather than
+        assumed, since a sign error in either denominator would break it.
+        """
+        from tkfmixdom.jax.core.bdi import m_step_indel_conditioned
+
+        for B, S, T in ((4.0, 10.0, 1.0), (0.5, 2.0, 0.25), (30.0, 80.0, 9.0)):
+            ins, dele = m_step_indel_conditioned(B=B, D=B, S=S, T=T)
+            equal_rate = (B + B) / (2.0 * S + T)
+            assert ins < equal_rate < dele, (
+                f'B={B}, S={S}, T={T}: {equal_rate} is not between '
+                f'{ins} and {dele}')
+
+    def test_nothing_in_the_training_path_calls_it(self):
+        """Production fits must keep going through the quadratic.
+
+        Ian, 2026-12-30: "Fits should not return lambda>mu, that's why we have
+        that quadratic that we solve to get kappa." This M-step is
+        deliberately unconstrained, so wiring it into a trainer would let a
+        fit return lambda > mu and would trip the four `new_del > new_ins`
+        assertions in `models/compiled.py`. The guard is this test: if a
+        future change does want it in a trainer, that is a decision to take
+        deliberately, with this test as the place it gets recorded.
+        """
+        import pathlib
+        import re
+
+        root = pathlib.Path(__file__).resolve().parents[2] / 'tkfmixdom'
+        # bdi.py defines it; conformance/ generates the vectors that pin it
+        # against the Rust port, which is not a fit. Everything else counts.
+        exempt = {'bdi.py'}
+        callers = []
+        for path in root.rglob('*.py'):
+            if path.name in exempt or path.parent.name == 'conformance':
+                continue
+            text = path.read_text()
+            if re.search(r'\bm_step_indel_conditioned\b', text):
+                callers.append(str(path.relative_to(root)))
+
+        assert not callers, (
+            f'the conditioned M-step is now reached from {callers}; a fit that '
+            f'uses it may return lambda > mu')

@@ -358,6 +358,70 @@ fn the_equal_rate_cases_match_on_their_own() {
 /// takes, so a disagreement could come from either half; the statistics suites
 /// above are what separate the two.
 #[test]
+fn the_conditioned_rate_m_step_matches_the_reference() {
+    let suite = load("m_step_cond");
+    let tol = tolerance(&suite);
+    let mut worst = (0.0f64, String::new());
+    let mut n_unordered = 0;
+
+    for case in cases(&suite) {
+        let inputs = case.get("inputs").expect("a case has no inputs");
+        let expected = case.get("expected").expect("a case has no expected");
+        let nm = name(case);
+
+        let stats = tkf_train::IndelStats {
+            b: f(inputs, "B"),
+            d: f(inputs, "D"),
+            s: f(inputs, "S"),
+            // The conditioned objective has no ancestor-length terms, so
+            // neither statistic exists here; `m_step_indel_conditioned` reads
+            // neither field, and zeros make that visible.
+            l: 0.0,
+            m: 0.0,
+            t: f(inputs, "T"),
+        };
+        let prior = tkf_train::CondPrior {
+            alpha_lam: f(inputs, "prior_alpha_lam"),
+            alpha_mu: f(inputs, "prior_alpha_mu"),
+            beta_lam: f(inputs, "prior_beta_lam"),
+            beta_mu: f(inputs, "prior_beta_mu"),
+        };
+
+        let (ins, del) = tkf_train::m_step_indel_conditioned(&stats, &prior);
+        agree(nm, "ins_rate", ins, f(expected, "ins_rate"), tol, &mut worst);
+        agree(nm, "del_rate", del, f(expected, "del_rate"), tol, &mut worst);
+
+        // Rates are never negative, whatever the prior does to the numerator.
+        assert!(
+            ins >= 0.0 && del >= 0.0,
+            "{nm}: a rate came out negative, lambda={ins} mu={del}"
+        );
+        if ins > del {
+            n_unordered += 1;
+        }
+    }
+
+    assert_eq!(cases(&suite).len(), 339, "the suite changed size");
+    // **This suite exists to carry unordered rates.** `m_step_indel` asserts
+    // `del > ins` on every admissible case; this one must not, the paper
+    // having the conditioned M-step "unconstrained in lambda and delrate".
+    // If this count reaches zero, an ordering guard has been added to the
+    // conditioned path and the regime it exists for is gone.
+    assert!(
+        n_unordered > 0,
+        "no case returned lambda > mu, so either the vectors no longer reach \
+         the kappa > 1 regime or an ordering guard was added"
+    );
+    println!(
+        "m_step_cond: {} cases ({n_unordered} with lambda > mu), worst scaled \
+         gap {:.3e} at {} against a tolerance of {tol:.1e}",
+        cases(&suite).len(),
+        worst.0,
+        worst.1
+    );
+}
+
+#[test]
 fn the_rate_m_step_matches_the_reference() {
     let suite = load("m_step_indel");
     let tol = tolerance(&suite);

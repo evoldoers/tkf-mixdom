@@ -74,7 +74,10 @@ pub mod jet;
 pub mod mstep;
 pub mod scores;
 
-pub use mstep::{m_step_ext, m_step_indel, ExtPrior, IndelPrior, IndelStats};
+pub use mstep::{
+    m_step_ext, m_step_indel, m_step_indel_conditioned, CondPrior, ExtPrior, IndelPrior,
+    IndelStats,
+};
 
 #[cfg(test)]
 use jet::Jet;

@@ -55,6 +55,51 @@ impl Default for IndelPrior {
     }
 }
 
+/// Gamma priors for the ancestor-length-conditioned rate M-step, one rate
+/// parameter per indel rate.
+///
+/// `eq:mstep-cond` subscripts the Gamma rate as `beta_lam` and `beta_mu`,
+/// where `IndelPrior` carries one shared `beta`. The shared case is
+/// `beta_lam == beta_mu`, which is what `body-mixdom.tex` uses, so
+/// `CondPrior::shared(alpha_lam, alpha_mu, beta)` reproduces `IndelPrior`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CondPrior {
+    /// Gamma shape on the insertion rate.
+    pub alpha_lam: f64,
+    /// Gamma shape on the deletion rate.
+    pub alpha_mu: f64,
+    /// Gamma rate on the insertion rate, which augments `S + T`.
+    pub beta_lam: f64,
+    /// Gamma rate on the deletion rate, which augments `S`.
+    pub beta_mu: f64,
+}
+
+impl CondPrior {
+    /// No prior: shapes of one and rates of zero, so nothing is added.
+    pub const FLAT: CondPrior = CondPrior {
+        alpha_lam: 1.0,
+        alpha_mu: 1.0,
+        beta_lam: 0.0,
+        beta_mu: 0.0,
+    };
+
+    /// The one-rate special case, matching `IndelPrior`.
+    pub fn shared(alpha_lam: f64, alpha_mu: f64, beta: f64) -> CondPrior {
+        CondPrior {
+            alpha_lam,
+            alpha_mu,
+            beta_lam: beta,
+            beta_mu: beta,
+        }
+    }
+}
+
+impl Default for CondPrior {
+    fn default() -> Self {
+        CondPrior::FLAT
+    }
+}
+
 /// A Beta prior on the fragment-extension probability.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExtPrior {
@@ -209,6 +254,43 @@ pub fn m_step_ext(ext_count: f64, notext_count: f64, prior: &ExtPrior) -> f64 {
         return 0.5;
     }
     a / (a + b)
+}
+
+
+/// The ancestor-length-conditioned rate M-step, `eq:mstep-cond`.
+///
+/// ```text
+/// lambda = max(0, B + alpha_lam - 1) / (S + T + beta_lam)
+/// mu     = max(0, D + alpha_mu - 1) / (S + beta_mu)
+/// ```
+///
+/// the maximizer of the conditioned Q-function, which is a pure BDI
+/// exponential family. Deleting `L log kappa + M log(1-kappa)` from the joint
+/// objective returns `B log lambda + D log mu`, so this is `m_step_indel` at
+/// `l = m = 0` wherever that function's `mu > lambda` guard does not bind; at
+/// `B < D` the two agree to 2.6e-16 over 84 settings, and past it they must
+/// differ, which is the reason this exists.
+///
+/// **Not the production fit.** `m_step_indel` is, and it solves the
+/// kappa-quadratic so a fit returns `mu > lambda`. This one is for the regime
+/// the joint model cannot express: at `kappa > 1` the geometric(kappa) prior
+/// on ancestor length is not normalizable, so `P(x,y)` does not exist, while
+/// `P_cond(x,y | |x|)` is well-defined for every `kappa > 0`. Hence **no
+/// ordering guard**: the paper has this M-step "unconstrained in lambda and
+/// delrate", permitting `lambda > mu` when the data say so.
+///
+/// Departures from the conditioned estimator already inline in
+/// `m_step_indel`'s fallback: the numerators floor at **0** as the paper
+/// writes them rather than at `RATE_FLOOR`, the Gamma rate is per-rate, and
+/// there is no ordering guard. The denominators keep `DENOM_FLOOR`, since with
+/// flat priors and no data every term is zero and `0/0` is not an answer; the
+/// numerator is zero there too, so the floor returns zero rather than NaN.
+pub fn m_step_indel_conditioned(stats: &IndelStats, prior: &CondPrior) -> (f64, f64) {
+    let ins = (stats.b + prior.alpha_lam - 1.0).max(0.0)
+        / (stats.s + stats.t + prior.beta_lam).max(DENOM_FLOOR);
+    let del = (stats.d + prior.alpha_mu - 1.0).max(0.0)
+        / (stats.s + prior.beta_mu).max(DENOM_FLOOR);
+    (ins, del)
 }
 
 #[cfg(test)]

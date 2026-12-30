@@ -168,7 +168,10 @@ Outside `jax/`, three directories carry the `tkf` CLI and what it dispatches to:
     closed-form M-steps are
     there too** (`mstep.rs`): the kappa-quadratic on the rates and the Beta
     posterior on the fragment extension, pinned by two new suites,
-    `m_step_indel` (134) and `m_step_ext` (14), generated on 2026-12-29. The
+    `m_step_indel` (170) and `m_step_ext` (14), generated on 2026-12-29, plus
+    `m_step_cond` (339), added on 2026-12-30 for `eq:mstep-cond`. (This line
+    said 134 for `m_step_indel`, which it has not been; count from
+    `vectors/manifest.json`.) The
     rule against gradient ascent and line search applies here as everywhere.
     - **With no data and a flat prior the rate M-step returns
       `lambda == mu == 1e20`**, which is `kappa = 1`, the improper point. Both
@@ -176,20 +179,24 @@ Outside `jax/`, three directories carry the `tkf` CLI and what it dispatches to:
       hold `mu` above `lambda` does nothing because `1e20 + 1e-10` is `1e20`.
       The reference does the same and `degenerate-no-data` pins it; the Rust
       matches rather than repairs, deliberately.
-    - **`m_step_indel` reads frozen statistics, not recomputed ones.**
-      `MSTEP_STATS` in `generate.py` is a literal table, because `--check`
-      regenerates every suite and recomputing `B`, `D`, `S` would put
-      `jax.grad` back in the path: two JAX builds agree on `E[S]` to about
-      1e-9 absolute, which is poor relative agreement where `E[S]` is small,
-      and the M-step divides by it. That failed CI across builds by up to
-      1.3e-6 while the M-step itself was innocent, perturbing its inputs by
-      one ulp moving its output 3.8e-13 at worst over all 132 cases. The
-      stats suites pin counts to statistics and this one pins statistics to
-      parameters; no vector needs to pin both.
+    - **`m_step_indel` recomputes its statistics; `MSTEP_STATS` is gone.**
+      It was a frozen literal table until 2026-12-29, because `--check`
+      regenerates every suite and recomputing `B`, `D`, `S` would have put
+      `jax.grad` back in the path. That objection died with 669b8dc, which
+      moved the statistics onto the closed forms, so `tkf91_stats_from_counts`
+      is pure jnp and recomputing reintroduces no autodiff. Freezing had
+      already failed in its own terms: the table came from the autodiff route,
+      669b8dc changed how the same quantity is computed, and the two drifted by
+      up to 3.7e-4 relative with nothing able to notice, the suite reading the
+      table rather than the code. The live function is `_mstep_stats`, and the
+      cross-build fragility that motivated freezing is handled by
+      `CROSS_BUILD_FLOORS` on this suite's `B`, `D`, `S` inputs instead. **This
+      entry described the frozen table as current until 2026-12-30**; re-read
+      `generate.py` rather than trust a description of it.
     - **`jax_enable_x64` is turned on by `generate_all()`, not by importing
       the module.** A script that imports the reference directly and forgets
       it gets float32 gradients and no warning at all. The first version of
-      `MSTEP_STATS` was built that way and had `E_B` wrong in the fifth
+      the stats table was built that way and had `E_B` wrong in the fifth
       significant digit, 0.0002966451644897533 against 0.00029655958863746.
       The symptom is a plausible number, so assert the flag rather than
       assume it.
@@ -1061,6 +1068,52 @@ Rust-against-reference disagreement about thirtyfold and let
 `delete-then-insert` cases get a named 1e-9 exception instead (above). `Jet` survives for the
 equal-rate second derivatives alone, and `tkf91_stats_from_counts` builds one
 only inside that branch.
+
+### The two rate M-steps: joint and ancestor-length-conditioned
+
+There are two, and which one is right is a question about the model, not about
+numerics.
+
+- **`m_step_indel_quadratic` is the production fit.** It solves the
+  kappa-quadratic, clamps kappa below 1 and returns mu > lambda;
+  `models/compiled.py` asserts that of its output in four places, and
+  `types.py` documents it as "Returns (lambda, mu) with lambda < mu
+  guaranteed". Ian, 2026-12-30: "Fits should not return lambda>mu, that's why
+  we have that quadratic that we solve to get kappa." Nothing here changes.
+- **`m_step_indel_conditioned` is `eq:mstep-cond`** (added 2026-12-30),
+  `lambda = max(0, B + alpha_l - 1)/(S + T + beta_l)` and
+  `mu = max(0, D + alpha_m - 1)/(S + beta_m)`, the maximizer of the conditioned
+  Q-function. **It is deliberately unconstrained**, the paper having it
+  "unconstrained in lambda and delrate and permits lambda-hat > delrate-hat if
+  the data support it", and 136 of its 339 conformance cases do return
+  lambda > mu. **Nothing in the training path calls it**, and
+  `test_nothing_in_the_training_path_calls_it` fails if that changes, because a
+  trainer using it would trip those four assertions.
+
+Deleting `L log kappa + M log(1-kappa)` from the joint objective returns
+`B log lambda + D log mu`, so the conditioned M-step **is** the joint one at
+L = M = 0 wherever the joint's guard cannot bind, which is B < D; the two agree
+to 2.6e-16 over 84 settings and must differ over the 60 where it binds. That
+identity is the cheapest check on either one.
+
+The conditioned estimator was already in both implementations, inline, as the
+fallback under the joint M-step's degeneracy test, with a comment calling it
+"conditioned MLE (no geometric prior)". It differs from `eq:mstep-cond` in
+three ways and the third is the one that matters: it floors the numerators at
+1e-10 rather than 0, it folds beta_lambda and beta_mu into one shared
+`prior_beta`, and **it forces `del >= ins + 1e-10`**. So the piece that existed
+was precisely the piece that cannot express the regime it is needed for.
+
+**Which objects assume the stationary length distribution.** Measured at
+lambda=0.05, mu=0.03, t=1, the joint Pair HMMs carry negative entries into End:
+`tkf91_trans` -0.6507, `tkf92_trans` -0.6346, `mixfrag_trans` -0.6346,
+`mixfrag_singlet_trans` -0.6667, every row still summing to 1, so they are
+signed measures rather than distributions. `tkf91_trans_cond` has no kappa at
+all and stays non-negative. **Do not read those negative entries as a reason to
+refuse kappa > 1 in the statistics**: alpha, beta and gamma are each in [0,1]
+for kappa up to 100, so the conditioned process is a probability model, and
+what fails is the ancestor's own equilibrium. The joint Pair HMM refusing
+lambda > mu is a separate change, not yet made.
 
 ### NEVER revert to gradient ascent or line search M-steps
 

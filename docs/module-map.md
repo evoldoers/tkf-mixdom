@@ -13,9 +13,9 @@ meant to match one.
 |---|---|
 | Python modules | 141 |
 | Python test files | 148 |
-| Python test definitions | 1940 |
+| Python test definitions | 1947 |
 | Rust crates | 5 |
-| Rust test definitions | 190 |
+| Rust test definitions | 191 |
 
 ## The package
 
@@ -432,7 +432,7 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 
 ### `tests/level4_rigorous/`
 
-13 files, 157 test definitions.
+13 files, 164 test definitions.
 
 | File | Tests |
 |---|---|
@@ -441,7 +441,7 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 | `test_conformance_vectors.py` | 12 |
 | `test_constrained_vjp.py` | 3 |
 | `test_em_score_identity.py` | 5 |
-| `test_indel.py` | 16 |
+| `test_indel.py` | 23 |
 | `test_mixdom2_struct_count_autodiff.py` | 7 |
 | `test_subst_count_autodiff.py` | 7 |
 | `test_vjp.py` | 18 |
@@ -485,6 +485,6 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 | `tkf-align` | 75 | 9 |
 | `tkf-core` | 46 | 3 |
 | `tkf-gpu` | 11 | 2 |
-| `tkf-train` | 44 | 5 |
+| `tkf-train` | 45 | 5 |
 | `tkf-wasm` | 14 | 1 |
 

@@ -92,6 +92,8 @@ TOLERANCES = {
     # Closed form from f64 inputs: no iteration, nothing ill conditioned
     # left once the statistics are given, so these hold tightly.
     "m_step_indel": 1e-12,
+    # Two divisions of f64 inputs, so there is nothing to lose here.
+    "m_step_cond": 1e-13,
     "m_step_ext": 1e-12,
 }
 
@@ -1215,6 +1217,73 @@ def suite_m_step_indel():
     return cases
 
 
+# Gamma priors for the conditioned M-step. `eq:mstep-cond` subscripts the rate
+# per indel rate, where MSTEP_PRIORS carries one shared value; "split" is the
+# case that tells the two apart, and "gamma" reproduces the shared reading.
+MSTEP_COND_PRIORS = [
+    ("flat", 1.0, 1.0, 0.0, 0.0),
+    ("gamma", 2.0, 2.0, 10.0, 10.0),
+    ("split", 2.0, 3.0, 5.0, 20.0),
+    ("jeffreys", 0.5, 0.5, 0.0, 0.0),
+]
+
+
+def suite_m_step_cond():
+    """The ancestor-length-conditioned M-step on the two rates."""
+    from tkfmixdom.jax.core.bdi import m_step_indel_conditioned
+
+    cases = []
+    for rate_name, _lam, _mu, _t in RATE_CASES:
+        for count_name, _counts in COUNT_CASES:
+            B, D, S, _L, _M, T = _mstep_stats(rate_name, count_name, _lam, _mu,
+                                              _t, _counts)
+            for prior_name, a_lam, a_mu, b_lam, b_mu in MSTEP_COND_PRIORS:
+                ins, dele = m_step_indel_conditioned(
+                    B=B, D=D, S=S, T=T,
+                    prior_alpha_lam=a_lam, prior_alpha_mu=a_mu,
+                    prior_beta_lam=b_lam, prior_beta_mu=b_mu)
+                cases.append({
+                    "name": f"{rate_name}-{count_name}-{prior_name}",
+                    "inputs": {
+                        "B": B, "D": D, "S": S, "T": T,
+                        "prior_alpha_lam": a_lam,
+                        "prior_alpha_mu": a_mu,
+                        "prior_beta_lam": b_lam,
+                        "prior_beta_mu": b_mu,
+                    },
+                    "expected": {
+                        "ins_rate": float(ins),
+                        "del_rate": float(dele),
+                    },
+                    "notes": "",
+                })
+
+    # The three things this M-step does that the joint one cannot, each pinned
+    # by a case built to reach it rather than left to the cross product.
+    for name, kw, note in [
+        ("unordered-lambda-above-mu",
+         dict(B=20.0, D=2.0, S=10.0, T=1.0),
+         "lambda > mu, which eq:mstep-cond permits and the quadratic clamps"),
+        ("zero-numerator-jeffreys",
+         dict(B=0.2, D=5.0, S=3.0, T=1.0, prior_alpha_lam=0.5),
+         "a sub-unit shape drives the numerator negative; max(0, .) returns 0"),
+        ("degenerate-no-data",
+         dict(B=0.0, D=0.0, S=0.0, T=0.0),
+         "flat priors and no data, where the denominator floor stops 0/0"),
+    ]:
+        call = dict(prior_alpha_lam=1.0, prior_alpha_mu=1.0,
+                    prior_beta_lam=0.0, prior_beta_mu=0.0)
+        call.update(kw)
+        ins, dele = m_step_indel_conditioned(**call)
+        cases.append({
+            "name": name,
+            "inputs": {k: float(v) for k, v in call.items()},
+            "expected": {"ins_rate": float(ins), "del_rate": float(dele)},
+            "notes": note,
+        })
+    return cases
+
+
 def suite_m_step_ext():
     """The Beta posterior mean for the fragment-extension probability."""
     from tkfmixdom.jax.train.tkf92_svi_bw import m_step_ext
@@ -1260,6 +1329,7 @@ SUITES = {
     "consistency": suite_consistency,
     "gtr_subst": suite_gtr_subst,
     "m_step_indel": suite_m_step_indel,
+    "m_step_cond": suite_m_step_cond,
     "m_step_ext": suite_m_step_ext,
 }
 
@@ -1341,6 +1411,9 @@ CROSS_BUILD_FLOORS = {
     ("m_step_indel", "B"): 1e-8,
     ("m_step_indel", "D"): 1e-8,
     ("m_step_indel", "S"): 1e-8,
+    ("m_step_cond", "B"): 1e-8,
+    ("m_step_cond", "D"): 1e-8,
+    ("m_step_cond", "S"): 1e-8,
 }
 
 

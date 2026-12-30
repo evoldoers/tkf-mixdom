@@ -1794,6 +1794,78 @@ def m_step_indel_quadratic(B, D, S, L, M, T,
     return float(ins_new), float(del_new)
 
 
+def m_step_indel_conditioned(B, D, S, T,
+                             prior_alpha_lam=1.0, prior_alpha_mu=1.0,
+                             prior_beta_lam=0.0, prior_beta_mu=0.0):
+    """Closed-form ancestor-length-conditioned M-step, `eq:mstep-cond`.
+
+    `tex/joint-vs-conditional.tex` gives it as
+
+        λ̂ = max(0, E[B] + α_λ - 1) / (E[S] + T + β_λ)
+        μ̂ = max(0, E[D] + α_μ - 1) / (E[S] + β_μ)
+
+    which is the maximizer of the conditioned Q-function, a pure BDI
+    exponential family. It is the joint objective with the two ancestor-length
+    terms deleted: `L log κ + M log(1-κ)` expanded with κ = λ/μ turns
+    `eq:ell1`'s `(B+L) log λ + (D-L-M) log μ + M log(μ-λ)` back into
+    `B log λ + D log μ`, so this is the joint M-step at L = M = 0. That is the
+    cheapest way to check it, **but only where B < D**: past that the
+    conditioned estimator wants λ̂ > μ̂ and `m_step_indel_quadratic` clamps,
+    returning λ = μ where this returns the two separately. Over 96 (B, D, S, T)
+    settings the two agree to 0 where the guard cannot bind and differ in every
+    case where it can, which is the function's whole reason to exist.
+
+    **This is not the production fit and nothing in the training path calls
+    it.** `m_step_indel_quadratic` is, and it solves the κ-quadratic precisely
+    so that a fit returns μ > λ; `models/compiled.py` asserts that of its
+    output in four places. Ian, 2026-12-30: "Fits should not return lambda>mu,
+    that's why we have that quadratic that we solve to get kappa."
+
+    What this one is for is the regime the joint model cannot express. At κ > 1
+    the geometric(κ) prior on ancestor length is not normalizable, so P(x,y)
+    does not exist, while `P_cond(x,y | |x|)` is well-defined for every κ > 0
+    (`tex/irreversible.tex`). Hence **no μ > λ guard here**: the paper says
+    this M-step "is unconstrained in λ and μ and permits λ̂ > μ̂ if the data
+    support it", and adding the guard would reproduce exactly the defect that
+    the existing fallback below `m_step_indel_quadratic`'s degeneracy test has,
+    where the conditioned estimator is computed and then forced back into
+    μ > λ.
+
+    Three deliberate departures from that fallback, which is otherwise the same
+    arithmetic:
+
+    - the numerators are floored at **0**, as the paper writes them, not at
+      1e-10. The clamp engages only for a sub-unit Gamma shape (Jeffreys at
+      α = 1/2, Haldane at α → 0) together with few expected events, where the
+      conditioned objective `c log λ - λ(S+T+β)` with c < 0 is decreasing on
+      (0, ∞) and its supremum sits on the boundary. λ̂ = 0 is the honest answer
+      there, and it is degenerate rather than useful.
+    - the Gamma **rate** is per-rate, `β_λ` and `β_μ`, as `eq:mstep-cond`
+      subscripts them. `body-mixdom.tex` shares one `β_{λμ}` across both and
+      `IndelPrior` has a single `beta`, which is the special case
+      `β_λ = β_μ`; passing one value to both reproduces it.
+    - no ordering guard, as above.
+
+    The denominators keep a 1e-30 floor, which the paper does not discuss: with
+    flat priors and no data every term is zero, and 0/0 is not an answer. The
+    numerator is zero there too, so the floor returns 0 rather than NaN.
+
+    Args:
+        B, D, S: BDI sufficient statistics, from `tkf91_stats_from_counts`.
+        T: total BDI observation time, summed over pairs (Σ_p t_p). The
+            equation writes a single branch length; for one pair they agree.
+        prior_alpha_lam, prior_alpha_mu: Gamma shape parameters.
+        prior_beta_lam, prior_beta_mu: Gamma rate parameters, one per rate.
+
+    Returns:
+        (ins_rate, del_rate), either of which may be the larger.
+    """
+    ins_new = max(0.0, B + prior_alpha_lam - 1.0) / max(S + T + prior_beta_lam,
+                                                        1e-30)
+    del_new = max(0.0, D + prior_alpha_mu - 1.0) / max(S + prior_beta_mu, 1e-30)
+    return float(ins_new), float(del_new)
+
+
 # --- Invariant check utilities (Phase 4) ---
 
 def check_count_sanity(n_trans, label=""):
