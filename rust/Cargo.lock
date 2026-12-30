@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "tkf-align"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde_json",
  "tkf-core",
@@ -113,14 +113,14 @@ dependencies = [
 
 [[package]]
 name = "tkf-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "tkf-train"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde_json",
  "tkf-core",
@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "tkf-wasm"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde_json",
  "tkf-align",

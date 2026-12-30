@@ -25,10 +25,11 @@ authors:
 license: MIT
 repository-code: "https://github.com/evoldoers/tkf-mixdom"
 url: "https://github.com/evoldoers/tkf-mixdom"
-version: 0.1.1
+version: 0.1.2
 date-released: "2026-12-29"
-# The concept DOI, which always resolves to the newest release. The DOI of
-# v0.1.1 alone is 10.5281/zenodo.25762470.
+# The concept DOI, which always resolves to the newest release. Each release
+# also mints a version DOI of its own; cite the concept DOI unless you mean
+# one exact version.
 doi: 10.5281/zenodo.25728507
 keywords:
   - phylogenetics
