@@ -25,7 +25,7 @@ node tests/node.mjs
 | `tkf-align` | emissions, banded forward-backward, posteriors, Viterbi, MEA, consistency | all four decoders done and conformant; the memory policy is still unchecked |
 | `tkf-wasm` | the WebAssembly surface over the two above | done; emits a 153 KB module with generated TypeScript |
 | `tkf-train` | BDI sufficient statistics and the closed-form M-steps | done and conformant over 346 cases: the statistics, the kappa-quadratic on the rates, and the Beta posterior on the fragment extension |
-| `tkf-gpu` | `wgpu` backend, native and WebGPU from one shader set | not started |
+| `tkf-gpu` | batched forward-backward through `wgpu`, native and WebGPU from one shader | started: log-likelihoods, posteriors and expected transition counts, checked on Vulkan and, as a wasm module, on Dawn, the WebGPU in Chrome, though not yet in a browser. No decoders yet |
 | `tkf-cli` | the `tkf` command | not started |
 
 ### The M-steps are closed form, and stay that way
@@ -166,6 +166,59 @@ every expected transition count, the worst disagreement is **2.0e-14**
 against a tolerance of 1e-10. `the_dp_agrees_with_room_to_spare` measures
 that and fails if it ever comes within a factor of ten of the bound, so the
 tolerance is held to a measurement rather than to taste.
+
+### On a GPU the scale belongs to the state
+
+WGSL has no `f64`, so `tkf-gpu` works in `f32`, and there the scaling above
+loses the answer. Dividing a diagonal by its largest entry leaves the others to
+fit in what range remains, 87 nats. Put a 100-residue domain at the end of a
+500-residue sequence and the cells of the right alignment, ones with posteriors
+above 0.01, lie up to 89.5 nats below the largest entry of their diagonal. They
+would become zero, and the sweep would report some other alignment without
+complaint.
+
+So in `tkf-gpu` every state of every cell carries its own power of two. The
+section above says per-cell scaling does not work, and for a real-valued factor
+it does not: the predecessors of a cell would each need a different correction,
+and each correction would round. A power of two is exact whatever its size, so
+here the correction is a subtraction of integers. It also needs no maximum over
+the diagonal, which on a GPU would be a second pass per step.
+
+One exponent per cell is not enough, though it was the first version. The
+states of a cell can drift apart without limit when the machine is a mixture
+whose parts cannot reach each other. With a slow and a fast TKF92 side by side,
+and 100 conserved residues followed by 400 diverged ones, the slow part led by
+so much that the fast one, which wins in the end, had been rounded to zero: the
+log-likelihood came back 169 nats wrong. `a_state_may_fall_far_behind_and_win`
+pins that case.
+
+What remains is `f32` rounding. The worst disagreements, on the 42 reference
+cases and on pairs of up to 600 residues against `tkf-align`:
+
+| | reference cases | long pairs | allowed |
+|---|---|---|---|
+| log-likelihood | 7.3e-7 | 1.5e-5 | 1e-4 |
+| posterior | 3.6e-7 | 5.6e-6 | 2e-5 |
+| expected transition count | 7.7e-7 | 8.5e-4 | 2e-3 |
+
+It grows with length, and past a few thousand residues it exceeds what the
+tests allow: for 6000 residues against 1, the log-likelihood is off by 2.1e-4
+and a count of 6000 by 0.01; for 3 against 20000, a posterior by 3e-5 and a
+count of 20000 by 0.03.
+
+`cargo run --release -p tkf-gpu --example throughput` times it: 64 pairs of 300
+residues take 74 ms on an RTX 2080 Ti, posteriors read back included, against
+3.7 s for `tkf-align` on one core.
+
+The device tests skip themselves where there is no GPU. Set
+`TKF_GPU_REQUIRED=1` to make that a failure, as CI does.
+
+Make one `Gpu`, share it by reference, and drop it before the process exits.
+NVIDIA's driver (seen with 545.23) has three faults at teardown, and each needs
+something different: unloading it crashes the threads that used it, so the crate
+keeps one `wgpu::Instance` for the life of the process; dropping a device while
+another thread uses the driver can hang, so the tests take turns; and a device
+still alive at exit can crash it, so a `Gpu` does not belong in a `static`.
 
 ### Viterbi is max-plus, so it stays in logs
 

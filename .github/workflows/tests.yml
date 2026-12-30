@@ -86,7 +86,7 @@ jobs:
         timeout-minutes: 90
 
   rust:
-    name: rust (four crates, conformance, and a loadable wasm module)
+    name: rust (five crates, conformance, and a loadable wasm module)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -103,11 +103,18 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
+      # The runners have no GPU, so tkf-gpu's shader runs on Mesa's software
+      # Vulkan driver. Without a driver its device tests would skip themselves
+      # and pass, hence TKF_GPU_REQUIRED below.
+      - name: Software Vulkan driver
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
       # No Python and no JAX here on purpose. The conformance tests read
       # the committed JSON vectors, which is what makes the port checkable
       # without the reference's dependencies.
       - name: Tests, conformance vectors included
         run: cargo test --all
+        env:
+          TKF_GPU_REQUIRED: '1'
       # Compiles for the browser's target. On its own this proves only that
       # the code holds no assumption the wasm32 target breaks: tkf-core and
       # tkf-align declare no `[lib] crate-type`, so for them this emits rlib

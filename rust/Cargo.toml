@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["tkf-core", "tkf-align",
-    "tkf-train", "tkf-wasm"]
+    "tkf-train", "tkf-wasm", "tkf-gpu"]
 
 [workspace.package]
 version = "0.1.2"

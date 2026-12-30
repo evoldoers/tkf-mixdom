@@ -1,0 +1,22 @@
+[package]
+name = "tkf-gpu"
+description = "Batched pair-HMM forward-backward on a GPU: wgpu, native and WebGPU from one shader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+# wgpu is confined to this crate, as wasm-bindgen is to tkf-wasm, so the other
+# libraries stay dependency-free. Its GL backend is left out: compute there is
+# partial, and a fallback that is only sometimes right is worse than none.
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+futures-channel = { version = "0.3", default-features = false, features = ["std"] }
+tkf-align = { path = "../tkf-align" }
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "vulkan", "metal", "dx12", "webgpu"] }
+
+[dev-dependencies]
+pollster = "1"
+serde_json = "1"
+tkf-core = { path = "../tkf-core" }
