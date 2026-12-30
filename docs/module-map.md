@@ -15,7 +15,7 @@ meant to match one.
 | Python test files | 140 |
 | Python test definitions | 1858 |
 | Rust crates | 4 |
-| Rust test definitions | 165 |
+| Rust test definitions | 171 |
 
 ## The package
 
@@ -474,6 +474,6 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 |---|---|---|
 | `tkf-align` | 75 | 9 |
 | `tkf-core` | 45 | 3 |
-| `tkf-train` | 31 | 4 |
+| `tkf-train` | 37 | 5 |
 | `tkf-wasm` | 14 | 1 |
 

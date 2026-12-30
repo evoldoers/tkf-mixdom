@@ -536,14 +536,120 @@ By L'H\^opital ($g' = 1$):
 \end{equation}
 where all derivatives are evaluated at $\insrate = \delrate$.
 
-The first and second derivatives of $\log P$ that appear
-in~\eqref{eq:ES-limit} can be expressed in terms of the
-transition count groups and the L'H\^opital-limited score
-derivatives from Section~\ref{sec:score-limits},
-together with their first-order corrections in $\varepsilon$.
-Specifically, the second derivatives of $\log P$ require
-the $O(\varepsilon)$ terms in the Laurent expansions
-\eqref{eq:singular-A}--\eqref{eq:singular-D}.
+The first derivatives of $\log P$ in~\eqref{eq:ES-limit} are the
+L'H\^opital-limited score derivatives of
+Section~\ref{sec:score-limits}, weighted by the transition count
+groups. The second derivatives are given below.
+
+\subsection{Second derivatives at equal rates}
+\label{sec:second-derivatives}
+
+Only $\partial^2_{\insrate\delrate}\log P$ and
+$\partial^2_{\insrate^2}\log P$ appear in~\eqref{eq:ES-limit}, so no
+derivative purely in $\delrate$ is needed. Both are weighted sums of
+the corresponding derivatives of $\log\xi$ over the six groups
+$\xi \in \{\alpha, 1{-}\alpha, \beta, 1{-}\beta, \gamma,
+1{-}\gamma\}$.
+
+Two of the six contribute nothing. $\log\alpha = -\delrate\evoltime$
+is independent of $\insrate$, and so is
+$\log(1{-}\alpha)$, so all four of their second derivatives vanish.
+
+For the rest, write $u = \varepsilon\evoltime$ and
+\begin{equation}
+r(u) = \frac{e^u - 1}{u},
+\qquad
+h(u) = \frac{e^u - 1 - u}{u^2}
+\label{eq:ratio-helpers}
+\end{equation}
+both analytic at $u = 0$, where $r = 1$, $r' = 1/2$, $h = 1/2$ and
+$h' = 1/6$. Over a common denominator the $1/\varepsilon$ poles
+of~\eqref{eq:dlogbeta-dl} and~\eqref{eq:dlogbeta-dm} cancel
+identically, since $\eta - \alpha = \alpha u r$ and
+$\delrate\eta - \insrate\alpha = \alpha\varepsilon(1 + s r)$, leaving
+\begin{equation}
+\frac{\partial\log\beta}{\partial\insrate}
+  = \frac{1}{\insrate} + \evoltime\,g,
+\qquad
+\frac{\partial\log(1{-}\gamma)}{\partial\insrate}
+  = \evoltime\,g,
+\qquad
+g = \frac{h - r}{r(1 + s r)}
+\label{eq:beta-regular}
+\end{equation}
+regular at $\varepsilon = 0$ and agreeing there with the limits of
+Section~\ref{sec:score-limits}. Differentiating $g$ through
+$\partial u/\partial\insrate = -\evoltime$ and
+$\partial u/\partial\delrate = \evoltime$, and evaluating at $u = 0$
+with $N = h - r$ and $D = r(1 + s r)$, gives
+$N = -1/2$, $N' = -1/3$, $D = 1 + s$, $D' = (1 + 2s)/2$ and
+$N'D - ND' = (2s - 1)/12$, hence
+\begin{align}
+K_{\insrate\insrate}
+  &\equiv \evoltime\frac{\partial g}{\partial\insrate}
+   = -\frac{\evoltime^2(2s - 1)}{12(1 + s)^2}
+\label{eq:K-ll}
+\\
+K_{\insrate\delrate}
+  &\equiv \evoltime\frac{\partial g}{\partial\delrate}
+   = \frac{\evoltime^2(2s + 5)}{12(1 + s)^2}
+\label{eq:K-lm}
+\end{align}
+The second of these carries an extra term because $D$ depends on
+$\delrate$ explicitly as well as through $u$, contributing
+$-N r^2 = 1/2$ to the bracket. From~\eqref{eq:beta-regular},
+\begin{equation}
+\frac{\partial^2\log\beta}{\partial\insrate^2}
+  = -\frac{1}{\insrate^2} + K_{\insrate\insrate},
+\qquad
+\frac{\partial^2\log\beta}{\partial\insrate\partial\delrate}
+  = K_{\insrate\delrate}
+\label{eq:d2logbeta}
+\end{equation}
+and the same pair for $\log(1{-}\gamma)$ without the
+$-1/\insrate^2$:
+\begin{equation}
+\frac{\partial^2\log(1{-}\gamma)}{\partial\insrate^2}
+  = K_{\insrate\insrate},
+\qquad
+\frac{\partial^2\log(1{-}\gamma)}{\partial\insrate\partial\delrate}
+  = K_{\insrate\delrate}
+\label{eq:d2log1mgamma}
+\end{equation}
+
+The two complementary groups follow by the chain rule, with no
+further limits. For any $x$ with
+$X_i = \partial\log x/\partial\theta_i$,
+\begin{equation}
+\frac{\partial^2\log(1 - x)}{\partial\theta_i\partial\theta_j}
+= -\frac{x}{1 - x}
+  \left(
+    \frac{\partial^2 \log x}{\partial\theta_i\partial\theta_j}
+    + \frac{X_i X_j}{1 - x}
+  \right)
+\label{eq:complement-second}
+\end{equation}
+which gives $\log(1{-}\beta)$ from~\eqref{eq:d2logbeta} and, applied
+in the other direction, $\log\gamma$
+from~\eqref{eq:d2log1mgamma}. The values needed are those at
+$\insrate = \delrate$,
+\begin{equation}
+\beta = \frac{s}{1 + s},
+\qquad
+\gamma = 1 - \frac{s}{(1 + s)\Phi},
+\qquad
+\Phi = 1 - \alpha
+\label{eq:beta-gamma-equal}
+\end{equation}
+the second following from $\gamma = 1 - \delrate\beta/(\insrate\Phi)$
+at $\insrate = \delrate$.
+
+Each of the eight expressions was checked against the textbook
+definitions of $\beta$ and $\gamma$ differentiated numerically at
+$\insrate = \delrate(1 - \epsilon)$ in 120-digit arithmetic: the
+discrepancy falls linearly in $\epsilon$ for every group at every
+setting tried, which is the signature of a correct limit rather than
+a correct value at one point.
 
 \paragraph{Alternative: direct gradient on $\delrate$.}
 At equal rates, the BDI has a single parameter $\delrate$.

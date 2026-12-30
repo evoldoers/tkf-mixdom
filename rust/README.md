@@ -54,17 +54,29 @@ reaching it takes no data whatsoever.
 
 The statistics `tkf-train` produces are score functions: `E[S]` is a quotient
 of `dlogP/dlambda` and `dlogP/dmu`, and at `lambda == mu` that quotient is 0/0
-and its limit needs `d2logP/dlambda2` and `d2logP/dlambda dmu` as well. The JAX
-reference takes all four by autodiff. Rust has none, and differentiating beta
-and gamma by hand through the `expm1` reparameterization, twice, is the kind of
+and its limit needs `d2logP/dlambda2` and `d2logP/dlambda dmu` as well.
+
+The first two come from `tkf-train::scores`, which evaluates the closed-form
+derivative table directly. That is the whole point of the port. The reference's
+claim is that these statistics have closed forms as functions of the transition
+counts, and a language without autodiff is where the claim has to pay off; the
+reference evaluates the same expressions, so the two agree without either
+having to differentiate anything. No branch on `lambda == mu` appears there and
+none is needed: over a common denominator the `1/eps` poles cancel
+symbolically, and `r = expm1(u)/u` and `h = (e^u - 1 - u)/u^2` take their
+values 1 and 1/2 at `u = 0`.
+
+The second derivatives are what `tkf-train::jet` is still for. A `Jet` holds a
+value and its first and second partials in the two rates, every operation
+propagates them by the chain and product rules, and beta and gamma are written
+once over that type, so the numbers come out of the same expressions without a
+second derivation to keep in step with the first. Differentiating beta and
+gamma by hand through the `expm1` reparameterization, twice, is the kind of
 algebra that is wrong in one term and passes most of the suite anyway: a wrong
 second derivative moves only the 54 equal-rate cases.
-
-So `tkf-train::jet` carries the derivatives instead. A `Jet` holds a value and
-its first and second partials in the two rates, every operation propagates them
-by the chain and product rules, and beta and gamma are written once over that
-type. The four numbers come out of the same expressions the reference
-differentiates, with no second derivation to keep in step with the first.
+`tex/lhopital-limits.tex` `sec:second-derivatives` carries those closed forms,
+verified but not yet ported, so `Jet` is reached only inside the equal-rate
+branch of `tkf91_stats_from_counts`.
 
 Two details there are not stylistic, and both were measured against 60-digit
 decimal arithmetic rather than argued:

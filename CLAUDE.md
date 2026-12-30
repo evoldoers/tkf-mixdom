@@ -150,16 +150,22 @@ Outside `jax/`, three directories carry the `tkf` CLI and what it dispatches to:
     fragment-extension counts `F`/`E` from raw TKF92 chi counts, conformant
     over the `tkf91_stats` (66) and `tkf92_stats` (132) suites, which existed
     as vectors from the start and which no Rust test had read until now. The
-    M-steps themselves are not started. **There is no autodiff in Rust**, so `jet.rs`
+    M-steps themselves are not started. **There is no autodiff in Rust**, so
+    `scores.rs` evaluates the closed-form derivative table directly, as the
+    reference now does, and that is the route the statistics take. `jet.rs`
     carries value and first and second partials in the two rates through the
-    same expressions the reference differentiates. **It exists only because the
-    reference differentiates rather than evaluating the closed forms, and it
-    should be deleted once the reference stops** (see the rule against autodiff
-    in the BDI statistics). An earlier version of this entry said "Do not
-    replace it with hand-derived formulas"; the hand-derived formulas are the
-    paper's whole point, and that instruction was wrong. While `Jet` stands, its
-    second derivatives are read only at `lambda == mu`, so a wrong term there
-    moves 54 cases and nothing else. **The closed-form M-steps are
+    same expressions, and **has been reduced to the equal-rate limit alone**,
+    where `E[S]` needs second derivatives of log P that `scores.rs` does not
+    carry; `tkf91_stats_from_counts` builds a `Jet` only inside that branch.
+    It existed because the reference differentiated rather than evaluating the
+    closed forms, and most of that reason is gone (see the rule against
+    autodiff in the BDI statistics); `tex/lhopital-limits.tex`
+    `sec:second-derivatives` now carries the closed forms that would retire the
+    rest. An earlier version of this entry said "Do not replace it with
+    hand-derived formulas"; the hand-derived formulas are the paper's whole
+    point, and that instruction was wrong. While `Jet` stands, its second
+    derivatives are read only at `lambda == mu`, so a wrong term there moves 54
+    cases and nothing else. **The closed-form M-steps are
     there too** (`mstep.rs`): the kappa-quadratic on the rates and the Beta
     posterior on the fragment extension, pinned by two new suites,
     `m_step_indel` (134) and `m_step_ext` (14), generated on 2026-12-29. The
@@ -609,7 +615,7 @@ ask rather than substituting autodiff.
 
 Audited 2026-12-29. The forward-backward E-steps are clean: of 52 E-step
 functions, none computes statistics by autodiff. The indel M-steps are clean
-closed forms. The problem is confined to the conversion of transition counts
+closed forms. The problem was confined to the conversion of transition counts
 into BDI statistics, where **all four routes in `bdi.py` used `jax.grad`**:
 `_wfst_scores_smooth`, `_bdi_general_core`, `_bdi_limit_core` and
 `_es_limit_analytic`. The last is misnamed: it cites `eq:ES-formula`'s limit and
@@ -619,6 +625,37 @@ then takes it with a nested `jax.grad` rather than with the closed form in
 sites. The closed-form route (`_es_numerator`, `_wfst_scores_general`) was the
 DEAD code, which is how `_score_derivatives_general` kept 1/eps poles and a
 gated L'Hopital switch until they were removed on 2026-12-29.
+
+**Both general routes now take the closed forms** (2026-12-29).
+`tkf91_stats_from_counts` and the vmapped `_bdi_general_core` both call
+`_wfst_scores`, and `score_derivatives` is pure jnp so the batch path still
+vmaps. The two routes agreed to 3e-15 before the switch, and the closed form
+is about 38x cheaper per scalar call, since it traces nothing. **What remains
+on `jax.grad` is the equal-rate limit alone**: `_es_limit_analytic` and
+`_bdi_limit_core`, which need the second derivatives of log P.
+`ES_LHOPITAL_THRESHOLD` is 1e-10, so that branch is reached only within
+|1-kappa| < 1e-10. `tex/lhopital-limits.tex` now carries the closed forms that
+would retire it, under `sec:second-derivatives`.
+
+**The statistics vectors were re-baselined on the closed forms**, which moved
+`tkf91_stats` and `tkf92_stats` and no other suite. Measured against 60-digit
+truth over the 144 non-equal-rate comparisons, the closed form is better in
+121, worse in 21 and tied in 2. The wins are large and in the realistic
+regimes: `slow-delete-only` E[S] from 2.27e-10 to 2.78e-14, `pfam-tkf92-
+insert-only` from 8.04e-11 to 2.76e-13. **Every case where autodiff wins is a
+`near-equal-*` one** at |1-kappa| = 2e-5, where the exposure identity's own
+cancellation is the limit and neither route is reliable; there the worst E[S]
+goes the other way, 3.02e-10 to 3.40e-10. Do not read the worst-case figure as
+a regression in the method: it is the identity's floor, already recorded below
+as the reason those cases sit under a tolerance tighter than the numbers
+themselves.
+
+**`tkf-train` now evaluates the same closed forms** (`rust/tkf-train/src/scores.rs`),
+so the port no longer reproduces differentiation. That cut the worst
+Rust-against-reference disagreement about thirtyfold and let
+`NEAR_EQUAL_ES_TOL` fall from 3e-9 to 5e-10. `Jet` survives for the
+equal-rate second derivatives alone, and `tkf91_stats_from_counts` builds one
+only inside that branch.
 
 ### NEVER revert to gradient ascent or line search M-steps
 

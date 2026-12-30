@@ -343,11 +343,11 @@ def _score_derivatives_general(ins_rate, del_rate, t):
     # 1.0e-3 to 4.7e-7, t = 0.1 from 8.4e-10 to 1.4e-11, and t = 1 from 2.2e-12
     # to 1.7e-13; the two forms agree only from t ≈ 1e3 upward.
     #
-    # `_logP_wfst_smooth` still forms the same quantity by subtraction, and
-    # that is the route the production statistics take, so none of this reaches
-    # them yet. `_score_derivatives_limit` does too, and stays that way on
-    # purpose: one test reads it as an independent transcription of the
-    # published equal-rate table, which sharing this rearrangement would spoil.
+    # `_logP_wfst_smooth` still forms the same quantity by subtraction, which
+    # now matters only at λ=μ, the sole place it is still read.
+    # `_score_derivatives_limit` does too, and stays that way on purpose: one
+    # test reads it as an independent transcription of the published equal-rate
+    # table, which sharing this rearrangement would spoil.
     Phi = -jnp.expm1(-del_rate * t)
     Phi_safe = jnp.maximum(Phi, 1e-30)
 
@@ -576,9 +576,13 @@ def _wfst_scores(groups, ins_rate, del_rate, t):
     summing only over the 6 WFST groups (α, 1-α, β, 1-β, γ, 1-γ).
 
     `score_derivatives` no longer gates on EQUAL_RATE_THRESHOLD, so this and
-    `_wfst_scores_general` now compute the same thing. Both are kept: the
-    tests reach for them by name, and the production statistics path uses
-    neither, taking its scores by autodiff through `_wfst_scores_smooth`.
+    `_wfst_scores_general` now compute the same thing. Both are kept because
+    the tests reach for them by name.
+
+    This is the production route, for `tkf91_stats_from_counts` and for the
+    vmapped `_bdi_general_core` alike. It took its scores by autodiff through
+    `_wfst_scores_smooth` until 2026-12-29; the reason it no longer does is in
+    CLAUDE.md, under the rule against autodiff in the BDI statistics.
     """
     derivs = score_derivatives(ins_rate, del_rate, t)
     lam_score = 0.0
@@ -691,11 +695,22 @@ def tkf91_stats_from_counts(n_trans, ins_rate, del_rate, t, T=None):
 
     groups = transition_count_groups(n_trans)
 
-    # Compute scores using smooth (differentiable) β/γ formulas.
-    # This avoids the singularities in the analytic score derivative formulas
-    # when λ ≈ μ, and gives identical results to the analytic formulas
-    # when λ ≠ μ (same mathematical expressions, just evaluated smoothly).
-    lam_score, mu_score = _wfst_scores_smooth(groups, ins_rate, del_rate, t)
+    # The scores come from the closed-form derivative tables, which is the
+    # paper's claim and so what the code has to demonstrate. `jax.grad` on
+    # `_logP_wfst_smooth` gives the same numbers and stood here for most of a
+    # year; the reason it no longer does is in CLAUDE.md, under the rule
+    # against autodiff in the BDI statistics.
+    #
+    # The justification it used to carry, that the analytic formulas were
+    # singular near λ=μ, expired when `score_derivatives` lost its gated limit
+    # on 2026-12-29: the β pair is now regular at ε=0 and the two routes agree
+    # to 1e-16 away from it. Autodiff is also not the safer of the two here.
+    # `_logP_wfst_smooth` reaches its logs through `log(maximum(x, 1e-30))`,
+    # and a clamped argument differentiates to exactly zero, so above
+    # μt = 69.0776 it silently drops the α group: at λ=0.9, μ=1, t=100 that
+    # returns ∂log α/∂μ as 0 where the closed form gives -t, and the public
+    # statistics come back negative. The closed form needs no clamp there.
+    lam_score, mu_score = _wfst_scores(groups, ins_rate, del_rate, t)
 
     # Conservation law: E[B] - E[D] = (I column sum) - (D column sum)
     # (eq:conservation-tkf)
@@ -843,10 +858,14 @@ def tkf92_stats_from_counts(n_trans, ins_rate, del_rate, t, ext, T=None):
 # ============================================================
 #
 # `bdi_stats_from_counts` is called once per pair (and per domain) inside
-# `exact_suffstats_per_pair_batch`. Each call traces `jax.grad` twice on a
-# fresh closure that captures `(t, n_alpha, ..., n_1mgamma)` — for B=2000
-# pairs and 1+K domain-level calls this becomes the dominant per-iteration
-# Python+JAX-dispatch overhead (≈ 540 sec/iter at d3f1).
+# `exact_suffstats_per_pair_batch`. The per-call cost that motivated batching
+# was two `jax.grad` traces on a fresh closure capturing
+# `(t, n_alpha, ..., n_1mgamma)`: for B=2000 pairs and 1+K domain-level calls
+# that was the dominant per-iteration Python and JAX dispatch overhead,
+# ≈ 540 sec/iter at d3f1. The general path now evaluates the closed-form
+# derivative table instead and traces nothing, so that particular cost is
+# gone; the batching stays, since the per-call dispatch it removes is
+# independent of how the scores are obtained.
 #
 # The batched version vmaps the entire computation over a (B,) leading axis
 # on `(n_trans, t, T)` while sharing the scalar `(ins_rate, del_rate)`. The
@@ -876,18 +895,15 @@ def _bdi_general_core(n_trans, ins_rate, del_rate, t, T_total):
     n_lg = n_trans[D, I]
     n_l1mg = n_trans[D, M] + n_trans[D, D] + n_trans[D, E]
 
-    # _wfst_scores_smooth: λ·∂logP/∂λ and μ·∂logP/∂μ via autodiff on the
-    # smooth β/γ formulas (numerically stable at all (λ, μ)).
-    dlogP_dlam = jax.grad(
-        lambda l: _logP_wfst_smooth(
-            l, del_rate, t, n_la, n_l1ma, n_lb, n_l1mb, n_lg, n_l1mg)
-    )(ins_rate)
-    dlogP_dmu = jax.grad(
-        lambda m: _logP_wfst_smooth(
-            ins_rate, m, t, n_la, n_l1ma, n_lb, n_l1mb, n_lg, n_l1mg)
-    )(del_rate)
-    lam_score = ins_rate * dlogP_dlam
-    mu_score = del_rate * dlogP_dmu
+    # λ·∂logP/∂λ and μ·∂logP/∂μ from the closed-form derivative tables, as in
+    # the scalar `tkf91_stats_from_counts`; the reasoning is there. Nothing in
+    # `score_derivatives` falls outside jnp, so this stays vmappable, which is
+    # the one property this function exists to have.
+    lam_score, mu_score = _wfst_scores(
+        {'log_alpha': n_la, 'log_1malpha': n_l1ma,
+         'log_beta': n_lb, 'log_1mbeta': n_l1mb,
+         'log_gamma': n_lg, 'log_1mgamma': n_l1mg},
+        ins_rate, del_rate, t)
 
     # Conservation law
     cons = jnp.sum(n_trans[:, I]) - jnp.sum(n_trans[:, D])

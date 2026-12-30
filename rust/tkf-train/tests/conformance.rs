@@ -82,11 +82,20 @@ fn f(v: &Value, key: &str) -> f64 {
 /// quotient rule as `(a' - (a/b) b') / b`; before those, the same sum was
 /// 3.1e-9.
 ///
-/// 3e-9 is thirty times the worst measured disagreement and far below any
-/// change that would mean something: `E[S]` is an expected residue count, and
-/// a real error moves it by order one. The project sets `CROSS_BUILD_FLOOR`
-/// at 1e-8 for this same quantity and the same reason.
-const NEAR_EQUAL_ES_TOL: f64 = 3e-9;
+/// The figures above date from when both sides obtained their scores by
+/// differentiating: the reference with `jax.grad`, this crate by carrying
+/// derivatives through `Jet`. Both now evaluate the closed-form derivative
+/// table instead, and the disagreement fell about thirtyfold, from 3.1e-9
+/// summed to a worst single case of 1.06e-10. It did not reach zero, and will
+/// not: the exposure identity subtracts two nearly equal quantities, so the
+/// surviving gap is the two implementations ordering the same f64 operations
+/// differently, not either one being wrong.
+///
+/// 5e-10 is about five times that worst case and far below any change that
+/// would mean something: `E[S]` is an expected residue count, and a real error
+/// moves it by order one. The project sets `CROSS_BUILD_FLOOR` at 1e-8 for
+/// this same quantity and the same reason.
+const NEAR_EQUAL_ES_TOL: f64 = 5e-10;
 
 /// Is this case close to the equal-rate point without being at it?
 ///

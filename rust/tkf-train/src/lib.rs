@@ -55,6 +55,7 @@
 
 pub mod jet;
 pub mod mstep;
+pub mod scores;
 
 pub use mstep::{m_step_ext, m_step_indel, ExtPrior, IndelPrior, IndelStats};
 
@@ -161,6 +162,33 @@ pub struct Groups {
     pub log_kappa: f64,
     /// Count multiplying `log(1 - kappa)`: expected terminations, `M`.
     pub log_1mkappa: f64,
+}
+
+impl Groups {
+    /// `sum_g n_g d log xi_g / d lambda` over the six WFST groups.
+    ///
+    /// `kappa` and `1-kappa` are left out on purpose: they carry the geometric
+    /// prior on the ancestor length, which the exposure identity accounts for
+    /// through `L` and `M` rather than through the score. Including them here
+    /// would double-count that prior.
+    pub fn weighted_dl(&self, d: &scores::ScoreDerivs) -> f64 {
+        self.log_alpha * d.log_alpha.dl
+            + self.log_1malpha * d.log_1malpha.dl
+            + self.log_beta * d.log_beta.dl
+            + self.log_1mbeta * d.log_1mbeta.dl
+            + self.log_gamma * d.log_gamma.dl
+            + self.log_1mgamma * d.log_1mgamma.dl
+    }
+
+    /// `sum_g n_g d log xi_g / d mu` over the same six groups.
+    pub fn weighted_dm(&self, d: &scores::ScoreDerivs) -> f64 {
+        self.log_alpha * d.log_alpha.dm
+            + self.log_1malpha * d.log_1malpha.dm
+            + self.log_beta * d.log_beta.dm
+            + self.log_1mbeta * d.log_1mbeta.dm
+            + self.log_gamma * d.log_gamma.dm
+            + self.log_1mgamma * d.log_1mgamma.dm
+    }
 }
 
 /// Collect a count matrix into the six groups.
@@ -324,11 +352,15 @@ pub fn tkf91_stats_from_counts(
 
     let groups = transition_count_groups(n_trans);
 
-    // One Jet evaluation gives both scores and, at the equal-rate point, the
-    // two second derivatives as well.
-    let lp = log_p_wfst(Jet::var_lambda(ins_rate), Jet::var_mu(del_rate), t, &groups);
-    let lam_score = ins_rate * lp.dl;
-    let mu_score = del_rate * lp.dm;
+    // The scores come from the closed-form derivative table in `scores`, which
+    // is the whole point of the port: the reference's claim is that these
+    // statistics have closed forms as functions of the transition counts, and a
+    // language without autodiff is where that claim has to pay off. `Jet` is
+    // still reached below, at the equal-rate point alone, because the limit
+    // there needs second derivatives that `scores` does not yet carry.
+    let d = scores::score_derivatives(ins_rate, del_rate, t);
+    let lam_score = ins_rate * groups.weighted_dl(&d);
+    let mu_score = del_rate * groups.weighted_dm(&d);
 
     // The conservation law: E[B] - E[D] is the I column total less the D
     // column total, which is fixed by the alignment and needs no derivative.
@@ -340,6 +372,10 @@ pub fn tkf91_stats_from_counts(
         (cons + mu_score - lam_score - ins_rate * t_total) / (ins_rate - del_rate)
     } else {
         // The limit of the same quotient, by differentiating its numerator.
+        // This is the one place second derivatives are read, and so the only
+        // reason `Jet` still exists; `tex/lhopital-limits.tex` carries the
+        // closed forms that would retire it.
+        let lp = log_p_wfst(Jet::var_lambda(ins_rate), Jet::var_mu(del_rate), t, &groups);
         del_rate * lp.dlm - lp.dl - del_rate * lp.dll - t_total
     };
 
