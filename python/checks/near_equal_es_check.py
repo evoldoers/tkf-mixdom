@@ -18,20 +18,36 @@ the white paper, and `beta` is formed as the textbook quotient rather than the
 `expm1` rearrangement the f64 code needs, so the two share no algebra beyond
 the definitions.
 
-The finding, as of 2026-12-29, and it is wider than the equal-rate story
-suggests: the committed `E[S]` vectors are off by up to 3.0e-10 against
-60-digit arithmetic, and the error is **not** confined to small `|1 - kappa|`.
-`slow-delete-only` sits at `|1 - kappa| = 0.5` and is off by 2.3e-10. Sorting
-the cases by error puts delete-heavy ones near the top whatever their rates,
-which points at `gamma = 1 - mu beta / (lambda (1 - alpha))`: it is a
-difference of two nearly equal quantities, so a delete-dominated count vector
-weights the worst-conditioned factor in the likelihood most heavily.
+The finding, as of 2026-12-30: the committed `E[S]` vectors are off by up to
+**5.4e-10** against 60-digit arithmetic on the approach to equal rates, and by
+**5.2e-13** away from it. The error is confined to that approach. The worst
+case is `just-inside-limit-insert-only` at `|1 - kappa| = 1e-7`, and the ten
+worst are all at `1e-7` or `2e-5`.
 
-The suite declares a tolerance of 1e-10, which several cases are therefore
-tighter than the numbers they compare against. That is a statement about the
-identity, not about any implementation of it: `rust/tkf-train` agrees with the
-vectors to 1e-10 on all but the near-equal cases precisely because it inherits
-the same cancellation. It is why the project's `CROSS_BUILD_FLOOR` is 1e-8.
+An earlier version of this docstring said 3.0e-10 and that the error was **not**
+confined to small `|1 - kappa|`, citing `slow-delete-only` at `|1 - kappa| =
+0.5` as off by 2.3e-10, and concluded that delete-heavy cases head the list
+whatever their rates. That was measured before the closed-form score
+derivatives went in and no longer holds: the 49 cases away from equal rates now
+sit at 5.202e-13 worst. It also blamed
+`gamma = 1 - mu beta / (lambda (1 - alpha))`, which is not the form the code
+uses. **Re-run this script before quoting either figure; it has been wrong
+twice.**
+
+The suite declares a tolerance of 1e-10, which the near-equal cases are
+therefore tighter than the numbers they compare against. That is a statement
+about the identity, not about any implementation of it: `rust/tkf-train`
+inherits the same cancellation, which is why `NEAR_EQUAL_ES_TOL` exists there
+and why `CROSS_BUILD_FLOORS` names `E_S` in both stats suites. (`--check`'s
+floor is per (suite, field) since 2026-12-29; it was a blanket 1e-8, and that
+was a defect, so do not cite the single figure this paragraph used to give.)
+
+The `delete-then-insert` cases added on 2026-12-30 are the first in the suite
+to weight the gamma groups, every other count matrix multiplying them by zero.
+This script was the independent confirmation that their vectors are sound:
+`near-equal-delete-then-insert` sits 1.820e-10 from 60-digit truth and
+`just-inside-limit-delete-then-insert` 9.458e-11, both computed here from
+textbook formulas that share no algebra with the code.
 
 Run it with:
 
