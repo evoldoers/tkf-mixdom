@@ -220,6 +220,28 @@ def _corpus_rule(precompiled_source):
     return rule
 
 
+def _keep_estimating_subst(args, saved_config, params):
+    """On resuming: a fit that was estimating per-domain substitution matrices goes on
+    estimating them, whether or not --estimate-subst is given again.
+
+    They used to stay exactly as the checkpoint had them, with nothing in the log,
+    while the indel parameters went on moving. A fit continued by a second command
+    therefore fitted less than the same fit run in one.
+    """
+    if getattr(args, 'estimate_subst', False):
+        return
+    if 'estimate_subst' not in saved_config:
+        # Written before the setting was recorded. Every cold start seeds the
+        # matrices, so their presence does not say whether they were estimated.
+        if 'dom_Qs' in params:
+            _log("  This checkpoint does not say whether its per-domain substitution "
+                 "matrices were estimated: --estimate-subst decides, as before")
+        return
+    if saved_config['estimate_subst']:
+        _log("  This fit estimates its per-domain substitution matrices: going on with that")
+        args.estimate_subst = True
+
+
 def _require_same_rule(saved_config, config, way_out):
     """Stop, rather than add to a checkpoint what was read under another rule."""
     if saved_config.get('residue_rule') != config['residue_rule']:
@@ -3364,6 +3386,7 @@ def train(args):
         if saved_config.get('n_dom') != n_dom or saved_config.get('n_frag') != n_frag:
             _log(f"ERROR: checkpoint n_dom/n_frag mismatch. Use --fresh.")
             sys.exit(1)
+        _keep_estimating_subst(args, saved_config, params)
         suff_stats = _resumed_suff_stats(suff_stats, N, n_dom)
         if getattr(args, 'rebuild_manifest', False):
             _log("  --rebuild-manifest: discarding cached manifest and budget files")
@@ -3434,6 +3457,8 @@ def train(args):
         step_file_idx = 0
         em_iter = 0
         log_probs = []
+
+    config['estimate_subst'] = bool(getattr(args, 'estimate_subst', False))
 
     # ---- Build pair manifest ----
     # Skip manifest entirely when using precompiled pairs.
@@ -5360,6 +5385,7 @@ def train_svi_bw(args):
         if saved_config.get('n_dom') != n_dom or saved_config.get('n_frag') != n_frag:
             _log(f"ERROR: checkpoint n_dom/n_frag mismatch. Use --fresh.")
             sys.exit(1)
+        _keep_estimating_subst(args, saved_config, params)
         _require_same_rule(saved_config, config,
                            "Its running statistics hold the earlier pairs. Give "
                            "another --checkpoint, or --fresh to replace this one.")
@@ -5413,6 +5439,8 @@ def train_svi_bw(args):
         log_probs = []
         _loaded_running = None
         svi_rng_state = None
+
+    config['estimate_subst'] = bool(getattr(args, 'estimate_subst', False))
 
     # ---- Build posterior pseudocount prior and lift any loaded stats ----
     # svb_prior is the α_prior pytree (keys mirror svi_running_stats, with
@@ -6689,13 +6717,10 @@ Examples:
                         help='Limit training to N randomly selected families '
                         '(uses --seed for reproducibility)')
     parser.add_argument('--estimate-subst', action='store_true',
-                        help='[DEPRECATED — no-op since Phase 5.6 Sub-phase B] '
-                        'Per-domain substitution model (dom_S_exch, dom_pis) '
-                        'is now ALWAYS estimated under Adam and SVI-BW; the '
-                        'flag is retained for backward-compat CLI but has no '
-                        'effect. To freeze the substitution model, train '
-                        'without --adam (chi-axis-only EM) or use a custom '
-                        'init that pins (dom_S_exch, dom_pis).')
+                        help='Estimate a substitution matrix for each domain by '
+                        'Baum-Welch, instead of holding them at LG. Implied by '
+                        '--init-from-maraschino, and by resuming a checkpoint '
+                        'that has such matrices. Adam always estimates them.')
     # --estimate-gamma / --gamma-prior-ess are deprecated: class_gamma
     # was removed when class_S_exch became per-class (C, A, A). The rate
     # scale is now absorbed into S_c. Flags accepted but ignored for
@@ -7003,15 +7028,6 @@ Examples:
     #    so silent default-changes don't surprise.
     print(f"  --breadth-sample={args.breadth_sample} "
           f"(default-on; pass --no-breadth-sample to revert)")
-
-    user_passed_estimate_subst = getattr(args, 'estimate_subst', False)
-    args.estimate_subst = user_passed_estimate_subst
-
-    if user_passed_estimate_subst:
-        print("WARNING: --estimate-subst is deprecated (no-op since Phase "
-              "5.6 Sub-phase B). Per-domain substitution model is now "
-              "always estimated under Adam and SVI-BW. The flag is "
-              "accepted for backward-compat but has no effect.")
 
     if getattr(args, 'estimate_gamma', False):
         print("WARNING: --estimate-gamma is deprecated and ignored. "

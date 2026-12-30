@@ -2312,8 +2312,7 @@ def run_fsa_alignment(input_fasta_path, output_fasta_path,
     """
     from ..core.protein import rate_matrix_lg
 
-    AA_MAP = {c: i for i, c in enumerate("ACDEFGHIKLMNPQRSTVWY")}
-    AA_CHARS = "ACDEFGHIKLMNPQRSTVWY"
+    from ..util.io import seq_to_int, int_to_seq
 
     # Parse input
     seqs = {}
@@ -2339,8 +2338,8 @@ def run_fsa_alignment(input_fasta_path, output_fasta_path,
 
     int_seqs = {}
     for n, seq in seqs.items():
-        int_seq = [AA_MAP.get(c.upper(), 0) for c in seq if c.upper() not in '.-']
-        int_seqs[n] = np.array(int_seq, dtype=np.int32)
+        # An unknown letter becomes the wildcard index, which matches anything.
+        int_seqs[n] = seq_to_int(seq.replace('.', '').replace('-', ''))
 
     mixdom_params = None
     maraschino_params = None
@@ -2383,9 +2382,7 @@ def run_fsa_alignment(input_fasta_path, output_fasta_path,
         for name in seqs:
             if name in msa_dict:
                 row = msa_dict[name]
-                aln_str = ''.join(
-                    AA_CHARS[c] if 0 <= c < 20 else '-'
-                    for c in row)
+                aln_str = ''.join('-' if c < 0 else int_to_seq([c]) for c in row)
                 f.write(f'>{name}\n{aln_str}\n')
 
     return True

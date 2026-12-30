@@ -442,14 +442,20 @@ def convert_bw_checkpoint(data):
     pis = np.maximum(pis, 1e-30)
     pis = pis / pis.sum(axis=-1, keepdims=True)
 
+    # Despite the log_ in the names, constrain_params reads a rate as
+    # softplus(raw) + 1e-6, so this stores the inverse of that.
+    def raw_rate(rate):
+        rate = np.asarray(rate, dtype=np.float64)
+        return np.log(np.expm1(np.maximum(rate - 1e-6, 1e-12)))
+
     raw = {
         'log_S': jnp.array(np.log(S_sym)),                    # (N, A, A)
         'log_pi': jnp.array(np.log(pis)),                     # (N, A)
         'log_v': jnp.array(np.log(np.maximum(data['dom_weights'], 1e-30))),
-        'log_lam': jnp.array(np.log(np.maximum(data['dom_ins'], 1e-30))),
-        'log_mu': jnp.array(np.log(np.maximum(data['dom_del'], 1e-30))),
-        'log_lam0': jnp.array(np.log(max(float(data['main_ins']), 1e-30))),
-        'log_mu0': jnp.array(np.log(max(float(data['main_del']), 1e-30))),
+        'log_lam': jnp.array(raw_rate(data['dom_ins'])),
+        'log_mu': jnp.array(raw_rate(data['dom_del'])),
+        'log_lam0': jnp.array(raw_rate(data['main_ins'])),
+        'log_mu0': jnp.array(raw_rate(data['main_del'])),
         'log_alpha_gamma': jnp.array(0.0),  # no gamma — single rate class
     }
 
@@ -551,6 +557,12 @@ def load_params(path):
     if 'dom_Qs' in data or 'dom_S_exch' in data or ('dom_weights' in data and 'main_ins' in data):
         raw_params, n_domains, n_classes = convert_bw_checkpoint(data)
         params = constrain_params(raw_params)
+        # The file holds the rates themselves: return those. constrain_params
+        # would also move a deletion rate that is within 1e-4 of its insertion
+        # rate, a margin meant for fitting, not for reading a fit back.
+        for key, stored in (('lam0', 'main_ins'), ('mu0', 'main_del'),
+                            ('lam', 'dom_ins'), ('mu', 'dom_del')):
+            params[key] = jnp.asarray(data[stored], dtype=params[key].dtype)
         return params, n_domains, n_classes
 
     n_domains = int(data['n_domains'])
