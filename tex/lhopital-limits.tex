@@ -743,11 +743,11 @@ subtraction. The series of (\ref{eq:phi-minus-malpha}) is
 $m^2/2 - m^3/3 + m^4/8 + O(m^5)$. The closed form cancels as $m$ grows
 instead, $(1+m)R_2(-m)\to1$, so the two forms are used either side of $m=1$.
 
-One cancellation survives (\ref{eq:gamma-mu-textbook}) and is not removed by
-this: the repaired pair and $\partial\log\beta/\partial\delrate$ are
-themselves $+\evoltime/2$ and $-\evoltime/2$ to leading order, where their sum
-is $O(\evoltime^2)$. Two identities confirm that no regrouping of the second
-term alone helps, since with $u=(\delrate-\insrate)\evoltime$ and
+That repairs the pair and not the entry. The pair and
+$\partial\log\beta/\partial\delrate$ are themselves $+\evoltime/2$ and
+$-\evoltime/2$ to leading order, where their sum is $O(\evoltime^2)$, so a
+second cancellation survives (\ref{eq:gamma-mu-textbook}). No regrouping of the
+second term alone helps: with $u=(\delrate-\insrate)\evoltime$ and
 $r=(e^u-1)/u$,
 \begin{equation}
   r' = r - R_2(u),
@@ -755,8 +755,37 @@ $r=(e^u-1)/u$,
   r' - r^2 = -R_2(u)e^u,
   \label{eq:r-prime-identities}
 \end{equation}
-which return $\partial\log\beta/\partial\delrate$ in the form it already
-takes. Combining the two terms analytically is open.
+which return $\partial\log\beta/\partial\delrate$ in the form it already takes.
+
+The entry does have a single regular form. Write
+$T(x) = 1/x - 1/(e^x-1)$. Then
+$1/\delrate - \evoltime\alpha/\Phi = \evoltime\,T(m)$, the ratio
+$h/r$ of (\ref{eq:gamma-bracket})'s helpers is $T(u)$, and
+$1 + mr - e^u = \insrate\evoltime\,r$. Splitting the numerator of
+(\ref{eq:gamma-mu-textbook}) on the last of those gives
+\begin{equation}
+  \frac{\partial\log(1-\gamma)}{\partial\delrate}
+  = \frac{\insrate\evoltime^2}{1+mr}
+    \left(r\,T(m) + e^u\,\frac{T(m)-T(u)}{m-u}\right).
+  \label{eq:gamma-mu-regular}
+\end{equation}
+The bracket's two terms are $+1/2$ and $-1/12$ to leading order, so they do
+not cancel, and the explicit $\insrate\evoltime^2$ makes the entry vanish at
+$\insrate=0$, as it must: with no insertions $\gamma$ is identically zero. The
+leading order is $(5/12)\insrate\evoltime^2$.
+
+Both factors come from one series. With $c_n = -B_{2n}/(2n)!$,
+\begin{equation}
+  T(x) = \frac12 + \sum_{n\ge1} c_n x^{2n-1},
+  \qquad
+  \frac{T(m)-T(u)}{m-u}
+    = \sum_{n\ge1} c_n \sum_{j=0}^{2n-2} m^j u^{2n-2-j},
+  \label{eq:bernoulli-T}
+\end{equation}
+the inner sum being the complete homogeneous polynomial, whose terms share one
+sign for $u,m\ge0$. Since $0\le u\le m$ whenever $\insrate\le\delrate$, the
+series applies on the whole region where $m\le1$, and
+$|c_{n+1}/c_n|\to(2\pi)^{-2}$, so a dozen terms suffice.
 
 \paragraph{Alternative: direct gradient on $\delrate$.}
 At equal rates, the BDI has a single parameter $\delrate$.

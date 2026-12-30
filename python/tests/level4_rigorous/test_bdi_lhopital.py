@@ -993,9 +993,16 @@ def test_the_gamma_mu_derivative_matches_exact_arithmetic():
         return (f(M + h) - f(M - h)) / (2 * h)
 
     # Spans the seam at m = mu*t = 1 and four decades either side of it.
-    settings = ((0.001, 0.002, 0.1), (0.001, 0.002, 1e-3), (0.0311, 0.0317, 0.4),
+    settings = [(0.001, 0.002, 0.1), (0.001, 0.002, 1e-3), (0.0311, 0.0317, 0.4),
                 (0.05, 0.05, 1e-4), (0.9, 1.0, 1.0), (0.9, 1.0, 2.0),
-                (0.05, 0.05, 20.0), (1.0, 2.0, 1e-5))
+                (1.0, 2.0, 1e-5)]
+    # kappa is swept as well as mu and t. Without it the corner where the old
+    # form failed by 2.37e+04 is never reached: it needs small mu*t AND small
+    # kappa together, and every setting above has kappa of 0.5 or more.
+    for m_exp in (-12, -10, -8, -4, -1):
+        for mu in (1e-3, 1.0, 1e3):
+            for kap in (1.0 - 1e-8, 0.5, 1e-3, 1e-8):
+                settings.append((kap * mu, mu, (10.0 ** m_exp) / mu))
     worst = 0.0
     for lam, mu, t in settings:
         got = score_derivatives(lam, mu, t)
@@ -1004,24 +1011,18 @@ def test_the_gamma_mu_derivative_matches_exact_arithmetic():
             have = mpf(float(got[key][1]))
             rel = float(abs(have - want) / abs(want))
             worst = max(worst, rel)
-            assert rel < 1e-9, (
+            assert rel < 1e-14, (
                 f'{key} d/dmu at lam={lam}, mu={mu}, t={t}: {float(have)!r} '
                 f'against {float(want)!r}, {rel:.3e} relative')
-    # Measured worst 2.9e-10, at lam=0.001, mu=0.002, t=1e-3. The bound is 1e-9
-    # rather than machine precision because the repair fixes ONE of the two
-    # cancellations in this entry and not both. Writing the entry as
-    # P + dlog_beta_dm, with P the repaired pair, the two are about +t/2 and
-    # -t/2 where their sum is O(t^2): the identity
-    # dlog_1mgamma_dm = P + dlog_beta_dm is exact (and the apparent third
-    # route, -t*R2(u)*e^u/(r(1+mr)), is dlog_beta_dm itself, so it offers
-    # nothing new), and the residual cancellation is in the mathematics rather
-    # than in the grouping. Combining P with dlog_beta_dm analytically would
-    # need a single expression for a quantity whose leading term cancels;
-    # nobody has done it. What the repair bought is the regime the project
-    # actually runs in: at the conformance case lam=0.001, mu=0.002, t=0.1 the
-    # entry went from 1.60e-08 to 8.7e-13, and E[S] with it from 2.00e-08 to
-    # 1.07e-12 relative.
-    assert worst < 1e-9, f'worst was {worst:.3e}'
+    # Measured worst 3.9e-16 over 72 settings spanning mu*t from 1e-12 to 1,
+    # mu over six decades and kappa down to 1e-8, so the bound has four orders
+    # of room. It was 1e-9 for part of 2026-12-30, when this entry was still
+    # `mu_pair + dlog_beta_dm`: that form is exact algebra whose two halves are
+    # about +t/2 and -t/2, so it lost everything as mu*t fell, reaching
+    # **2.37e+04 relative** at mu*t = 1e-12, kappa = 1e-8. A flat assertion
+    # passed only because the settings here avoided that corner, which is the
+    # argument for sweeping kappa and not just mu and t.
+    assert worst < 1e-14, f'worst was {worst:.3e}'
 
 
 def test_the_gamma_mu_pair_is_finite_in_value_and_gradient():

@@ -46,6 +46,78 @@ const RATIO2_COEFFS: [f64; 12] = [
     1.0 / 6227020800.0,
 ];
 
+/// `-B_{2n}/(2n)!` for n = 1..18, the Bernoulli coefficients of
+/// `T(x) = 1/x - 1/(e^x - 1) = 1/2 + sum_n c_n x^(2n-1)`.
+///
+/// `T` is what both halves of `d log(1-gamma)/d mu` reduce to, and the series
+/// is what makes that entry cancellation-free: every term carries a single
+/// sign and nothing is subtracted. `|c_{n+1}/c_n|` tends to `(1/2pi)^2`, about
+/// 0.0253, so eighteen terms are far past what f64 holds on `|x| <= 1`.
+const T_SERIES_COEFFS: [f64; 18] = [
+    -0.08333333333333333,
+    0.001388888888888889,
+    -3.306878306878307e-05,
+    8.267195767195768e-07,
+    -2.08767569878681e-08,
+    5.284190138687493e-10,
+    -1.3382536530684679e-11,
+    3.3896802963225827e-13,
+    -8.586062056277845e-15,
+    2.174868698558062e-16,
+    -5.5090028283602295e-18,
+    1.3954464685812522e-19,
+    -3.534707039629467e-21,
+    8.953517427037546e-23,
+    -2.267952452337683e-24,
+    5.744790668872202e-26,
+    -1.455172475614865e-27,
+    3.6859949406653103e-29,
+];
+
+/// `T(x) = 1/x - 1/(e^x - 1)`, by series. For `|x| <= 1` only.
+///
+/// The direct form subtracts two poles, each about `1/x`, to reach 1/2, so it
+/// keeps nothing as x falls: at `x = 1e-12` it returns 0.
+#[inline]
+pub fn bernoulli_t(x: f64) -> f64 {
+    let mut acc = T_SERIES_COEFFS[17];
+    let x2 = x * x;
+    for &c in T_SERIES_COEFFS[..17].iter().rev() {
+        acc = acc * x2 + c;
+    }
+    0.5 + x * acc
+}
+
+/// `(T(m) - T(u))/(m - u)`, by series. For `0 <= u <= m <= 1` only.
+///
+/// Taking it as written subtracts two values agreeing to about `|m-u|/12`, and
+/// `m - u` is `lambda*t`, which goes to zero on its own. Term by term,
+///
+/// ```text
+/// (m^(2n-1) - u^(2n-1))/(m - u) = sum_{j=0}^{2n-2} m^j u^(2n-2-j),
+/// ```
+///
+/// the complete homogeneous polynomial, whose terms are all one sign for
+/// `u, m >= 0`. They are accumulated by `h_k = m*h_{k-1} + u^k` from
+/// `h_0 = 1`, 34 multiply-adds rather than the 324 the explicit double sum
+/// costs, agreeing with it to 1.7e-16.
+///
+/// At `u = m = 0` it returns `c_1 = -1/12`, the right limit.
+#[inline]
+pub fn bernoulli_t_divided_difference(u: f64, m: f64) -> f64 {
+    let mut acc = T_SERIES_COEFFS[0];
+    let mut h = 1.0f64;
+    let mut upow = 1.0f64;
+    for &c in &T_SERIES_COEFFS[1..] {
+        for _ in 0..2 {
+            upow *= u;
+            h = m * h + upow;
+        }
+        acc += c * h;
+    }
+    acc
+}
+
 /// `(e^x - 1 - x) / x^2`, continuous at zero where it is `1/2`.
 ///
 /// The second-order analogue of [`expm1_ratio`], and the quantity that lets the
@@ -55,7 +127,7 @@ const RATIO2_COEFFS: [f64; 12] = [
 /// used out to `|x| < 0.1`, where twelve terms hold it to 1e-23.
 ///
 /// The seam is the worst case, on its quotient side: the reference measures
-/// 4.5e-16 at `x = 0.1` and 1.1e-15 at `x = -0.1001`, against 8.0e-17 just
+/// **2.357e-15** at `x = 0.1` and 1.1e-15 at `x = -0.1001`, against 8.0e-17 just
 /// inside the series. Do not quote a figure measured only inside the series.
 #[inline]
 pub fn expm1_ratio2(x: f64) -> f64 {
@@ -95,7 +167,8 @@ pub struct ScoreDerivs {
 
 /// The closed-form derivative of each group's log with respect to each rate.
 ///
-/// Accurate to 1.8e-15 relative over twelve decades of `mu` and `t` and sixteen
+/// Accurate to 2.52e-15 (d/dlambda) and 3.06e-15 (d/dmu) relative over twelve
+/// decades of `mu` and `t` and sixteen
 /// of `|1 - kappa|`, measured by the reference against 150-digit arithmetic.
 /// Two groups lose precision for reasons that have nothing to do with
 /// `lambda == mu`, both pre-existing and both documented in the reference: at
@@ -192,15 +265,45 @@ pub fn score_derivatives(ins_rate: f64, del_rate: f64, t: f64) -> ScoreDerivs {
     // give 1.224e-15, and only past m = 20 does it degrade. Neither branch
     // overflows outside its own region, so no clamp is needed to keep the
     // unused side in range.
+    // Below m = 1 the whole entry is taken in one cancellation-free piece.
+    // With T(x) = 1/x - 1/(e^x - 1), three identities collapse it:
+    // 1/mu - t*alpha/Phi = t*T(m), h/r = T(u), and 1 + m*r - e^u = lambda*t*r.
+    // Splitting the numerator on the last gives
+    //
+    //     d log(1-gamma)/d mu
+    //        = lambda*t^2*(r*T(m) + e^u*(T(m)-T(u))/(m-u)) / (1 + m*r),
+    //
+    // verified identically in sympy with all three. The bracket's terms are
+    // about +1/2 and -1/12, so nothing cancels, and the explicit lambda*t^2
+    // makes the entry vanish at lambda = 0 as it must, gamma being identically
+    // zero with no insertions.
+    //
+    // **This replaces a form that was catastrophically wrong in a reachable
+    // corner.** `mu_pair + dlog_beta.dm` is exact algebra, but the two are
+    // about +t/2 and -t/2 where their sum is O(t^2), so the entry loses
+    // everything as m falls: against 250-digit arithmetic over 72 settings that
+    // form is wrong by 2.37e+04 RELATIVE at m = 1e-12, mu = 1e3, kappa = 1e-8,
+    // and by 1.00e+00 at four more. This one is 3.88e-16 worst over the same
+    // grid and 1.65e-16 at the conformance case, where the sum gives 8.73e-13.
+    //
+    // 0 <= u <= m holds for lambda <= mu, so the series' domain is exactly
+    // where it is selected and no term can overflow. Above the seam the
+    // divided difference would subtract, so the sum is kept there; the
+    // quantity is exponentially small in that corner and both forms sit at the
+    // ulp level in absolute terms, the relative figures being noise (at m=100,
+    // kappa=1e-8 the truth is 3.68e-48 and either form returns about 2e-16).
     let m_mu = del_rate * t;
-    let mu_pair = if m_mu <= 1.0 {
-        del_rate * t * t * (1.0 - (1.0 + m_mu) * expm1_ratio2(-m_mu)) / phi_safe
-    } else {
-        1.0 / del_rate - t * alpha / phi_safe
-    };
     let dlog_1mgamma = Deriv {
         dl: beta_dl_regular,
-        dm: mu_pair + dlog_beta.dm,
+        dm: if m_mu <= 1.0 {
+            let u_c = u_raw.clamp(0.0, m_mu);
+            ins_rate * t * t
+                * (r_u * bernoulli_t(m_mu)
+                    + u_c.exp() * bernoulli_t_divided_difference(u_c, m_mu))
+                / one_plus_mtr
+        } else {
+            (1.0 / del_rate - t * alpha / phi_safe) + dlog_beta.dm
+        },
     };
 
     // The clamp here is load-bearing and is not a rounding convention. The

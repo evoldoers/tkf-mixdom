@@ -291,6 +291,77 @@ _RATIO2_COEFFS = tuple(1.0 / float(_d) for _d in (
     3628800, 39916800, 479001600, 6227020800))
 
 
+# -B_{2n}/(2n)! for n = 1..18, the Bernoulli coefficients of
+# T(x) = 1/x - 1/(e^x - 1) = 1/2 + sum_n c_n x^(2n-1).
+#
+# T is what both halves of d log(1-gamma)/d mu reduce to, and the series is
+# what makes that entry cancellation-free: every term is a single sign and
+# nothing is subtracted. The ratio |c_{n+1}/c_n| tends to (1/2pi)^2 = 0.0253,
+# so eighteen terms are far past what f64 can hold on |x| <= 1; twelve would
+# do, and the extra six cost two multiplies each.
+_T_SERIES_COEFFS = (
+    -0.08333333333333333,
+    0.001388888888888889,
+    -3.306878306878307e-05,
+    8.267195767195768e-07,
+    -2.08767569878681e-08,
+    5.284190138687493e-10,
+    -1.3382536530684679e-11,
+    3.3896802963225827e-13,
+    -8.586062056277845e-15,
+    2.174868698558062e-16,
+    -5.5090028283602295e-18,
+    1.3954464685812522e-19,
+    -3.534707039629467e-21,
+    8.953517427037546e-23,
+    -2.267952452337683e-24,
+    5.744790668872202e-26,
+    -1.455172475614865e-27,
+    3.6859949406653103e-29,
+)
+
+
+def _bernoulli_T(x):
+    """T(x) = 1/x - 1/(e^x - 1), by series. For |x| <= 1 only.
+
+    The direct form subtracts two poles, each about 1/x, to reach 1/2, so it
+    keeps nothing as x falls: at x = 1e-12 it returns 0. The series has no
+    subtraction at all.
+    """
+    acc = _T_SERIES_COEFFS[-1]
+    x2 = x * x
+    for c in reversed(_T_SERIES_COEFFS[:-1]):
+        acc = acc * x2 + c
+    return 0.5 + x * acc
+
+
+def _bernoulli_T_divided_difference(u, m):
+    """(T(m) - T(u))/(m - u), by series. For 0 <= u <= m <= 1 only.
+
+    Taking it as written would subtract two values that agree to about
+    |m-u|/12, and m - u is lambda*t, which goes to zero on its own. The series
+    avoids the subtraction entirely: term by term,
+
+        (m^(2n-1) - u^(2n-1))/(m - u) = sum_{j=0}^{2n-2} m^j u^(2n-2-j),
+
+    the complete homogeneous polynomial, whose terms are all one sign for
+    u, m >= 0. Those are accumulated by h_k = m*h_{k-1} + u^k from h_0 = 1,
+    which costs 34 multiply-adds rather than the 324 the explicit double sum
+    would, and agrees with it to 1.7e-16.
+
+    At u = m = 0 it returns c_1 = -1/12, which is the right limit.
+    """
+    acc = _T_SERIES_COEFFS[0]
+    h = jnp.ones_like(u)
+    upow = jnp.ones_like(u)
+    for c in _T_SERIES_COEFFS[1:]:
+        for _ in range(2):
+            upow = upow * u
+            h = m * h + upow
+        acc = acc + c * h
+    return acc
+
+
 def _expm1_ratio2(x):
     """Compute (e^x - 1 - x)/x² = Σ_{k≥0} x^k/(k+2)!, stable at x=0.
 
@@ -678,9 +749,11 @@ def score_derivatives(ins_rate, del_rate, t):
 
     This does not make the whole function accurate: two groups still carry
     defects that have nothing to do with λ=μ, listed in
-    `_score_derivatives_general`. The worst loses ∂log γ/∂μ entirely below
-    μt ≈ 3e-8, where it used to go at 3e-6. Two further defects were repaired
-    on 2026-12-29 and are recorded there as history, not as live faults.
+    `_score_derivatives_general`. ∂log γ/∂μ was the worst of them, losing the
+    answer entirely below μt ≈ 3e-8 and by 2.37e+04 relative in the small-κ
+    corner; it was repaired on 2026-12-30 and only γ's own underflow at large
+    (μ-λ)t is left. Three further defects were repaired on 2026-12-29 and are
+    recorded there as history, not as live faults.
 
     `_score_derivatives_limit` is kept as an independent transcription of
     lhopital-limits.tex, used by the tests as a second opinion at λ=μ.
@@ -700,15 +773,17 @@ def _score_derivatives_general(ins_rate, del_rate, t):
     evaluation and not a wrong term. Two such losses remain, neither
     introduced here and neither singular in ε = μ-λ:
 
-    - ∂log(1-γ)/∂μ, and so ∂log γ/∂μ, cancel 1/μ against tα/Φ to reach an
-      answer of order t². The Φ subtraction used to contribute one factor of
-      1/μt on top, so the loss went as (μt)^-3; with Φ from expm1 it goes as
-      (μt)^-2, measured p = 1.98 against the old 3.25 by a fit over six
-      decades. The error first passes 100% at μt ≈ 3e-8 where it used to at
-      3e-6, which at the fitted μ = 0.0317 is t ≈ 1e-6, four orders below the
-      0.01 at which `fit.py`'s default time grid starts.
-      Regrouping as log r - log(1+μtr) - log φ, φ = Φ/(μt), removes this pair
-      but reintroduces a cancellation at large u; see `ratio_gam` below.
+    - ∂log(1-γ)/∂μ, and so ∂log γ/∂μ, used to cancel 1/μ against tα/Φ to
+      reach an answer of order t². **Fixed on 2026-12-30**, and the figures
+      this entry carried are history: the loss went as (μt)^-2 with a fitted
+      p = 1.98, passing 100% at μt ≈ 3e-8, and away from κ = 1 it was far
+      worse, reaching **2.37e+04 relative** at μt = 1e-12, μ = 1e3, κ = 1e-8.
+      With T(x) = 1/x - 1/(e^x - 1) the whole entry is
+      λt²(r·T(m) + e^u·(T(m)-T(u))/(m-u))/(1+mr), whose bracket is about
+      +1/2 and -1/12 and so does not cancel; T and the divided difference both
+      come from the Bernoulli series below m = 1, where 0 ≤ u ≤ m holds.
+      Worst over the same grid is now 3.88e-16. The identities are at the
+      assembly.
     - γ itself underflows to 0 by cancellation once (μ-λ)t is large, so
       `ratio_gam` saturates its guard: γ is 7.4e-40 at (0.1, 1, 100) and
       `tkf_gamma` returns 0.0 there. The identity that removes it fails worse
@@ -846,19 +921,68 @@ def _score_derivatives_general(ins_rate, del_rate, t):
     # while every other entry of the table sat at machine precision, and that
     # carried a 2.00e-08 relative error into E[S].
     #
-    # The closed form cancels at the OTHER end, `(1+m)R₂(-m)` approaching 1 as m
-    # grows, so the two are seamed at m = 1. The seam is flat: anywhere from 0.5
-    # to 8 gives the same 1.224e-15 worst case, and only past m = 20 does it
-    # degrade (5.6e-15). Neither branch overflows outside its own region, the
-    # direct one tending to 1/μ - 1/μ and the series one to 1/m², so unlike
-    # `_G_diff` this `where` needs no clamp to keep the discarded side in range.
+    # **The earlier claim that this needed no clamp was wrong**, and a
+    # math-verifier review refuted it: `jnp.where` evaluates both sides, and
+    # two far-field regions gave a NaN gradient from the discarded branch.
+    # `_expm1_ratio2`'s own discarded Horner polynomial overflows past
+    # |x| ~ 1e28, so a `-m_mu` of 1e30 to 1e50 poisoned the backward pass (the
+    # beta path never meets this, `u` being capped at 300 and 300^11 = 1.77e27,
+    # just inside), and `pair_direct`'s 1/mu has derivative -1/mu^2, which
+    # overflows below mu ~ 1e-154. Both are outside any physical rate times
+    # time, so they were latent rather than live, but this file's whole
+    # `_G_diff` lesson is that a discarded branch still reaches the gradient.
+    # Every argument is now held in range where its answer is thrown away.
     m_mu = del_rate * t
-    pair_series = del_rate * t * t * (
-        1.0 - (1.0 + m_mu) * _expm1_ratio2(-m_mu)) / Phi_safe
-    pair_direct = 1.0 / del_rate - t * alpha / Phi_safe
-    mu_pair = jnp.where(m_mu <= 1.0, pair_series, pair_direct)
+    # Above the seam the pair is taken directly. Its 1/mu and t*alpha/Phi
+    # cancel only as m falls, and m > 1 there, so the subtraction is cheap.
+    # The closed form `mu*t^2*(1 - (1+m)*R2(-m))/Phi` that this branch used to
+    # carry is gone: below the seam the whole entry is now taken in one piece
+    # (see below), so that form had no selected caller left, and `_expm1_ratio2`
+    # of a large negative argument overflows its own discarded polynomial past
+    # |x| ~ 1e28, which would have been a NaN gradient reachable from here.
+    # `del_rate` is floored because 1/mu has derivative -1/mu^2, which overflows
+    # below mu ~ 1e-154, and `jnp.where` evaluates this side even where the
+    # series is selected.
+    pair_direct = 1.0 / jnp.maximum(del_rate, 1e-150) - t * alpha / Phi_safe
+    mu_pair = pair_direct
 
-    dlog_1mgamma_dm = mu_pair + dlog_beta_dm
+    # Below the seam the whole entry is taken in one cancellation-free piece,
+    # not as the sum above. Writing T(x) = 1/x - 1/(e^x - 1), three identities
+    # collapse it: 1/mu - t*alpha/Phi = t*T(m), h/r = T(u), and
+    # 1 + m*r - e^u = lambda*t*r. Splitting the numerator on the last of those,
+    #
+    #     d log(1-gamma)/d mu
+    #        = lambda*t^2*(r*T(m) + e^u*(T(m)-T(u))/(m-u)) / (1 + m*r),
+    #
+    # verified identically in sympy along with all three. The bracket's terms
+    # are about +1/2 and -1/12, so nothing cancels, and the explicit
+    # lambda*t^2 makes the entry vanish at lambda = 0 as it must, gamma being
+    # identically zero with no insertions. The leading order falls out as
+    # (1/2 - 1/12)*lambda*t^2 = (5/12)*lambda*t^2.
+    #
+    # **This replaces a form that was catastrophically wrong in a reachable
+    # corner.** `mu_pair + dlog_beta_dm` is exact algebra, but the two are
+    # about +t/2 and -t/2 where their sum is O(t^2), so the entry loses
+    # everything as m falls: measured against 250-digit arithmetic over 72
+    # settings, that form is wrong by **2.37e+04 relative** at m = 1e-12,
+    # mu = 1e3, kappa = 1e-8, and by 1.00e+00 at four more. This one is
+    # 3.88e-16 worst over the same grid, and 1.65e-16 at the conformance case
+    # where the sum gives 8.73e-13. A math-verifier review found the corner and
+    # derived this form; both were checked here before it went in.
+    #
+    # The seam is m = 1 because 0 <= u <= m holds for lambda <= mu, so the
+    # series' domain is exactly where it is selected: e^u <= e and no term can
+    # overflow. Above the seam the divided difference would subtract, so the
+    # sum is kept there, where it is accurate.
+    m_clamped = jnp.clip(m_mu, 0.0, 1.0)
+    u_clamped = jnp.clip(u_raw, 0.0, m_clamped)
+    gamma_dm_series = ins_rate * t * t * (
+        r_u * _bernoulli_T(m_clamped)
+        + jnp.exp(u_clamped)
+        * _bernoulli_T_divided_difference(u_clamped, m_clamped)
+    ) / one_plus_mtr
+    dlog_1mgamma_dm = jnp.where(m_mu <= 1.0, gamma_dm_series,
+                                mu_pair + dlog_beta_dm)
 
     # log γ = -(1-γ)/γ * d log(1-γ).
     #

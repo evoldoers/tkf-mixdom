@@ -9,7 +9,7 @@ the TKF family of sequence-evolution models, with the white paper that
 specifies them.
 
 - **`tex/tkf-mixdom-whitepaper.tex`** — **The TKF-MixDom White Paper**, the
-  technical reference, built by `tex/build.sh` (215 pages, clean: no undefined
+  technical reference, built by `tex/build.sh` (216 pages, clean: no undefined
   refs, no duplicate labels, no undefined citations). Every fragment in `tex/`
   belongs to it. When anything here says "the white paper", it means this.
   There is one document in `tex/` and one name for it.
@@ -211,32 +211,28 @@ Outside `jax/`, three directories carry the `tkf` CLI and what it dispatches to:
       5e-10**, and away from it to 5e-13. The suite declares 1e-10, so the
       near-equal cases are compared under a tolerance tighter than the numbers
       themselves; `tkf-train` meets it everywhere else, and those cases get
-      `NEAR_EQUAL_ES_TOL`, which is **5e-10** and stays there.
+      `NEAR_EQUAL_ES_TOL`, which is **5e-10**.
 
-      **One case needs more and gets it by name**, not by raising the shared
-      constant: `NEAR_EQUAL_ES_GAMMA_TOL` is 1e-9 and applies to the three
-      `near-equal-delete-then-insert` cases listed in `WIDE_ES_CASES`. Raising
-      the shared one would have loosened every other near-equal case in both
-      suites to buy the one, which is the shape of defect this repository has
-      already shipped and fixed once in `CROSS_BUILD_FLOOR`.
-      `the_wide_es_exception_is_not_stale` fails if a listed name matches no
-      case, because a first draft of that list carried an `-ext0.9` case that
-      does not exist and nothing would have reported it.
+      **It was 1e-9 for part of 2026-12-30 and should not have been.** The
+      `delete-then-insert` cases needed it when they went in, first by raising
+      the shared constant, which loosened every other near-equal case to buy
+      one, then by a named exception for the three of them. Both were removed
+      the same day: the cause was `d log(1-gamma)/d mu` losing its answer as
+      mu*t fell, and taking that entry in one piece moved the reference's
+      `near-equal-delete-then-insert` from 1.95e-10 off 300-digit truth to
+      7.62e-11, inside the suite's own tolerance, with `tkf-train` following, so
+      the tests pass at 5e-10 with no exception at all. **A tolerance that has
+      to be widened for one case is first a question about that case.**
 
-      Measured in one run against 300-digit arithmetic, true E[S] =
-      0.93103330168747011: `tkf-train` is **4.8418e-10 below** it, the reference
-      **1.8195e-10 above**, and those sum to **6.6613e-10**, which equals the
-      measured difference between the two to 1e-25. All three are absolute,
-      which is what the Rust comparison uses where |E[S]| < 1; relatively they
-      are 5.2005e-10, 1.9543e-10 and 7.1548e-10. **Quote these in one unit or
-      not at all**: an earlier version of this entry gave the gap as absolute
-      and the two distances as relative, so its three numbers did not add up,
-      and the lambda session caught the arithmetic rather than the reasoning.
-      Neither side is wrong; a tolerance comparing two implementations cannot be
-      tighter than the sum of their distances from truth. Storing the 300-digit
-      value in the vector and holding each side to truth would be better, a
-      mutual tolerance being unable to say which side moved; deferred, not
-      rejected.
+      Two things from that episode are worth keeping. **Quote absolute and
+      relative figures in one unit or not at all**: the first version of this
+      entry gave the mutual gap as absolute (6.6613e-10) and the two distances
+      from truth as relative (5.2005e-10 and 1.9543e-10), so its three numbers
+      did not add up, and the lambda session caught the arithmetic rather than
+      the reasoning. And a tolerance comparing two implementations cannot be
+      tighter than the sum of their distances from truth, which is why storing
+      the exact value in the vector and holding each side to it would be better
+      than any mutual bound; deferred, not rejected.
       `python/checks/near_equal_es_check.py` is the standard-library oracle
       that measures this, and CI runs it as a guard.
 
@@ -346,44 +342,70 @@ reproduced the true derivative, in one case to 1e-194 over 4,000 random draws.
 Catastrophic cancellation is the whole story, and the formulas are right. Say
 "precision" and not "bug" when describing them.
 
-**One of the two remaining was repaired on 2026-12-30** (math-verifier
-reviewed). ∂log(1-γ)/∂μ and ∂log γ/∂μ cancelled 1/μ against tα/Φ to reach an
-O(t²) answer. That pair is `(Φ - μtα)/(μΦ)` exactly, and with m = μt the
-numerator is `m²(1 - (1+m)·R₂(-m))` for `R₂(x) = (e^x-1-x)/x²`, which is
-sympy-verified identically and carries no subtraction, so the pair is
-`μt²(1 - (1+m)R₂(-m))/Φ`. Worst relative error over μt from 1e-12 to 1e3 falls
-from **2.30e-06 to 1.22e-15** for the pair itself.
+**One of the two remaining was repaired on 2026-12-30**, in two passes, and
+the first pass was not enough. ∂log(1-γ)/∂μ and ∂log γ/∂μ cancelled 1/μ against
+tα/Φ to reach an O(t²) answer. The pair is `(Φ - μtα)/(μΦ)` exactly, numerator
+`m²(1 - (1+m)R₂(-m))` for `R₂(x) = (e^x-1-x)/x²`, which took the pair itself
+from 2.30e-06 worst to 1.22e-15. **But the entry is the pair plus
+`dlog_beta_dm`, and those are about +t/2 and -t/2 where their sum is O(t²), so
+a second cancellation survived the first pass.** How badly was not visible on a
+grid that sweeps only μ and t: against 250-digit arithmetic with **κ swept down
+to 1e-8** the entry was wrong by **2.37e+04 relative** at μt = 1e-12, μ = 1e3,
+κ = 1e-8, and by 1.00e+00 at four more settings. The corner needs small μt and
+small κ together, and every setting in the first regression test had κ ≥ 0.5,
+so a 1e-9 assertion passed on code losing four orders.
 
-**That fixes one of the entry's two cancellations and not both.** The entry is
-`P + dlog_beta_dm` with P the repaired pair, and those two are about +t/2 and
--t/2 where their sum is O(t²), so a second cancellation remains. The identity
-is exact, and the apparent third route, `-t·R₂(u)·e^u/(r(1+mr))`, turns out to
-be `dlog_beta_dm` itself, so it offers nothing: `r' = r - R₂(u)` and
-`r' - r² = -R₂(u)e^u` reduce it to the expression already there. The entry's
-measured worst is now **2.9e-10** at λ=0.001, μ=0.002, t=1e-3, against 1.60e-08
-before. Combining P with `dlog_beta_dm` analytically has not been attempted. The closed form cancels at the other end,
-(1+m)R₂(-m) approaching 1 as m grows, so the two are seamed at m = 1; the seam
-is flat, 0.5 through 8 all giving 1.224e-15 and only m = 20 degrading to
-5.6e-15. Neither branch overflows outside its own region, so this `where`
-needs no clamp, unlike `_G_diff`.
+**The entry is now taken in one piece.** Writing T(x) = 1/x - 1/(e^x - 1),
+three identities collapse it: `1/μ - tα/Φ = t·T(m)`, `h/r = T(u)` and
+`1 + mr - e^u = λtr`. Splitting the numerator on the last gives
 
-**A conformance case found it, and no earlier case could have.** The
-`delete-then-insert` count matrix (`n[S,D] = n[D,I] = n[I,E] = 1`, a genuine
-flow-conserving path) is the first vector in the suite to put any weight on the
-γ groups: γ is the probability of inserting after a deletion, and every other
-count matrix multiplies it by zero. At λ=0.001, μ=0.002, t=0.1 this entry was
-wrong by 1.60e-08 while every other entry of `score_derivatives` sat at machine
-precision, which carried a 2.00e-08 relative error into E[S], 200x the suite
-tolerance. It is now 1.07e-12. **Both the γ first and second derivatives were
-defective for want of a single vector**; when adding a suite, check which
-groups its cases actually weight.
+    ∂log(1-γ)/∂μ = λt²(r·T(m) + e^u·(T(m) - T(u))/(m - u)) / (1 + mr),
+
+verified identically in sympy with all three. The bracket's terms are about
++1/2 and -1/12, so nothing cancels, and the explicit λt² makes the entry vanish
+at λ = 0 as it must, γ being identically zero with no insertions; the leading
+order falls out as (5/12)λt². Below m = 1 both T and the divided difference
+come from the Bernoulli series `c_n = -B_(2n)/(2n)!`, where every term carries
+one sign: the divided difference is `Σ_n c_n Σ_j m^j u^(2n-2-j)`, the complete
+homogeneous polynomial, accumulated by `h_k = m·h_(k-1) + u^k` in 34
+multiply-adds rather than 324. **0 ≤ u ≤ m holds whenever λ ≤ μ**, so the
+series' domain is exactly where it is selected and nothing can overflow.
+
+Worst over the same 72-setting grid is now **3.88e-16**, and the conformance
+case goes from 8.73e-13 to **1.65e-16**. Above the seam the sum is kept: the
+quantity is exponentially small there (at m = 100, κ = 1e-8 the truth is
+3.68e-48) and both forms sit at the ulp level in absolute terms, so the
+relative figures in that corner are noise and should not be quoted as errors.
+
+**It also removed a tolerance.** `NEAR_EQUAL_ES_TOL` had been raised to 1e-9
+for the new cases, then narrowed to a named exception; the repair moved the
+reference's `near-equal-delete-then-insert` from 1.95e-10 off 300-digit truth
+to 7.62e-11, inside the suite's own 1e-10, and the exception was deleted. **A
+tolerance that has to be widened for one case is first a question about that
+case**: twice the argument was about what figure to write, and twice the answer
+was that the expression could be fixed.
+
+**The claim that this `where` needed no clamp was wrong**, and the review
+refuted it. `_expm1_ratio2`'s own discarded Horner polynomial overflows past
+|x| ~ 1e28, so a `-m_mu` of 1e30 to 1e50 gave a NaN gradient from the branch
+the forward pass throws away, and `pair_direct`'s 1/μ has derivative -1/μ²,
+which overflows below μ ~ 1e-154. Both were far outside any physical rate times
+time, so they were latent, but this file's whole `_G_diff` lesson is that a
+discarded branch still reaches the backward pass. Every argument is now held in
+range, and 2070 cells over μ from 1e-160 to 1e60 and t from 1e-10 to 1e60 come
+back finite in value and gradient.
 
 Still remaining: γ underflows to 0 once (μ-λ)t is large, so `ratio_gam`
 saturates its guard. Rewriting it as `m·r/N` with
-`N = -m·u·R₂(u) + m²(r - (1+mr)R₂(-m))`, which is cancellation-free, fixes the
-small-μt end (7.49e-08 to 3.04e-16 at μt = 2e-8) and does NOT fix large u
-(λ=0.9, μ=1, t=346 goes 9.41e+13 to 9.76e-01; λ=0.1, μ=1, t=100 stays at 1.0),
-because γ genuinely underflows there. Measured and not adopted.
+`N = -m·u·R₂(u) + m²(r - (1+mr)R₂(-m))` is exact and cancellation-free at small
+μt (7.49e-08 to 3.04e-16 at μt = 2e-8) and catastrophic at large u (λ=0.9, μ=1,
+t=346 goes 9.41e+13 to 9.76e-01), because N's two pieces there are 3.67e18 and
+3.66e18 cancelling to O(1). **The two bad regions cannot overlap**, since
+0 ≤ u ≤ m for λ ≤ μ, so seaming the two N forms at the same m = 1 and taking
+`ratio_gam = m·r/N` would fix both ends and remove γ from the derivative path
+entirely. Not implemented: the t = 0 guard changes shape rather than
+disappearing (`m·r/N` is 0/0 there, and `0 × 0` must annihilate as `0 × 1e30`
+does), and the recommendation rests on one worked point rather than a sweep.
 
 **Neither remaining repair is free, and both were tried and rejected on
 measurements.** Regrouping ∂log(1-γ)/∂μ as log r - log(1+μtr) - log φ fixes the

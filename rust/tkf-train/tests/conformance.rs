@@ -104,51 +104,24 @@ fn f(v: &Value, key: &str) -> f64 {
 /// would mean something: `E[S]` is an expected residue count, and a real error
 /// moves it by order one.
 ///
-/// **It stays at 5e-10.** The `delete-then-insert` cases added on 2026-12-30
-/// need more, but only one of them does, and raising the shared constant would
-/// have loosened every other near-equal case in both suites to buy that. This
-/// repository has already shipped and fixed one defect of exactly that shape,
-/// a blanket `CROSS_BUILD_FLOOR` of 1e-8 that stopped the declared tolerances
-/// reaching the gate at all, so the exception below is by name.
+/// **It stays at 5e-10, and briefly did not.** The `delete-then-insert` cases
+/// added on 2026-12-30 needed 1e-9 when they went in, first by raising this
+/// constant and then, after the lambda session pointed out that it loosened
+/// every other near-equal case to buy one, by a named exception for the three
+/// of them. Neither survived the day: the cause was a
+/// `d log(1-gamma)/d mu` that lost everything as `mu*t` fell, and taking that
+/// entry in one cancellation-free piece moved the reference's
+/// `near-equal-delete-then-insert` from 1.95e-10 off 300-digit truth to
+/// 7.62e-11, inside the suite's own tolerance, with this crate following. The
+/// exception and its staleness guard were removed once the tests passed
+/// without them.
+///
+/// The lesson is worth more than the constant: a tolerance that has to be
+/// widened for one case is first a question about that case. Both times the
+/// argument was about what figure to put here, and the answer was that the
+/// expression it was covering for could be fixed.
 const NEAR_EQUAL_ES_TOL: f64 = 5e-10;
 
-/// The one case that needs more than `NEAR_EQUAL_ES_TOL`, and what it measured.
-///
-/// `near-equal-delete-then-insert` sits at |1 - kappa| = 2e-5 and is the first
-/// vector in the suite to put any weight on the two gamma groups, which makes
-/// it strictly harder than anything near equal rates before it. Measured in one
-/// run against 300-digit arithmetic, with the true `E[S]` 0.93103330168747011:
-/// this crate is 4.8418e-10 BELOW it, the reference is 1.8195e-10 above it, and
-/// those sum to 6.6613e-10, which equals the measured |this - reference| to
-/// 1e-25. All three figures are absolute, which is what `agree` compares here
-/// since |E[S]| < 1. In relative terms they are 5.2005e-10, 1.9543e-10 and
-/// 7.1548e-10.
-///
-/// An earlier version of this comment mixed the two denominators, quoting the
-/// gap as absolute and the two distances as relative, so its three numbers did
-/// not add up. The lambda session caught the arithmetic. Quote these in one
-/// unit or not at all.
-///
-/// A tolerance comparing two implementations to each other cannot be tighter
-/// than the sum of their distances from truth, so 5e-10 cannot hold here
-/// whatever either side deserves alone. Neither side is wrong: both are within
-/// 5.2e-10 of a quantity whose exposure numerator cancels about nine digits at
-/// that kappa. The better fix is to store the 300-digit `E[S]` in the vector
-/// and hold each side to truth, a mutual tolerance being unable to say which
-/// side moved; that is deferred, not rejected.
-const NEAR_EQUAL_ES_GAMMA_TOL: f64 = 1e-9;
-
-/// Cases that get `NEAR_EQUAL_ES_GAMMA_TOL` in place of `NEAR_EQUAL_ES_TOL`.
-/// Every name here must match a case that exists, or the exception silently
-/// covers nothing: `the_wide_es_exception_is_not_stale` fails if one goes
-/// unused. A first draft of this list carried
-/// `near-equal-delete-then-insert-ext0.9`, which is not a case in either suite,
-/// and nothing would have reported that.
-const WIDE_ES_CASES: &[&str] = &[
-    "near-equal-delete-then-insert",
-    "near-equal-delete-then-insert-ext0.5",
-    "near-equal-delete-then-insert-ext0.674",
-];
 
 /// Is this case close to the equal-rate point without being at it?
 ///
@@ -231,12 +204,10 @@ fn the_tkf91_statistics_match_the_reference() {
         // Only E[S], and only on the approach to equal rates, needs the
         // wider tolerance. E[B] and E[D] hold to the suite's own 1e-10 even
         // there, because conservation ties their difference to the counts.
-        let es_tol = if !is_near_equal(ins, del) {
-            tol
-        } else if WIDE_ES_CASES.contains(&nm) {
-            NEAR_EQUAL_ES_GAMMA_TOL
-        } else {
+        let es_tol = if is_near_equal(ins, del) {
             NEAR_EQUAL_ES_TOL
+        } else {
+            tol
         };
         if es_tol > tol {
             n_near_equal += 1;
@@ -292,12 +263,10 @@ fn the_tkf92_statistics_match_the_reference() {
         let got = tkf92_stats_from_counts(&counts(inputs), ins, del, t, ext, None)
             .unwrap_or_else(|e| panic!("{nm}: the statistics were refused: {e}"));
 
-        let es_tol = if !is_near_equal(ins, del) {
-            tol
-        } else if WIDE_ES_CASES.contains(&nm) {
-            NEAR_EQUAL_ES_GAMMA_TOL
-        } else {
+        let es_tol = if is_near_equal(ins, del) {
             NEAR_EQUAL_ES_TOL
+        } else {
+            tol
         };
         if es_tol > tol {
             n_near_equal += 1;
@@ -497,33 +466,3 @@ fn the_extension_m_step_matches_the_reference() {
     );
 }
 
-/// Every `WIDE_ES_CASES` entry names a case that exists, in a suite where the
-/// exception can apply.
-///
-/// Without this a typo or a renamed case leaves the entry dead and the case
-/// back on the tighter tolerance, which is a test that passes for the wrong
-/// reason. A stale entry is also how this file briefly carried a name that was
-/// never a case at all.
-#[test]
-fn the_wide_es_exception_is_not_stale() {
-    let mut seen: Vec<String> = Vec::new();
-    for suite_name in ["tkf91_stats", "tkf92_stats"] {
-        let suite = load(suite_name);
-        for case in cases(&suite) {
-            let nm = name(case).to_string();
-            if WIDE_ES_CASES.contains(&nm.as_str()) && !seen.contains(&nm) {
-                seen.push(nm);
-            }
-        }
-    }
-    let missing: Vec<&&str> = WIDE_ES_CASES
-        .iter()
-        .filter(|n| !seen.iter().any(|s| s == *n))
-        .collect();
-    assert!(
-        missing.is_empty(),
-        "WIDE_ES_CASES names cases that do not exist: {missing:?}. Either the \
-         case was renamed, in which case fix the name, or it never existed, in \
-         which case the exception has been covering nothing."
-    );
-}
