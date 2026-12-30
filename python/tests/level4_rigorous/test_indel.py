@@ -19,6 +19,7 @@ from tkfmixdom.jax.core.bdi import (
     score_derivatives, transition_count_groups,
     bdi_stats_from_counts,
     EQUAL_RATE_THRESHOLD,
+    ES_LHOPITAL_THRESHOLD,
     _score_derivatives_general, _score_derivatives_limit,
 )
 
@@ -243,27 +244,38 @@ def test_conservation_equal_rates(ins, dele, t, name):
 # --- Score derivative continuity across gating threshold ---
 
 def test_score_derivative_continuity():
-    """Score derivatives should be approximately continuous at the gating boundary."""
+    """`score_derivatives` takes no branch, so nothing may jump at any kappa.
+
+    This compared two lambda either side of `EQUAL_RATE_THRESHOLD` under a bound
+    of 0.5 absolute, which was right while the function switched formulas there.
+    It stopped switching on 2026-12-29 (`0903962`), and the bound was then four
+    orders looser than the step a smooth function takes across that interval, so
+    it pinned nothing: a reintroduced branch would have to move a derivative by
+    half its own size to fail.
+
+    What it checks now is that no threshold has come back. The step across each
+    candidate boundary must be the one smoothness alone accounts for, and the
+    bound is set from the measured 1.09e-04, which is the same at every
+    threshold because it is a property of the interval's width and not of any
+    switch. A formula change at any of them moves this by far more.
+    """
     mu = 0.2
     t = 1.0
-    eps = EQUAL_RATE_THRESHOLD * mu
 
-    # Just outside (general) and just inside (limit) threshold
-    lam_general = mu - 1.5 * eps
-    lam_limit = mu - 0.5 * eps
+    # Every threshold this code has used, plus the one it uses now.
+    for thr in (1e-4, 1e-10, ES_LHOPITAL_THRESHOLD):
+        eps = thr * mu
+        d_out = score_derivatives(mu - 1.5 * eps, mu, t)
+        d_in = score_derivatives(mu - 0.5 * eps, mu, t)
 
-    d_gen = score_derivatives(lam_general, mu, t)
-    d_lim = score_derivatives(lam_limit, mu, t)
-
-    for name in ['log_beta', 'log_1mbeta', 'log_1mgamma', 'log_gamma']:
-        dl_g, dm_g = d_gen[name]
-        dl_l, dm_l = d_lim[name]
-
-        # Allow some discontinuity but it should be small
-        assert abs(float(dl_g) - float(dl_l)) < 0.5, \
-            f"{name}: d/dλ jump {float(dl_g):.4f} -> {float(dl_l):.4f}"
-        assert abs(float(dm_g) - float(dm_l)) < 0.5, \
-            f"{name}: d/dμ jump {float(dm_g):.4f} -> {float(dm_l):.4f}"
+        for name in ['log_beta', 'log_1mbeta', 'log_1mgamma', 'log_gamma']:
+            for i, which in enumerate(('d/dlambda', 'd/dmu')):
+                out, inside = float(d_out[name][i]), float(d_in[name][i])
+                step = abs(out - inside) / max(abs(inside), 1e-300)
+                assert step < 1e-3, (
+                    f'{name} {which} steps by {step:.3e} relative across '
+                    f'|1-kappa| = {thr:.0e} ({out!r} -> {inside!r}); a branch '
+                    f'has come back')
 
 
 # --- Gillespie validation ---

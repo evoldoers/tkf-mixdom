@@ -25,7 +25,7 @@ authors:
 license: MIT
 repository-code: "https://github.com/evoldoers/tkf-mixdom"
 url: "https://github.com/evoldoers/tkf-mixdom"
-version: 0.1.2
+version: 0.1.3
 date-released: "2026-12-29"
 # The concept DOI, which always resolves to the newest release. Each release
 # also mints a version DOI of its own; cite the concept DOI unless you mean

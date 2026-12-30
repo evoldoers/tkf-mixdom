@@ -3,8 +3,11 @@
 Verifies the analytic L'Hopital limit for E[S] when insertion rate equals
 deletion rate (lhopital-limits.tex, eq:ES-limit).  The E[S] formula
 E[S] = (numerator)/(lambda - mu) has a 0/0 singularity at lambda = mu.
-The code resolves this via L'Hopital's rule using JAX autodiff on a
-smooth beta/gamma reparameterization.
+The code resolves this via L'Hopital's rule, evaluating the closed-form
+second derivatives of sec:second-derivatives. It used autodiff on a smooth
+beta/gamma reparameterization until 2026-12-30; that route survives in the
+file as a test-only second opinion, which is what the first test below
+compares against.
 
 Tests cover:
 - E[S] at exact lambda=mu for various mu values
@@ -29,6 +32,7 @@ from tkfmixdom.jax.core.bdi import (
     _logP_wfst_smooth,
     _es_limit_analytic,
     _wfst_scores_smooth,
+    _WFST_GROUPS,
     ES_LHOPITAL_THRESHOLD,
     EQUAL_RATE_THRESHOLD,
 )
@@ -563,3 +567,391 @@ class TestMStepAtEqualRates:
         # M-step should not decrease LL (allowing small tolerance)
         assert float(lp_new) >= float(lp_old) - 0.1, (
             f"LL decreased: {float(lp_old):.6f} -> {float(lp_new):.6f}")
+
+
+# ---------------------------------------------------------------------------
+# The closed-form second derivatives at lambda == mu (sec:second-derivatives).
+#
+# These pin `_score_second_derivatives` itself. Until they were added the only
+# Python check on it was `test_vectors_on_disk_match_the_reference`, which
+# compares a regenerated reference against the committed JSON: a wrong constant
+# committed together with regenerated vectors passed the entire suite. The
+# equivalent Rust test is `the_second_derivatives_agree_with_finite_differences`
+# in `rust/tkf-train/src/lib.rs`; this is its twin, so neither language relies
+# on the other for the only safety net.
+# ---------------------------------------------------------------------------
+
+_SECOND_DERIV_SETTINGS = [
+    (0.0317, 1.0, 'fitted-rate'),
+    (1.0, 1.0, 'unit'),
+    (0.1, 0.01, 'short-branch'),
+    (2.0, 3.0, 'large-s'),
+    (1.0, 1e-3, 'small-s'),
+]
+
+
+@pytest.mark.parametrize('mu,t,name', _SECOND_DERIV_SETTINGS)
+def test_second_derivatives_match_nested_autodiff(mu, t, name):
+    """The closed-form table agrees with nested autodiff on the same log P.
+
+    `_logP_wfst_smooth` is the independent route: it builds beta and gamma
+    from the smooth reparameterization and lets JAX differentiate the
+    expression tree, where `_score_second_derivatives` evaluates limit
+    formulas in s = mu*t alone. The two share no algebra, so a single wrong
+    constant in either shows up here. A one-digit change to K_lm's bracket
+    (2s+5 -> 2s+4) moves this by 5% to 20%, far outside the tolerance.
+    """
+    from tkfmixdom.jax.core.bdi import (_logP_wfst_smooth,
+                                        _score_second_derivatives)
+
+    closed = _score_second_derivatives(mu, t)
+
+    # One group at a time, so a cancellation between groups cannot hide a
+    # wrong term. log_gamma is carried explicitly: it is multiplied by zero in
+    # every committed stats vector, so the conformance suites never reach it.
+    for idx, group in enumerate(_WFST_GROUPS):
+        counts = [0.0] * 6
+        counts[idx] = 1.0
+
+        def logp(lam, m):
+            return _logP_wfst_smooth(lam, m, t, *counts)
+
+        d2_ll = float(jax.grad(jax.grad(logp, argnums=0), argnums=0)(mu, mu))
+        d2_lm = float(jax.grad(jax.grad(logp, argnums=0), argnums=1)(mu, mu))
+
+        got_ll, got_lm = (float(v) for v in closed[group])
+        for got, want, which in ((got_ll, d2_ll, 'd2/dlam2'),
+                                 (got_lm, d2_lm, 'd2/dlam dmu')):
+            # Relative where the answer is large, absolute where it is small,
+            # and NOT max(|want|, 1.0): that floor made the comparison absolute
+            # for every entry below 1, so a log_gamma second derivative of the
+            # wrong sign and size passed as long as it stayed small.
+            #
+            # log_gamma's mixed entry still gets its own bound, but the reason
+            # inverted on 2026-12-29 and the bound tightened by four orders.
+            # It used to be 2e-6 because the closed form took log gamma as the
+            # complement of log(1-gamma), carrying a factor (1-gamma)/gamma
+            # ~ 2/s against a bracket that cancels to O(s): against 250-digit
+            # arithmetic that was off by 1.16e-6 relative at s=1e-3, 3.51e-04 at
+            # 1e-4, 7.22e-01 at 1e-5 and 4.68e+02 at 1e-6, the last an answer
+            # wrong by a factor of 470.
+            #
+            # log gamma = log N - log D is now differentiated directly instead,
+            # which has no such factor and holds to 3.2e-16 over s from 1e-6 to
+            # 10. So the closed form is now the MORE accurate route and what
+            # this bound has to accommodate is autodiff's own error: 3.14e-10
+            # relative at mu=1, t=1e-3 and 2.13e-10 at mu=0.1, t=1e-2, both
+            # measured against 80-digit arithmetic. 1e-8 clears that with two
+            # orders to spare while still catching a wrong term, a one-digit
+            # change to the bracket moving this entry by 5% or more.
+            if group == 'log_gamma' and which == 'd2/dlam dmu':
+                tol = 1e-8 * abs(want) + 1e-17
+            else:
+                tol = 1e-9 * abs(want) + 1e-17
+            assert abs(got - want) < tol, (
+                f'{group} {which} at mu={mu}, t={t} ({name}): '
+                f'closed form {got!r} against autodiff {want!r}')
+
+
+def test_underflowing_gamma_does_not_amplify_the_clamp():
+    """A vanishing gamma must not turn the 1e-30 floor into a 1e30 gain.
+
+    Regression test. The complement rule divides by 1-x, and for log gamma
+    x is 1-gamma, so 1-x is gamma itself. Clamping gamma to 1e-30 and then
+    dividing gave a derivative of 1e30 times the right size: at lambda=mu=1,
+    t=1e-18 with a D->I transition this returned E[S] = 2.5e23 where the true
+    value is 2.3e-18, with no warning, since the downstream guard only fires
+    on a negative E[S].
+
+    What this pins is the table, not E[S] end to end. At s = 1e-18 the result
+    is still wrong, by a different and older route: `_score_derivatives_general`
+    forms gamma by a quotient that cancels to exactly zero there, so the FIRST
+    derivative of log gamma saturates `ratio_gam`'s 1e-30 guard and returns
+    5e11. That is one of the two defects the module docstring lists as
+    outstanding, and the repair was measured and rejected (see CLAUDE.md). The
+    difference the guard here makes is that the failure is now loud: E[S] comes
+    back negative and the conservation check fires, where 2.5e23 was positive
+    and consistent-looking and tripped neither.
+    """
+    from tkfmixdom.jax.core.bdi import (_score_second_derivatives,
+                                        tkf91_stats_from_counts)
+
+    n = np.zeros((5, 5))
+    for a, b in zip([S, D, I, M, E][:-1], [S, D, I, M, E][1:]):
+        n[a][b] += 1.0
+    for state in (M, I, D):  # the limit presumes a flow
+        assert abs(n[:, state].sum() - n[state, :].sum()) < 1e-12
+
+    # The table itself: every entry finite and of ordinary size, where the
+    # clamped form gave -2.5e23 for log_gamma's d2/dlam2.
+    table = _score_second_derivatives(1.0, 1e-18)
+    for group, pair in table.items():
+        for which, value in zip(('d2/dlam2', 'd2/dlam dmu'), pair):
+            value = float(value)
+            assert math.isfinite(value), f'{group} {which} is not finite'
+            assert abs(value) < 1e6, (
+                f'{group} {which} = {value}: the 1e-30 floor is amplifying '
+                f'again (log_gamma read -2.5e23 before the guard went in)')
+
+    # End to end. This used to need a warning: the gamma group's complement was
+    # formed as 1 - (1 - gamma), which annihilates at gamma = 5e-19, so the
+    # second derivative came back 0 where it is -1/lam^2, the 1/lam in
+    # d log gamma/d lam had nothing to cancel against, and E[S] was -1.0 for a
+    # count matrix that conserves flow. With the accurate gamma handed to
+    # `_complement` the answer is of the right size, and no guard fires.
+    #
+    # It is not of the right sign. The true E[S] here is 2.33e-18, and reaching
+    # an O(t) answer from O(1) terms at t = 1e-18 asks f64 for eighteen digits
+    # of cancellation, which is its whole budget. That floor is conditioning,
+    # not a defect, so the bound below is on magnitude alone.
+    _, _, E_S = (float(v)
+                 for v in tkf91_stats_from_counts(n, 1.0, 1.0, 1e-18))
+    assert math.isfinite(E_S)
+    assert abs(E_S) < 1e-15, (
+        f'E_S = {E_S}: the gamma complement is cancelling again '
+        f'(this read -1.0 before the accurate gamma went in, and 2.5e23 '
+        f'before the clamp guard above it)')
+
+
+def test_gamma_has_finite_gradients_over_the_whole_grid():
+    """Every discarded branch of `tkf_gamma` must stay in range.
+
+    Regression test, and the only kind that would have caught this: the value
+    was right everywhere while the gradient was NaN over half the grid.
+    `_G_diff` computes three exact forms and selects one with `jnp.where`, which
+    evaluates both sides. Two of the three overflow outside their own region
+    (`exp(u)` and `_expm1_ratio2(m)` past 709.78, the 35-term power of m past
+    m ~ 1.1e9), and an `inf` that the forward pass discards still reaches the
+    backward pass as a NaN. At lambda=0.99998, mu=1, t=800 gamma was correct to
+    8e-17 with all three partials NaN; 550 of the 1001 cells below carried a
+    non-finite gradient. `train/tkf92_adam_fb.py` differentiates this path, so
+    that is a NaN in a training step with no value-level symptom.
+
+    The grid is the one `tkf_beta`'s docstring already cites.
+    """
+    from tkfmixdom.jax.core.bdi import tkf_gamma
+
+    grad = jax.grad(tkf_gamma, argnums=(0, 1, 2))
+    bad = []
+    for lam in np.logspace(-6, 6, 13):
+        for mu in np.logspace(-6, 6, 13):
+            if lam > mu:
+                continue
+            for t in np.logspace(-4, 6, 11):
+                value = float(tkf_gamma(float(lam), float(mu), float(t)))
+                assert 0.0 <= value <= 1.0, (
+                    f'gamma = {value} at lambda={lam:g}, mu={mu:g}, t={t:g}')
+                partials = [float(v) for v in grad(float(lam), float(mu),
+                                                   float(t))]
+                if not all(math.isfinite(v) for v in partials):
+                    bad.append((lam, mu, t, partials))
+    assert not bad, (
+        f'{len(bad)} of the grid cells give a non-finite gamma gradient, '
+        f'first at lambda={bad[0][0]:g}, mu={bad[0][1]:g}, t={bad[0][2]:g}: '
+        f'{bad[0][3]}')
+
+    # The point from the report, named so a future reader can find it.
+    partials = [float(v) for v in grad(0.99998, 1.0, 800.0)]
+    assert all(math.isfinite(v) for v in partials), partials
+
+
+@pytest.mark.parametrize('mu', [0.0317, 1.0, 10.0])
+def test_gamma_is_zero_at_zero_time(mu):
+    """At t=0 the second-derivative table must use gamma=0, not gamma=1.
+
+    `tkf_gamma` carries a |Phi| < 1e-30 -> 0 branch because 0 is the t -> 0
+    limit. An inlined quotient returns 1 there instead, which is a sign
+    inversion; the same inversion was a real bug in the Rust port once, and
+    the `zero-time` case in `bdi_primitives` pins the primitive against it.
+    This pins the second-derivative table's own copy.
+    """
+    from tkfmixdom.jax.core.bdi import _score_second_derivatives, tkf_gamma
+
+    assert float(tkf_gamma(mu, mu, 0.0)) == 0.0
+
+    table = _score_second_derivatives(mu, 0.0)
+    for group, (d_ll, d_lm) in table.items():
+        assert math.isfinite(float(d_ll)) and math.isfinite(float(d_lm)), (
+            f'{group} is not finite at t=0: {(float(d_ll), float(d_lm))}')
+
+
+def test_d2_log_gamma_survives_small_s():
+    """The mixed log gamma entry holds its digits as s = mu*t goes to zero.
+
+    This is the regression test for the complement route, which was replaced on
+    2026-12-29. That route reached d2 log gamma/dlam dmu from log(1-gamma) by
+    the chain rule, picking up a factor (1-gamma)/gamma ~ 2/s against a bracket
+    that cancels to O(s); the error therefore grew as 1/s, reaching 7.22e-01 at
+    s = 1e-5 and 4.68e+02 at 1e-6, an answer wrong by a factor of 470. Every
+    test in this file passed throughout, because they compare the two
+    implementations and the other route is autodiff, which loses its own digits
+    in the same place.
+
+    So this one does not compare implementations. It checks the RATE at which
+    the code approaches the exact small-s limits, which is the signature a
+    cancelling implementation cannot fake: the mixed entry approaches 17t^2/36
+    from below as O(s), so the relative gap divided by s must hold steady as s
+    falls, and the lambda^2 entry approaches -1/mu^2 as O(s^2). A route losing
+    digits as 1/s produces a ratio that grows by a decade per decade instead.
+    """
+    from tkfmixdom.jax.core.bdi import _score_second_derivatives
+
+    t = 1e-3
+    limit_lm = 17.0 * t * t / 36.0
+
+    ratios = []
+    for mu in (1e-1, 1e-2, 1e-3, 1e-4, 1e-5):
+        s = mu * t
+        d2 = _score_second_derivatives(mu, t)
+        got_ll, got_lm = (float(v) for v in d2['log_gamma'])
+
+        rel_lm = abs(got_lm - limit_lm) / abs(limit_lm)
+        ratios.append(rel_lm / s)
+
+        # O(s^2) for this one, so it is tiny over the whole range.
+        limit_ll = -1.0 / (mu * mu)
+        rel_ll = abs(got_ll - limit_ll) / abs(limit_ll)
+        assert rel_ll < 1e-8, (
+            f'd2 log gamma/dlam2 at mu={mu}, t={t} (s={s:.0e}) is {got_ll!r} '
+            f'against the limit -1/mu^2 = {limit_ll!r}: {rel_ll:.3e} relative, '
+            f'where the limit is approached as O(s^2) and so should be exact '
+            f'to about {s * s:.0e}')
+
+    # Measured 1.396 at every one of the five decades. A constant ratio is the
+    # whole point: bound it on both sides, since a ratio that COLLAPSES would
+    # mean the limit is being substituted rather than approached, and one that
+    # GROWS is the cancellation coming back.
+    for mu_exp, ratio in zip(range(1, 6), ratios):
+        assert 1.0 < ratio < 2.0, (
+            f'the gap to 17t^2/36 is {ratio:.4f} times s at mu=1e-{mu_exp}, '
+            f't={t}; it is 1.396 at every decade from s=1e-4 to 1e-8 when the '
+            f'limit is approached at the right order. The full set was '
+            f'{[round(r, 4) for r in ratios]}')
+    assert max(ratios) - min(ratios) < 1e-3, (
+        f'the ratio should be flat across decades, and is {ratios}')
+
+
+def test_the_gamma_bracket_matches_exact_arithmetic():
+    """`_gamma_d2_bracket` against 120-digit arithmetic, on both sides of its seam.
+
+    B(s) = (1/2 - s/6) - e^-s (1/2 + s/3 + s^2/12) vanishes to fourth order, so
+    the direct form keeps nothing at the small end: at s=1e-3 the answer is
+    -6.9e-15 out of terms of size 1/2, which is every digit gone. These pin that
+    the series is reached and that the two branches meet.
+
+    The s=2 case is here because it caught a real inaccuracy. The table ran to
+    twenty terms, which gives 2.66e-14 there against 2.70e-16 at twenty-four, and
+    s=2 is an ordinary point (mu=2 at t=1). The twin of this test in
+    `rust/tkf-train/src/scores.rs` found it in both implementations at once.
+    """
+    from tkfmixdom.jax.core.bdi import _gamma_d2_bracket
+
+    for s, want in ((1e-3, -6.940279166336041e-15),
+                    (0.5, -3.2316188576881206e-4),
+                    (2.0, -3.6336258188252368e-2),
+                    (5.0, -3.6196960807944656e-1)):
+        got = float(_gamma_d2_bracket(s))
+        rel = abs(got - want) / abs(want)
+        assert rel < 1e-14, f'B({s}) = {got!r} against {want!r}, {rel:.3e} relative'
+
+
+def test_the_gamma_bracket_branches_agree_where_they_meet():
+    """The series and direct forms of B(s) agree at the seam.
+
+    Both are evaluated AT the seam, not either side of it. Sampling
+    `seam - 1e-12` against `seam + 1e-12` measures the function's own slope
+    across that interval, which is 3e-12 relative here and swamps any step; the
+    first version of the Rust twin did that and failed on correct code.
+    """
+    import math
+    from tkfmixdom.jax.core.bdi import (_gamma_d2_bracket,
+                                        _GAMMA_BRACKET_COEFFS,
+                                        _GAMMA_BRACKET_SEAM)
+
+    s = _GAMMA_BRACKET_SEAM
+    series = _GAMMA_BRACKET_COEFFS[-1]
+    for c in reversed(_GAMMA_BRACKET_COEFFS[:-1]):
+        series = series * s + c
+    from_series = s * s * s * s * series / 12.0
+
+    alpha = math.exp(-s)
+    from_direct = (0.5 - s / 6.0) - (0.5 * alpha + alpha * s / 3.0
+                                     + (alpha * s) * (s / 12.0))
+
+    rel = abs(from_series - from_direct) / abs(from_direct)
+    assert rel < 1e-14, (
+        f'the branches disagree by {rel:.3e} at s={s}: series {from_series!r} '
+        f'against direct {from_direct!r}')
+    # And the function itself takes the series side there.
+    assert abs(float(_gamma_d2_bracket(s)) - from_series) < 1e-18
+
+
+def test_the_second_derivatives_stay_finite_at_large_s():
+    """N stays finite and accurate as s = mu*t grows.
+
+    Regression test for a NaN this function briefly carried. N was taken only
+    as s(Phi - s*R2), which cancels as s grows and reaches exactly zero from
+    s = 7.19e15; dividing by N^2 then gave NaN for both log gamma entries. The
+    answer is unharmed right up to that point, alpha = e^-s suppressing the
+    terms N divides, so no value-level test on a sane grid catches it. A
+    math-verifier review found it; N is now taken by complementary forms either
+    side of s = 1.
+
+    Past s = 1e100 the entries are genuinely unrepresentable, being O(t^2), so
+    the sweep stops there.
+    """
+    import numpy as np
+    from tkfmixdom.jax.core.bdi import _score_second_derivatives
+
+    for e in (12, 15, 16, 17, 20, 50, 100):
+        d2 = _score_second_derivatives(1.0, 10.0 ** e)
+        for key in ('log_gamma', 'log_1mbeta', 'log_beta', 'log_1mgamma'):
+            for i, which in enumerate(('d2/dlam2', 'd2/dlam dmu')):
+                v = float(d2[key][i])
+                assert np.isfinite(v), f'{key} {which} is {v!r} at s=1e{e}'
+
+
+def test_the_two_numerator_forms_agree_where_they_meet():
+    """The two forms of N agree at their crossover, s = 1.
+
+    Both are 9.4e-17 there, so a disagreement means an arm is wrong rather than
+    imprecise. Evaluated AT the crossover, for the reason the bracket's seam
+    test gives.
+    """
+    import math
+    from tkfmixdom.jax.core.bdi import _expm1_ratio2
+
+    s = 1.0
+    phi = -math.expm1(-s)
+    small = s * (phi - s * float(_expm1_ratio2(-s)))
+    large = phi - s * math.exp(-s)
+    assert abs(small - large) / abs(large) < 1e-15, (
+        f'the two forms of N differ at s={s}: {small!r} against {large!r}')
+    # 1 - (1+s)e^-s at s = 1 is 1 - 2/e.
+    assert abs(large - (1.0 - 2.0 / math.e)) / (1.0 - 2.0 / math.e) < 1e-15
+
+
+def test_log_one_minus_beta_matches_exact_arithmetic():
+    """log(1-beta)'s second derivatives, against 150-digit arithmetic.
+
+    These are exactly minus the log D pair: with u = (mu-lambda)t, the identity
+    u*r = expm1(u) gives 1-beta = e^u/(1+mu*t*r), so
+    log(1-beta) = u + log Phi - log D, and u is linear in lambda while Phi has
+    no lambda. The group took the complement chain rule until 2026-12-29 and
+    lost digits the same way log gamma did, reaching 1.0 relative at s=1e-8.
+    """
+    from tkfmixdom.jax.core.bdi import _score_second_derivatives
+
+    for mu, t, want_ll, want_lm in (
+            (1.0, 1.0, -1.0416666666666667e-1, 2.2916666666666666e-1),
+            (0.0317, 1.0, -1.000597385455454e-2, 4.797520307333424e-1),
+            (1.0, 0.1, -2.8236914600550964e-4, 4.414600550964187e-3),
+            (2.0, 1.0, -1.111111111111111e-1, 1.6666666666666666e-1),
+            (1.0, 1e-3, -3.327508322513318e-10, 4.993342488347483e-7)):
+        got = _score_second_derivatives(mu, t)['log_1mbeta']
+        for g, want, which in ((float(got[0]), want_ll, 'd2/dlam2'),
+                               (float(got[1]), want_lm, 'd2/dlam dmu')):
+            rel = abs(g - want) / abs(want)
+            assert rel < 1e-13, (
+                f'log_1mbeta {which} at mu={mu}, t={t}: {g!r} against '
+                f'{want!r}, {rel:.3e} relative')

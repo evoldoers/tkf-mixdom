@@ -387,8 +387,12 @@ fn the_substitution_generator_matches() {
 }
 
 /// The spectrum, which is a property of the generator and not of any route to
-/// it, so it must agree to the closed-form bound rather than the suite's
-/// cross-method one.
+/// it.
+///
+/// It is held to the suite's own tolerance, the same one the kernel gets. This
+/// comment claimed a tighter "closed-form bound" until 2026-12-29, which the
+/// code below does not apply; tighten the assertion or leave the claim out,
+/// rather than describing a bound that is not there.
 ///
 /// Eigen*vectors* are deliberately absent from the vectors and from this test.
 /// A degenerate eigenvalue has no unique eigenbasis, so an implementation can

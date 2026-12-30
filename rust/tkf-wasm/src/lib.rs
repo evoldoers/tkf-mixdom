@@ -112,8 +112,12 @@ fn to_usize(v: &[u32]) -> Vec<usize> {
 /// split is not a style preference: **`JsError::new` panics on a non-wasm
 /// target**, so a function that builds one cannot be tested by `cargo test` on
 /// the host at all. Keeping the construction in the outermost layer is what
-/// lets the tests at the foot of this file exercise every rejection here
-/// rather than only in a browser.
+/// lets the tests at the foot of this file reach the rejections here rather
+/// than only in a browser.
+///
+/// It does not follow that they reach all of them, and this said "every
+/// rejection" until 2026-12-29. Several inner paths have no test on either
+/// target; the split makes them reachable, not covered.
 type Fallible<T> = Result<T, String>;
 
 fn err(e: impl core::fmt::Display) -> String {
@@ -779,8 +783,11 @@ impl PosteriorSet {
     ///
     /// # Errors
     ///
-    /// If two pairs disagree about a sequence's length, which would leave the
-    /// product undefined.
+    /// If the set holds no pair that names a sequence, so the count the
+    /// transform divides by comes out zero. That is the one condition
+    /// [`consistency_transform`] checks; it does not compare the pairs'
+    /// lengths against each other, and this entry said it did until
+    /// 2026-12-29.
     #[wasm_bindgen]
     pub fn consistency(&mut self, iters: usize, n_seqs: usize) -> Result<(), JsError> {
         self.try_consistency(iters, n_seqs).map_err(js)
@@ -797,7 +804,16 @@ impl PosteriorSet {
     ///
     /// # Errors
     ///
-    /// If a pair's shape disagrees with the sequence lengths given.
+    /// In practice none: [`tkf_align::progressive_mea`] returns an error only
+    /// about refinement bipartitions, and this passes it none, so that branch
+    /// is unreachable from here. The `Result` is kept because the core's
+    /// signature has one and because [`PosteriorSet::refine`] shares it.
+    ///
+    /// This entry promised an error "if a pair's shape disagrees with the
+    /// sequence lengths given" until 2026-12-29. Nothing checks that: a pair
+    /// whose shape does not match its sequences indexes out of bounds, which
+    /// traps the instance rather than returning. Give lengths that match the
+    /// posteriors you loaded.
     #[wasm_bindgen(js_name = progressiveMea)]
     pub fn progressive_mea(&self, seq_lengths: &[u32]) -> Result<Msa, JsError> {
         self.try_progressive_mea(seq_lengths).map_err(js)

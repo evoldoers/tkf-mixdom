@@ -114,6 +114,12 @@ RATE_CASES = [
     ("short-time", 0.05, 0.06, 1e-3),
     ("long-time", 0.05, 0.06, 10.0),
     ("near-equal", 0.05, 0.050001, 0.7),
+    # |1 - kappa| = 1e-7, inside ES_LHOPITAL_THRESHOLD and outside the 1e-10 it
+    # replaced, so this case takes the limit branch where it used to take the
+    # quotient. Without it no vector lies anywhere in that window and the
+    # threshold could move either way unnoticed: `near-equal` above is at 2e-5,
+    # outside both settings.
+    ("just-inside-limit", 0.049999995, 0.05, 0.7),
     ("equal", 0.05, 0.05, 0.7),
     ("equal-short-time", 0.05, 0.05, 1e-4),
     ("equal-long-time", 0.05, 0.05, 20.0),
@@ -497,6 +503,11 @@ def suite_pair_hmm_viterbi():
     The reference is ``viterbi_2d``, which is a plain Python loop and is not
     jitted, so it works at real sequence length with no geometric padding.
     That is why these cases are small.
+
+    (The `dp-kernels` branch makes it a jitted anti-diagonal scan at padded
+    sizes with a host-side traceback, which is why those cases are small rather
+    than why they have to be. Whoever lands that branch rewrites this
+    paragraph; it describes the code in this tree, not that one.)
     """
     import jax.numpy as jnp
     from tkfmixdom.jax.dp.hmm import viterbi_2d
@@ -1096,98 +1107,47 @@ MSTEP_PRIORS = [
 ]
 
 
-# The statistics the rate M-step consumes, frozen rather than recomputed.
+# The statistics the rate M-step consumes, recomputed from the counts.
 #
-# They were produced once by `tkf91_stats_from_counts` on the RATE_CASES and
-# COUNT_CASES above, so they are realistic rather than invented: each entry is
-# what an E-step on those counts at those rates actually yields. They are
-# written out as literals because `--check` regenerates the suite, and
-# recomputing them would put `jax.grad` back in the path. Two JAX builds agree
-# on `E[S]` to about 1e-9 absolute, which for the cases where `E[S]` is small
-# is poor relative agreement, and the M-step divides by it. The result was a
-# suite that failed `--check` across builds by up to 1.3e-6 while the M-step
-# itself was innocent: perturbing its inputs by one ulp moves its output by
+# They were a frozen literal table until 2026-12-29, written out because
+# `--check` regenerates every suite and recomputing them would have put
+# `jax.grad` back in the path. That objection died with commit 669b8dc, which
+# took the statistics onto the closed forms: `tkf91_stats_from_counts` is now
+# pure jnp and recomputing it reintroduces no autodiff.
+#
+# Freezing them had already gone wrong by the time it was noticed. The table was
+# produced by the autodiff route and 669b8dc changed how the reference computes
+# the same quantities, so the two drifted apart by up to 3.7e-4 relative (at
+# `short-time`/`delete-only`, E_B 5.4976757005677419e-09 frozen against
+# 5.4997236233257662e-09 live) with nothing able to detect it: the suite read the
+# table, so its vectors stayed self-consistent with a stale input.
+#
+# The cross-build fragility that motivated freezing is real and is handled where
+# it belongs, by a floor on this suite's E_S input alone (CROSS_BUILD_FLOORS).
+# The M-step's own outputs stay at the suite tolerance, which is the thing these
+# vectors exist to pin: perturbing its inputs by one ulp moves its output by
 # 3.8e-13 relative at worst, measured over all 132 cases.
 #
-# They were produced with `jax_enable_x64` on, which `generate_all` turns on
-# and module import does not. A script that imports the reference directly and
-# forgets it gets float32 gradients and no warning: the first version of this
-# table was built that way and had `E_B` wrong in the fifth significant digit,
-# 0.0002966451644897533 against the correct 0.00029655958863746. The assertion
-# in the regeneration snippet below is there because the symptom is a plausible
-# number rather than an error.
-#
-# Freezing them puts the division of labour where it belongs. The statistics
-# suites pin counts to statistics; this one pins statistics to parameters;
-# nothing needs a single vector to pin both at once.
-MSTEP_STATS = {
-    ("typical", "single-match"): (0.00029655958863746, 0.00029655958863746, 0.500049139928051, 1.0, 1.0, 0.5),
-    ("typical", "match-run"): (0.0008896787659126576, 0.0008896787659126576, 2.500147419784161, 5.0, 1.0, 0.5),
-    ("typical", "with-indels"): (3.0015293576360143, 2.0015293576360143, 4.243003175940561, 8.0, 1.0, 0.5),
-    ("typical", "insert-only"): (4.000541399054942, 0.0005413990549419379, 0.9942895189177887, 0.0, 1.0, 0.5),
-    ("typical", "delete-only"): (0.0005413990549647738, 4.000541399054965, 0.9942895189185791, 4.0, 1.0, 0.5),
-    ("typical", "empty"): (0.00014827979431873, 0.0001482797943187296, 2.4569964025486498e-05, 0.0, 1.0, 0.5),
-    ("fast", "single-match"): (0.05196469613374777, 0.05196469613374777, 1.0159866779586604, 1.0, 1.0, 1.0),
-    ("fast", "match-run"): (0.1558940884012428, 0.15589408840124297, 5.047960033875979, 5.0, 1.0, 1.0),
-    ("fast", "with-indels"): (3.2617965081521993, 2.2617965081521993, 8.387621448375766, 8.0, 1.0, 1.0),
-    ("fast", "insert-only"): (4.089918405414143, 0.08991840541414309, 1.8733277993957063, 0.0, 1.0, 1.0),
-    ("fast", "delete-only"): (0.0899184054141392, 4.0899184054141395, 1.8733277993956947, 4.0, 1.0, 1.0),
-    ("fast", "empty"): (0.025982348066873884, 0.025982348066873873, 0.00799333897933019, 0.0, 1.0, 1.0),
-    ("slow", "single-match"): (1.9998000283408084e-08, 1.9998000283408084e-08, 0.10000000066656677, 1.0, 1.0, 0.1),
-    ("slow", "match-run"): (5.999400084964149e-08, 5.999400084968215e-08, 0.5000000019996999, 5.0, 1.0, 0.1),
-    ("slow", "with-indels"): (3.000000103321222, 2.0000001033212214, 0.849987503886107, 8.0, 1.0, 0.1),
-    ("slow", "insert-only"): (4.0000000366616675, 3.6661667213557306e-08, 0.1999900016660504, 0.0, 1.0, 0.1),
-    ("slow", "delete-only"): (3.666144013143738e-08, 4.00000003666144, 0.19999000143956666, 4.0, 1.0, 0.1),
-    ("slow", "empty"): (9.999000141704042e-09, 9.999000141701416e-09, 3.3328338190381085e-10, 0.0, 1.0, 0.1),
-    ("short-time", "single-match"): (2.999890005914022e-09, 2.999890005914022e-09, 0.0010000000009999432, 1.0, 1.0, 0.001),
-    ("short-time", "match-run"): (8.999670017986012e-09, 8.99967001800634e-09, 0.005000000002999833, 5.0, 1.0, 0.001),
-    ("short-time", "with-indels"): (3.000000015498316, 2.000000015498316, 0.008499954152186295, 8.0, 1.0, 0.001),
-    ("short-time", "insert-only"): (4.000000005499725, 5.499725540689874e-09, 0.001999963335841956, 0.0, 1.0, 0.001),
-    ("short-time", "delete-only"): (5.497675700567742e-09, 4.000000005497676, 0.0019999632948491442, 4.0, 1.0, 0.001),
-    ("short-time", "empty"): (1.4999450029265179e-09, 1.4999450029236062e-09, 4.999710226990391e-13, 0.0, 1.0, 0.001),
-    ("long-time", "single-match"): (0.22890329970975754, 0.2289032997097576, 10.64470723000146, 1.0, 1.0, 10.0),
-    ("long-time", "match-run"): (0.6867098991292702, 0.6867098991292702, 51.93412169000433, 5.0, 1.0, 10.0),
-    ("long-time", "with-indels"): (4.123461455007088, 3.1234614550070883, 84.28567375373206, 8.0, 1.0, 10.0),
-    ("long-time", "insert-only"): (4.3722915746732305, 0.3722915746732305, 17.945712373982314, 0.0, 1.0, 10.0),
-    ("long-time", "delete-only"): (0.37229157467324037, 4.37229157467324, 17.945712373982513, 4.0, 1.0, 10.0),
-    ("long-time", "empty"): (0.11445164985487855, 0.11445164985487853, 0.32235361500072574, 0.0, 1.0, 10.0),
-    ("near-equal", "single-match"): (0.0011974069325457193, 0.0011974069325457193, 0.7002761728797057, 1.0, 1.0, 0.7),
-    ("near-equal", "match-run"): (0.0035922207993719577, 0.0035922207993719646, 3.5008285186738117, 5.0, 1.0, 0.7),
-    ("near-equal", "with-indels"): (3.006163587868104, 2.0061635878681034, 5.931240166901472, 8.0, 1.0, 0.7),
-    ("near-equal", "insert-only"): (4.002176834313249, 0.0021768343132495954, 1.3843569351703113, 0.0, 1.0, 0.7),
-    ("near-equal", "delete-only"): (0.0021768343437817764, 4.002176834343782, 1.384356935780934, 4.0, 1.0, 0.7),
-    ("near-equal", "empty"): (0.0005987034661861235, 0.0005987034661861235, 0.000138086438118122, 0.0, 1.0, 0.7),
-    ("equal", "single-match"): (0.0011973832528180406, 0.0011973832528180406, 0.7002761674718198, 1.0, 1.0, 0.7),
-    ("equal", "match-run"): (0.003592149758454115, 0.0035921497584540663, 3.500828502415458, 5.0, 1.0, 0.7),
-    ("equal", "with-indels"): (3.0061634661835748, 2.006163466183573, 5.9312403381642325, 8.0, 1.0, 0.7),
-    ("equal", "insert-only"): (4.002176791465378, 0.0021767914653776643, 1.3843570853462006, 0.0, 1.0, 0.7),
-    ("equal", "delete-only"): (0.002176791465379878, 4.002176791465376, 1.384357085346216, 4.0, 1.0, 0.7),
-    ("equal", "empty"): (0.0005986916264090203, 0.0005986916264090221, 0.00013808373590991005, 0.0, 1.0, 0.7),
-    ("equal-short-time", "single-match"): (2.4999916666412368e-11, 2.49999166672594e-11, 0.00010000000000083334, 1.0, 1.0, 0.0001),
-    ("equal-short-time", "match-run"): (7.499974999584897e-11, 7.499974999839007e-11, 0.0005000000000025, 5.0, 1.0, 0.0001),
-    ("equal-short-time", "with-indels"): (3.000000000129166, 2.0000000001248104, 0.0008499995833243974, 8.0, 1.0, 0.0001),
-    ("equal-short-time", "insert-only"): (4.000000000045834, 4.5832962698074135e-11, 0.00019999966666550388, 0.0, 1.0, 0.0001),
-    ("equal-short-time", "delete-only"): (4.583302563346915e-11, 4.000000000037121, 0.00019999966666476652, 4.0, 1.0, 0.0001),
-    ("equal-short-time", "empty"): (1.24999583336297e-11, 1.2499958333846834e-11, 4.1667068665600403e-16, 0.0, 1.0, 0.0001),
-    ("equal-long-time", "single-match"): (0.6666666666666665, 0.6666666666666665, 23.33333333333333, 1.0, 1.0, 20.0),
-    ("equal-long-time", "match-run"): (2.0, 2.0, 110.0, 5.0, 1.0, 20.0),
-    ("equal-long-time", "with-indels"): (6.166666666666668, 5.166666666666668, 173.33333333333334, 8.0, 1.0, 20.0),
-    ("equal-long-time", "insert-only"): (5.0, 1.0, 35.0, 0.0, 1.0, 20.0),
-    ("equal-long-time", "delete-only"): (1.0000000000000009, 5.000000000000001, 35.000000000000014, 4.0, 1.0, 20.0),
-    ("equal-long-time", "empty"): (0.33333333333333326, 0.3333333333333332, 1.6666666666666643, 0.0, 1.0, 20.0),
-    ("pfam-tkf92", "single-match"): (0.00015643477986010575, 0.00015643477986010575, 0.40002077100921063, 1.0, 1.0, 0.4),
-    ("pfam-tkf92", "match-run"): (0.00046930433956141743, 0.0004693043395614105, 2.00006231302703, 5.0, 1.0, 0.4),
-    ("pfam-tkf92", "with-indels"): (3.0008071593488173, 2.0008071593488173, 3.395937959483886, 8.0, 1.0, 0.4),
-    ("pfam-tkf92", "insert-only"): (4.00028592748057, 0.0002859274805703839, 0.7967025941128226, 0.0, 1.0, 0.4),
-    ("pfam-tkf92", "delete-only"): (0.00028592748322582226, 4.000285927483226, 0.7967025941975119, 4.0, 1.0, 0.4),
-    ("pfam-tkf92", "empty"): (7.821738992998956e-05, 7.821738992998953e-05, 1.038550460329598e-05, 0.0, 1.0, 0.4),
-    ("pfam-mixfrag", "single-match"): (0.00018651457828048473, 0.00018651457828048473, 0.40002475539616394, 1.0, 1.0, 0.4),
-    ("pfam-mixfrag", "match-run"): (0.0005595437348075421, 0.0005595437348075438, 2.0000742661875033, 5.0, 1.0, 0.4),
-    ("pfam-mixfrag", "with-indels"): (3.0009622434689063, 2.0009622434689063, 3.3955751990210885, 8.0, 1.0, 0.4),
-    ("pfam-mixfrag", "insert-only"): (4.000340811246103, 0.0003408112461030337, 0.7964032218354739, 0.0, 1.0, 0.4),
-    ("pfam-mixfrag", "delete-only"): (0.00034081124589538554, 4.000340811245896, 0.7964032218295932, 4.0, 1.0, 0.4),
-    ("pfam-mixfrag", "empty"): (9.325728914020594e-05, 9.325728914020552e-05, 1.2377698080899525e-05, 0.0, 1.0, 0.4),
-}
+# `jax_enable_x64` must be on, which `generate_all` does and module import does
+# not. A script that imports the reference directly and forgets it gets float32
+# and no warning at all: the first version of the frozen table was built that way
+# and had E_B wrong in the fifth significant digit. The assertion below is there
+# because the symptom is a plausible number rather than an error.
+def _mstep_stats(rate_name, count_name, lam, mu, t, counts):
+    """(B, D, S, L, M, T) for one (rates, counts) pair, from the reference."""
+    import numpy as _np
+    from tkfmixdom.jax.core.bdi import (tkf91_stats_from_counts,
+                                        transition_count_groups)
+    import jax as _jax
+    assert _jax.config.read("jax_enable_x64"), (
+        "generate the vectors with jax_enable_x64 on: float32 statistics are "
+        "plausible numbers, not an error")
+    n = _np.asarray(counts, dtype=float)
+    B, D, S = (float(x) for x in tkf91_stats_from_counts(n, lam, mu, t))
+    groups = transition_count_groups(n)
+    L = float(groups["log_kappa"])
+    M = float(groups["log_1mkappa"])
+    return B, D, S, L, M, float(t)
 
 
 def suite_m_step_indel():
@@ -1197,7 +1157,8 @@ def suite_m_step_indel():
     cases = []
     for rate_name, _lam, _mu, _t in RATE_CASES:
         for count_name, _counts in COUNT_CASES:
-            B, D, S, L, M, T = MSTEP_STATS[(rate_name, count_name)]
+            B, D, S, L, M, T = _mstep_stats(rate_name, count_name, _lam, _mu, _t,
+                                            _counts)
             for prior_name, a_lam, a_mu, beta in MSTEP_PRIORS:
                 ins, dele = m_step_indel_quadratic(
                     B=B, D=D, S=S, L=L, M=M, T=T,
@@ -1333,11 +1294,41 @@ def _dumps(payload):
 # well conditioned quantity in the suites, and it is the only one that has
 # exceeded a suite tolerance across builds: CI measured absolute gaps of
 # 3.19e-10, 4.44e-10 and 5.69e-10 on values between 0.70 and 5.93, which is a
-# relative error of 1e-10 to 4e-10, against a 1e-10 suite tolerance. A real
-# numerics change is orders of magnitude larger than this floor: a changed
-# state in a Viterbi path is a gap of at least 1, and a changed scalar input
-# of at least 1e-3.
-CROSS_BUILD_FLOOR = 1e-8
+# relative error of 1e-10 to 4e-10, against a 1e-10 suite tolerance.
+#
+# The floor does NOT separate real changes from build noise in general, and an
+# earlier version of this comment claimed it did, on the grounds that a changed
+# Viterbi state is a gap of at least 1. That is true of a changed Viterbi state
+# and false of everything else: a precision defect shows up at exactly the scale
+# a floor hides. The floor is therefore confined to the one field whose
+# cross-build variance has been measured, and `_numeric_gap` is absolute, so a
+# value below the tolerance in play is not verified by this gate at all. Under
+# the declared tolerances 420 nonzero leaves across the suites sit in that
+# window; the Rust tests, which compare an independent implementation on one
+# machine, are what cover them.
+#
+# The floor is declared per (suite, field), and only where a cross-build gap has
+# actually been measured. A single blanket constant was wrong: the loosest suite
+# tolerance in the set is 1e-10, so `max(tolerance, 1e-8)` returned 1e-8 for
+# every field of every suite and the declared tolerances stopped reaching the
+# gate at all. Seven suites declare 1e-13 or 1e-12, so that was a loosening of
+# four to five orders on fields with no cross-build history, and it was loose
+# enough to pass a defect this repository has shipped and fixed: restoring
+# `1 - exp(-mu*t)` in place of `-expm1(-mu*t)` moves the `equal-short-time`
+# gamma vector by 2.178e-12, which fails the declared 1e-13 and passed at 1e-8.
+# Because `--check` is the only comparison between the live reference and the
+# committed vectors, that left no red signal anywhere.
+CROSS_BUILD_FLOORS = {
+    ("tkf91_stats", "E_S"): 1e-8,
+    ("tkf92_stats", "E_S"): 1e-8,
+    # `m_step_indel` takes the same statistics as its inputs, so they carry the
+    # same cross-build variance. Its own outputs, the two rates, stay at the
+    # suite tolerance: those are what this suite exists to pin, and one ulp on
+    # an input moves them by 3.8e-13 relative at worst over all 132 cases.
+    ("m_step_indel", "B"): 1e-8,
+    ("m_step_indel", "D"): 1e-8,
+    ("m_step_indel", "S"): 1e-8,
+}
 
 
 def _field_tol(suite, field):
@@ -1346,8 +1337,14 @@ def _field_tol(suite, field):
 
 
 def _check_tol(suite, field):
-    """The tolerance `--check` compares under, which is never tighter."""
-    return max(_field_tol(suite, field), CROSS_BUILD_FLOOR)
+    """The tolerance `--check` compares under, which is never tighter.
+
+    Only the fields in `CROSS_BUILD_FLOORS` are loosened, and only to the
+    measured cross-build gap. Every other field is compared under the tolerance
+    its own suite declares, which is what the Rust tests read.
+    """
+    return max(_field_tol(suite, field),
+               CROSS_BUILD_FLOORS.get((suite.get("suite"), field), 0.0))
 
 
 def _numeric_gap(a, b, path, field, tol, problems, label):
@@ -1452,6 +1449,27 @@ def _compare_suite(name, on_disk, built):
             worst = max(worst, _numeric_gap(
                 ref_exp[field], disk_exp[field], f"expected.{field}", field,
                 _check_tol(built, field), problems, label))
+        # Every other case-level key, compared the same way. Without this the
+        # comparison covered `name`, `notes`, `inputs` and `expected` alone, and
+        # two further keys exist and are read by the Rust tests: `in_place_gap`
+        # in all nine `consistency` cases gates the `discriminating >= 4`
+        # assertion that proves the suite can tell a synchronous round from an
+        # in-place one, and `kind` in all sixteen `mea` cases selects which
+        # routine each case exercises. Both could be set to anything with
+        # `--check` still passing. The byte-for-byte comparison this replaced
+        # covered them, and the hole would have grown with any new key.
+        structural = {"name", "notes", "inputs", "expected"}
+        for key in sorted(set(ref.keys()) | set(disk.keys())):
+            if key in structural:
+                continue
+            if key not in ref or key not in disk:
+                problems.append(
+                    f"{label}: case key {key!r} is "
+                    f"{'missing on disk' if key not in disk else 'not in the reference'}")
+                continue
+            worst = max(worst, _numeric_gap(
+                ref[key], disk[key], key, key,
+                _check_tol(built, key), problems, label))
     return problems, worst
 
 

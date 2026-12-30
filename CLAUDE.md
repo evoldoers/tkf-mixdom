@@ -9,7 +9,7 @@ the TKF family of sequence-evolution models, with the white paper that
 specifies them.
 
 - **`tex/tkf-mixdom-whitepaper.tex`** — **The TKF-MixDom White Paper**, the
-  technical reference, built by `tex/build.sh` (213 pages, clean: no undefined
+  technical reference, built by `tex/build.sh` (215 pages, clean: no undefined
   refs, no duplicate labels, no undefined citations). Every fragment in `tex/`
   belongs to it. When anything here says "the white paper", it means this.
   There is one document in `tex/` and one name for it.
@@ -128,7 +128,7 @@ Outside `jax/`, three directories carry the `tkf` CLI and what it dispatches to:
 
 - `tkfmixdom/cli/` — the `tkf` command. `main.py` parses and dispatches; `DELEGATES` maps each `train`/`prep` subcommand to the module it hands its arguments to, and `--print-command` prints that call. `commands.py` implements `align`, `tree` and `models`; `models.py` loads the cards. Nothing imports JAX at import time, so `tkf --help` works in a base install.
 - `tkfmixdom/scripts/` — **the eight former top-level scripts of `python/`**, moved here so an installed wheel carries them: `train_pfam.py`, `train_mixfrag_cherry_em.py`, `maraschino.py`, `build_mixfrag_cherry_counts.py`, `build_tkf92_cherry_counts.py`, `precompile_pairs.py`, `build_train_trees_subset.py`, `check_marcounts_integrity.py`, plus `make_model_card.py`. Import them as `from tkfmixdom.scripts.train_pfam import ...`; run them as `python -m tkfmixdom.scripts.train_pfam` or through `tkf`. **Do not re-create them at `python/` top level.**
-- `tkfmixdom/models/` — the inference-only cards `d2f1.npz` and `d5f1.npz`, built from the release checkpoints by `make_model_card.py`, which drops training state and `dom_Qs` (exactly `dom_S_exch * dom_pis`, verified before it is dropped). `tests/level2_structural/test_model_card.py` fails if the committed cards stop matching the stripper's `KEEP` list.
+- `tkfmixdom/models/` — the four inference-only cards `d2f1.npz`, `d3f1.npz`, `d4f1.npz` and `d5f1.npz` (this line named two until 2026-12-29, contradicting the four named above), built from the release checkpoints by `make_model_card.py`, which drops training state and `dom_Qs` (exactly `dom_S_exch * dom_pis`, verified before it is dropped). `tests/level2_structural/test_model_card.py` fails if the committed cards stop matching the stripper's `KEEP` list.
 
 `python/tutorials/` holds two runnable worked examples, executed by `tests/level3_thorough/test_tutorials.py`.
 
@@ -143,29 +143,29 @@ Outside `jax/`, three directories carry the `tkf` CLI and what it dispatches to:
 
 ### Conformance vectors and the Rust port (stage 3, started December 2026)
 
-- `tkfmixdom/conformance/` — generates JSON vectors from the JAX reference (`python -m tkfmixdom.conformance.generate`): 275 cases in five suites, with per-suite and per-field tolerances. **The vectors are generated, never hand-edited**; `tests/level4_rigorous/test_conformance_vectors.py` regenerates and diffs them, so a numerics change surfaces as a changed vector file.
-- `rust/` — the Rust workspace. `tkf-core` (BDI primitives, TKF91/TKF92 transition matrices) and `tkf-align` (emissions, banded anti-diagonal forward-backward, posteriors, expected transition counts) are done and conformant, both compile for the wasm32 target, and both read the vectors directly at `cargo test` time with no Python involved. `tkf-align` now has conformant Viterbi decoding (43 cases, score and exact path, including a `tied-match-states` case built to pin the lowest-index tie rule, since the TKF cases produce no ties) conformant MEA (16 cases: the pairwise DP, UPGMA, and the progressive merge end to end, with refinement) and the conformant consistency transform (9 cases). All four decoders of `fsa_anneal.py`'s progressive path are therefore ported; a checkpointed memory policy is not. **Compiling for wasm32 is not the same as producing a loadable module**: `tkf-core` and `tkf-align` declare no `[lib] crate-type`, so for them the wasm32 build emits `.rlib` files and no `.wasm` at all, and the `cargo build --target wasm32` step in CI checks only that the code holds no assumption that target breaks. **`tkf-wasm` is what emits the module** (added 2026-12-29): it declares `cdylib`, and `wasm-pack build` writes a 153 KB `.wasm` with a JavaScript loader and generated TypeScript. `tkf-train`, `tkf-gpu`, `tkf-cli` are not started. `rust/README.md` has the detail.
+- `tkfmixdom/conformance/` — generates JSON vectors from the JAX reference (`python -m tkfmixdom.conformance.generate`): 586 cases in thirteen suites, with per-suite and per-field tolerances, plus a per-(suite, field) cross-build floor that `--check` alone applies. This line read "275 cases in five suites", which it has not been for some time: re-count rather than edit the number by hand. **The vectors are generated, never hand-edited**; `tests/level4_rigorous/test_conformance_vectors.py` regenerates and diffs them, so a numerics change surfaces as a changed vector file.
+- `rust/` — the Rust workspace. `tkf-core` (BDI primitives, TKF91/TKF92 transition matrices) and `tkf-align` (emissions, banded anti-diagonal forward-backward, posteriors, expected transition counts) are done and conformant, both compile for the wasm32 target, and both read the vectors directly at `cargo test` time with no Python involved. `tkf-align` now has conformant Viterbi decoding (43 cases, score and exact path, including a `tied-match-states` case built to pin the lowest-index tie rule, since the TKF cases produce no ties) conformant MEA (16 cases: the pairwise DP, UPGMA, and the progressive merge end to end, with refinement) and the conformant consistency transform (9 cases). All four decoders of `fsa_anneal.py`'s progressive path are therefore ported; a checkpointed memory policy is not. **Compiling for wasm32 is not the same as producing a loadable module**: `tkf-core` and `tkf-align` declare no `[lib] crate-type`, so for them the wasm32 build emits `.rlib` files and no `.wasm` at all, and the `cargo build --target wasm32` step in CI checks only that the code holds no assumption that target breaks. **`tkf-wasm` is what emits the module** (added 2026-12-29): it declares `cdylib`, and `wasm-pack build` writes a 146 KB `.wasm` with a JavaScript loader and generated TypeScript. `tkf-train`, `tkf-gpu`, `tkf-cli` are not started. `rust/README.md` has the detail.
   - **`tkf-train` holds the BDI sufficient statistics** (added 2026-12-29):
     `E[B]`, `E[D]`, `E[S]` from TKF91 counts and the same plus the
     fragment-extension counts `F`/`E` from raw TKF92 chi counts, conformant
     over the `tkf91_stats` (66) and `tkf92_stats` (132) suites, which existed
     as vectors from the start and which no Rust test had read until now. The
     M-steps themselves are not started. **There is no autodiff in Rust**, so
-    `scores.rs` evaluates the closed-form derivative table directly, as the
-    reference now does, and that is the route the statistics take. `jet.rs`
-    carries value and first and second partials in the two rates through the
-    same expressions, and **has been reduced to the equal-rate limit alone**,
-    where `E[S]` needs second derivatives of log P that `scores.rs` does not
-    carry; `tkf91_stats_from_counts` builds a `Jet` only inside that branch.
-    It existed because the reference differentiated rather than evaluating the
-    closed forms, and most of that reason is gone (see the rule against
-    autodiff in the BDI statistics); `tex/lhopital-limits.tex`
-    `sec:second-derivatives` now carries the closed forms that would retire the
-    rest. An earlier version of this entry said "Do not replace it with
-    hand-derived formulas"; the hand-derived formulas are the paper's whole
-    point, and that instruction was wrong. While `Jet` stands, its second
-    derivatives are read only at `lambda == mu`, so a wrong term there moves 54
-    cases and nothing else. **The closed-form M-steps are
+    `scores.rs` evaluates the closed-form derivative tables directly, as the
+    reference now does, and that is the route the statistics take: first
+    derivatives from `score_derivatives`, and the two the equal-rate limit
+    needs from `score_second_derivatives`. **No `Jet` is built outside the
+    tests.** `jet.rs` is `#[cfg(test)]` and exists as an independent check on
+    those formulas, propagating partials through the expression tree of beta
+    and gamma where `scores.rs` evaluates limit formulas in `s = mu t` alone;
+    the two share no algebra, which is what makes the comparison in
+    `the_second_derivatives_agree_with_finite_differences` worth running. An
+    earlier version of this entry said "Do not replace it with hand-derived
+    formulas"; the hand-derived formulas are the paper's whole point, and that
+    instruction was wrong. A later version said `tkf91_stats_from_counts`
+    builds a `Jet` inside the equal-rate branch and that the closed forms
+    "would retire the rest"; both stopped being true on 2026-12-30. **The
+    closed-form M-steps are
     there too** (`mstep.rs`): the kappa-quadratic on the rates and the Beta
     posterior on the fragment extension, pinned by two new suites,
     `m_step_indel` (134) and `m_step_ext` (14), generated on 2026-12-29. The
@@ -207,21 +207,56 @@ Outside `jax/`, three directories carry the `tkf` CLI and what it dispatches to:
       plausible, wrong `E[S]` at `lambda == mu`, conserving to 1.6e-2 where a
       genuine path conserves to 1e-16. Away from the equal-rate point
       conservation is an identity whatever the counts.
-    - **The committed `E[S]` vectors are themselves accurate only to about
-      3e-10**, and not only near `lambda == mu`: `slow-delete-only` is at
-      `|1 - kappa| = 0.5` and is off by 2.3e-10, delete-heavy cases heading
-      the error list whatever their rates, which points at gamma being a
-      difference of two nearly equal quantities. The suite declares 1e-10, so
-      several cases are compared under a tolerance tighter than the numbers
-      themselves. `tkf-train` still meets it everywhere but the 18 near-equal
-      `E[S]`, which get 3e-9. `python/checks/near_equal_es_check.py` is the
-      standard-library oracle that measured this and CI runs it as a guard.
+    - **The committed `E[S]` vectors near `lambda == mu` are accurate to about
+      5e-10**, and away from it to 5e-13. The suite declares 1e-10, so the
+      near-equal cases are compared under a tolerance tighter than the numbers
+      themselves; `tkf-train` meets it everywhere else, and those cases get
+      `NEAR_EQUAL_ES_TOL`, which is **5e-10**.
+      `python/checks/near_equal_es_check.py` is the standard-library oracle
+      that measures this, and CI runs it as a guard.
+
+      This entry read "accurate only to about 3e-10, and not only near
+      `lambda == mu`", citing `slow-delete-only` at `|1 - kappa| = 0.5` as off
+      by 2.3e-10 and concluding that delete-heavy cases head the error list
+      whatever their rates. That was measured before the closed forms went in
+      and no longer holds: the 42 cases away from equal rates now sit at
+      5.202e-13 worst, so the error is confined to the approach to equal rates.
+      It also said those cases "get 3e-9", contradicting this same file further
+      down; the constant has been 5e-10 since 669b8dc. Re-run the check before
+      quoting either figure again.
   - **`tkf-core` now carries the GTR substitution model** (`subst.rs`), so a browser needs no matrix exponential in JavaScript. `GtrFactor` diagonalizes `D^{1/2} Q D^{-1/2}` by cyclic Jacobi once and serves every branch length from the factorization; `expm` is a degree-13 Padé scaling-and-squaring for any matrix, reversible or not, which is the method the JAX reference uses and therefore the one the vectors were generated by. The `gtr_subst` suite (7 cases, tolerance 1e-12) pins the generator, the spectrum, the mean rate and `exp(Qt)` at eight times. LG08 is embedded, checked entry by entry against the reference's copy. **Never reach `exp(Qt)` by diagonalizing `Q` with a general eigensolver**: for a Jukes-Cantor exchangeability the generator is exactly `c(1 pi^T - I)`, so an eigenvalue has multiplicity `A-1` for every `pi`, and discarding the imaginary part of a conjugate pair leaves two bit-identical columns that `inv` turns into NaN without complaint. A non-symmetric `S` and a non-positive `pi` are **refused, not repaired**, for reasons measured in the module header.
   - **`tkf-wasm` is in two layers, and the reason is not style.** `JsError::new` panics off the wasm32 target, so a function that builds one cannot be reached by `cargo test` on the host. Every fallible operation is a plain Rust function returning `Result<T, String>` with a one-line `#[wasm_bindgen]` wrapper that converts; the host tests reach the rejections through the inner layer and `tests/node.mjs` reaches the glue through a real built module. `wasm-bindgen` is that crate's dependency alone, so the two libraries stay dependency-free. One thing there is deliberately not faithful to the reference and is documented rather than approximated: **iterative refinement takes its bipartitions from the caller**, the reference drawing them from a seeded NumPy generator that would have to be reimplemented rather than ported.
   - **`tkf-align`'s DP is scaled, not logarithmic**: each anti-diagonal is divided by its largest entry and the logs accumulate, so no `exp`/`ln` sits in the inner loop. Per-cell scaling does not work, because a Match reads diagonal `k-2` while an Insert and a Delete read `k-1`, so one cell's predecessors carry different accumulated factors. This is the one place the two implementations differ in method; worst disagreement across the 42 DP cases is 2.0e-14 against a 1e-10 tolerance, measured and pinned by `the_dp_agrees_with_room_to_spare`.
   - `band.rs` is adapted from `~/frameup/legacy/rust-vgm/src/band.rs`, which is model-independent window and wavefront arithmetic. Nothing else came from there: the codon model, the frameshift slips, the annotation phase machinery and the genetic code stayed put. That crate's `transitions.rs` reaches β and γ by a different algebraic route and agrees with `tkf-core` to 1e-16 against 60-digit arithmetic, so it is a useful second opinion, independent of the JAX vectors.
 
 **λ=μ is an improper point for the TKF pair HMM, not only for MixFrag's cherry EM.** The transition-to-End column is (1−β)(1−κ), which vanishes identically at κ=1, so the chain never terminates and P(x,y)=0 for every finite pair: the sequence-length process is null recurrent. The reference returns its −1e30 sentinel and a plain-log implementation returns −inf, both being log 0. The `pair_hmm_dp` vectors therefore stop at κ = 1 − 2e-5; the transition matrices at λ=μ are pinned separately, where they are finite.
+
+**`ES_LHOPITAL_THRESHOLD` is 1e-6, not the 1e-10 it was until 2026-12-29.**
+The two E[S] routes fail in opposite directions, so the setting is a minimax:
+the exposure quotient loses digits as eps shrinks and the limit's
+O(|1-kappa|) error shrinks with it. Against 120-digit arithmetic over five
+flow-conserving paths, six (mu, t) and ten |1-kappa|, the worst relative error
+is 1.67e-03 at 1e-10, 1.38e-04 at 1e-9, 2.75e-05 at 1e-8, 3.37e-06 at 1e-7,
+**3.32e-07 at 1e-6** and 3.76e-07 at 1e-5, so 1e-6 is the optimum and 1e-10 was
+the worst of the six by about 5000x. The worst case is an I/D alternating path
+at mu=1, t=0.01, which a single-path grid misses: measured on one path this
+analysis puts the optimum at 1e-7 instead. The Rust constant must match.
+The `just-inside-limit` rate case (|1-kappa| = 1e-7) exists so that some vector
+lies inside the window; `near-equal` is at 2e-5 and is outside both settings, so
+before it was added nothing pinned the branch anywhere in the window.
+
+**`tkf_gamma`'s `_G_diff` must hold its arguments in range where its answer is
+discarded** (fixed 2026-12-29). `jnp.where` evaluates both sides, and an `inf`
+the forward pass throws away still reaches the backward pass as a NaN. Two of
+`_G_diff`'s three exact forms overflow outside their own region, so the value
+was right everywhere while **550 of the 1001 cells with kappa <= 1 returned a
+non-finite gradient**: at lambda=0.99998, mu=1, t=800 gamma is right to 8e-17
+and all three partials were NaN. `train/tkf92_adam_fb.py` differentiates this
+path, so that is a silent NaN in a training step.
+`test_gamma_has_finite_gradients_over_the_whole_grid` is the regression test,
+and it is the only kind that catches this: every value-level test passed
+throughout. Clamping changes no selected value, the G-difference form never
+being reached past mu*t = 100 or lambda*t = 1.
 
 **The two `bdi.py` accuracy findings are fixed** (2026-12-28, with
 math-verifier review, which the project's rule on this file requires).
@@ -249,7 +284,7 @@ Two things the review turned up, both verified independently before acting:
   region.
 - The new form overflows for εt past 709.78, and the product tr overflows
   below that, so **εt is capped at 300** in both implementations. β is λ/μ
-  to within 1e-130 from εt≈40 upward, so the cap does not change a value. Without
+  to 2.0e-28 at εt=40 and exactly from εt≈100 upward, so the cap does not change a value. (This read "to within 1e-130 from εt≈40", which attaches the bound to the wrong threshold.) Without
   it β is NaN in 3,438 cells of that grid; capping at 700 still leaves 192.
 
 **`score_derivatives` is branch-free too** (2026-12-29, with math-verifier
@@ -263,7 +298,11 @@ cancel symbolically:
     ∂log β/∂λ = 1/λ + t(h-r)/(r(1+μtr))    ∂log β/∂μ = -t·e^u·h/(r(1+μtr))
 
 Both are regular at ε=0, where h(0)=1/2 and r(0)=1 return the published limits.
-Accurate to 1.8e-15 over twelve decades of μ and t and sixteen of |1-κ|, and it
+Accurate to 2.52e-15 (∂/∂λ) and 3.06e-15 (∂/∂μ) over twelve decades each of μ
+and t and sixteen of |1-κ|, worst at μ=1e-5, t=1e6, |1-κ|=0.01. (This read
+1.8e-15, measured off a grid that missed `_expm1_ratio2`'s seam at x = ±0.1
+exactly, where the helper's own error is 2.34e-15 and not the 4.5e-16 its
+docstring claimed.) It
 repairs t=0, which used to give 1/λ + 1/(μ-λ). `_expm1_ratio2` is the new
 helper; its series/quotient seam at |u| = 0.1 is the worst case, so do not
 quote a figure measured only inside the series.
@@ -300,21 +339,26 @@ annihilates and 0 × inf does not. Large u needs t ≈ 3e4 at the fitted rates;
 t = 0 is an ordinary zero-length branch with a conformance case. Do not adopt
 either without re-measuring both ends.
 
-The blast radius is small, and smaller than the review first supposed: the
-production statistics path takes its scores by autodiff
-(`_wfst_scores_smooth`), `_es_numerator` has no callers at all, and
-`train_pfam.py`'s only call sits inside an `if E_S < 0:` logging block, so
-`_score_derivatives_general` reaches production through `vjp.py`'s three
-backward passes alone. For the same reason **the Φ repair does not yet reach
-the statistics**: `_logP_wfst_smooth` still forms 1-α by subtraction and
-`jax.grad` differentiates that. `_score_derivatives_limit` also still forms it
-by subtraction, and stays that way deliberately, being the independent
-transcription of the published equal-rate table that one test reads as a second
-opinion.
+**This paragraph described the code as it stood before 669b8dc and is kept for
+the history alone.** It said the production statistics path takes its scores by
+autodiff (`_wfst_scores_smooth`), so `_score_derivatives_general` reached
+production through `vjp.py`'s three backward passes alone, and that the Φ repair
+therefore did not reach the statistics. Both stopped being true on 2026-12-29:
+`tkf91_stats_from_counts` calls `_wfst_scores`, the closed-form route, and
+nothing in production reaches `_wfst_scores_smooth` at all. Read the sections
+above for the current arrangement, not this one. `_es_numerator` still has no
+callers, and `train_pfam.py`'s only call still sits inside an `if E_S < 0:`
+logging block. `_score_derivatives_limit` still forms 1-α by subtraction, and
+stays that way deliberately, being the independent transcription of the
+published equal-rate table that one test reads as a second opinion.
 
-Two tests went vacuous and were left in place deliberately:
-`test_score_derivative_continuity` now measures a jump that is identically
-zero, and `test_limit_derivatives_match_numerical_limit` now checks the limit
+One test went vacuous and was left in place deliberately; the other was repaired:
+`test_score_derivative_continuity` was repaired instead on 2026-12-29: its
+0.5 absolute bound was four orders looser than the step smoothness alone takes
+across that interval, so a reintroduced branch would have had to move a
+derivative by half its own size to fail it. It now sweeps every threshold the
+code has used and bounds the relative step at 1e-3 against a measured 1.09e-04.
+Meanwhile `test_limit_derivatives_match_numerical_limit` now checks the limit
 transcription against an exact general path rather than the reverse.
 
 The vectors still carry both `beta`/`beta_smooth` and `gamma`/`gamma_smooth`,
@@ -322,16 +366,35 @@ now equal everywhere; `the_two_forms_are_identical` in
 `rust/tkf-core/tests/conformance.rs` fails if a threshold switch comes back.
 Every suite holds to 1e-13 with no per-field loosening left.
 
-**`generate --check` compares under its own floor, `CROSS_BUILD_FLOOR = 1e-8`,
-and not the suite tolerances.** The two comparisons are not the same guarantee.
-The Rust tests read the committed vectors on one machine, so they hold to the
-suite's own tolerance; `--check` regenerates the reference, and in CI that
-happens under jax 0.12 and numpy 2.6 against vectors generated here under 0.4
-and 2.4. E[S] near lambda = mu sets the floor, being a L'Hopital limit in the
-second derivatives of log P and so the least well conditioned quantity in the
-suites: CI measured gaps of 3.19e-10, 4.44e-10 and 5.69e-10 on values from 0.70
-to 5.93, past the 1e-10 suite tolerance. The floor is two orders above that and
-still far below any real change, since a changed Viterbi state is a gap of 1.
+**`generate --check` loosens its comparison for named fields only,
+`CROSS_BUILD_FLOORS`, and compares everything else under the suite's own
+tolerance.** The two comparisons are not the same guarantee. The Rust tests read
+the committed vectors on one machine, so they hold to the suite's own tolerance;
+`--check` regenerates the reference, and in CI that happens under jax 0.12 and
+numpy 2.6 against vectors generated here under 0.4 and 2.4. E[S] near
+lambda = mu is what needs the room, being a L'Hopital limit in the second
+derivatives of log P and so the least well conditioned quantity in the suites:
+CI measured gaps of 3.19e-10, 4.44e-10 and 5.69e-10 on values from 0.70 to 5.93,
+past the 1e-10 suite tolerance. The floored fields are `E_S` in the two stats
+suites and the `B`, `D`, `S` inputs of `m_step_indel`, which are the same
+statistics.
+
+**This was a single blanket `CROSS_BUILD_FLOOR = 1e-8` until 2026-12-29, and
+that was a defect.** The loosest suite tolerance in the set is 1e-10, so
+`max(tolerance, 1e-8)` returned 1e-8 for every field of every suite and the
+declared tolerances stopped reaching the gate at all: a four-to-five order
+loosening on the seven suites declaring 1e-13 or 1e-12. It was loose enough to
+pass a defect this repository has shipped and fixed, restoring
+`1 - exp(-mu*t)` in place of `-expm1(-mu*t)` moving the `equal-short-time`
+gamma vector by 2.178e-12, and `--check` is the only comparison between the live
+reference and the committed vectors. The comment then claimed the floor stays
+"far below any real change, since a changed Viterbi state is a gap of 1", which
+is true of a changed Viterbi state and false of everything else: a precision
+defect appears at exactly the scale a floor hides. `_compare_suite` also
+compared only `name`, `notes`, `inputs` and `expected`, so the case-level
+`in_place_gap` and `kind` keys that the Rust tests read went unchecked and could
+be set to anything; it now walks every key.
+
 `--check` compared the serialized JSON byte for byte until 2026-12-28, which
 failed on nine of ten suites for this reason and had nothing to do with the
 numerics. Two degenerate
@@ -389,6 +452,16 @@ All JIT-compiled DP functions must pad input sequences to geometric bin sizes so
 - Run DP core at padded size, extract results at real positions
 - Implemented in `jax/dp/hmm.py` (`_pad_to_bin`, `_pad_seq`, `_emit_mask`)
 
+**This section is owned by the `dp-kernels` work, not by this file's author.**
+It was briefly rewritten here on 2026-12-29 to say the padding bought no cache
+reuse, measured as seven compiled variants for seven distinct `(Lx, Ly)`,
+together with a note that `viterbi_2d` was an unjitted triple-nested Python
+loop timed at 15.9 s (L=30) and 73.7 s (L=60). Both were true of the code as it
+stood and both were then fixed on the `dp-kernels` branch, which moves padding
+outside the jit into `jax/util/padding.py` and makes `viterbi_2d` a jitted
+anti-diagonal scan. Whoever lands that branch should replace this paragraph
+with the real description; until then, do not re-measure against this text.
+
 The bins are `_GEOM_BINS` in that file: every integer to 8, then a factor of
 `BIN_MULTIPLIER = 1.2` from `BIN_BASE = 4`, giving 44 entries that end at
 4899, above which `_pad_to_bin` falls back to the next power of two:
@@ -422,7 +495,11 @@ probabilities and correctness rests entirely on the NEG_INF mask.
   cores, because the backward inner scan does not clamp where the forward
   one does; it is harmless, since drift only moves downward, a sentinel plus
   a finite number is the sentinel exactly, and overflow would need ~3.4e8
-  additions in f32.
+  additions in f32. **That drift does not reach `log_prob`**, which is built
+  from the forward chart and comes out as exactly NEG_INF on every zero-mass
+  case the tests reach, so do not cite the 131x figure as the reason
+  `_zero_if_no_mass` compares against half the sentinel; the margin is a
+  margin.
 - **The fill stays at residue 0.** Three `_pad_seq` call sites have no
   `_emit_mask` beside them (`train/likelihood.py:129`, `:249`,
   `tree/fsa_anneal.py:1207`), which is what a grep flags, but all three are
@@ -447,11 +524,24 @@ boundaries, not synthetic: `t=0` is a zero-length branch, and `ext -> 1` is
 the fragment-never-ends boundary that `r <- F/(F+E)` hits exactly whenever
 `E` is zero. The fix zeroes both outputs when `log_prob` is at the
 sentinel, leaving the healthy path bit-identical in value and gradient.
+
+**It went into `forward_backward_2d` alone, and four siblings had the identical
+defect**: `forward_backward_1d`, `forward_backward_1d_associative`,
+`forward_backward_1d_padded` and `forward_backward_2d_banded` all normalize by
+subtracting the same `log_prob`. All five now share `_zero_if_no_mass`, which
+carries the reasoning; `test_every_forward_backward_guards_its_outputs` fails
+if a sixth appears without it. When a guard like this goes in, check the
+siblings in the same module before closing the item.
+
 Regression tests: `TestZeroMassChart` in
 `tests/level2_structural/test_dp.py`, and
 `an_impossible_machine_yields_no_counts` plus
 `a_fragment_that_never_ends_yields_no_counts` in `rust/tkf-align/src/dp.rs`,
 where the scaled DP reaches the same condition and refuses outright.
+`test_the_gradient_stays_finite` is parametrized over the zero-mass settings as
+well as a healthy chart; it ran on a healthy chart alone until 2026-12-29 and so
+pinned nothing about the guard, `jnp.where` being exactly the construct that can
+turn a finite gradient into a NaN.
 
 ### Exact MixDom Baum-Welch via chain restoration
 
@@ -610,7 +700,7 @@ When an analytic score derivative is unstable, **fix the expression**, do not
 route around it. Removing a 0/0 is nearly always possible by rewriting the
 quotient: for the beta terms, with `u = (mu-lam)t`, `r = expm1(u)/u` and
 `h = (e^u-1-u)/u^2`, the poles cancel symbolically and the result is good to
-1.8e-15. If you believe a closed form genuinely cannot be stabilised, say so and
+2.5e-15. If you believe a closed form genuinely cannot be stabilised, say so and
 ask rather than substituting autodiff.
 
 Audited 2026-12-29. The forward-backward E-steps are clean: of 52 E-step
@@ -624,18 +714,130 @@ then takes it with a nested `jax.grad` rather than with the closed form in
 `tkf91_stats_from_counts` and is the live entry point, with 29 production call
 sites. The closed-form route (`_es_numerator`, `_wfst_scores_general`) was the
 DEAD code, which is how `_score_derivatives_general` kept 1/eps poles and a
-gated L'Hopital switch until they were removed on 2026-12-29.
+gated L'Hopital switch until they were removed on 2026-12-29. All four of those
+routes were taken off `jax.grad` over 2026-12-29 and 2026-12-30; this paragraph
+describes what was found, not what the file does now.
 
 **Both general routes now take the closed forms** (2026-12-29).
 `tkf91_stats_from_counts` and the vmapped `_bdi_general_core` both call
 `_wfst_scores`, and `score_derivatives` is pure jnp so the batch path still
 vmaps. The two routes agreed to 3e-15 before the switch, and the closed form
-is about 38x cheaper per scalar call, since it traces nothing. **What remains
-on `jax.grad` is the equal-rate limit alone**: `_es_limit_analytic` and
-`_bdi_limit_core`, which need the second derivatives of log P.
-`ES_LHOPITAL_THRESHOLD` is 1e-10, so that branch is reached only within
-|1-kappa| < 1e-10. `tex/lhopital-limits.tex` now carries the closed forms that
-would retire it, under `sec:second-derivatives`.
+is about 38x cheaper per scalar call, since it traces nothing.
+
+**The equal-rate branch followed on 2026-12-30, so no BDI statistic is now
+reached by autodiff in either implementation.** `_score_second_derivatives`
+carries the two second derivatives `eq:ES-limit` needs, `_es_limit_core`
+assembles E[S] from them, and `_es_limit_analytic` and `_bdi_limit_core` both
+call it. The Rust twin is `scores::score_second_derivatives`.
+
+**The log gamma entry of that table no longer takes the complement route**
+(fixed 2026-12-29, math-verifier reviewed). It had been reached from
+`log(1-gamma)` by the chain rule, which carries a factor
+`(1-gamma)/gamma ~ 2/s` against a bracket that cancels to O(s), so the loss
+went as 1/s: against 250-digit arithmetic, 1.16e-6 relative at s = mu*t = 1e-3,
+3.51e-4 at 1e-4, 7.22e-01 at 1e-5 and **4.68e+02 at 1e-6**, an answer wrong by a
+factor of 470. The `dlambda^2` entry was unaffected at 1.9e-15, the cancellation
+living in the mixed one.
+
+`log gamma = log N - log D` is differentiated directly instead, which has no
+such factor. Writing s = mu*t, alpha = e^-s, Phi = -expm1(-s), and using
+`1 - gamma = m*r/D` exactly (because `Phi + alpha = 1`):
+
+    N = Phi - s*alpha       N_l = N_m = s*alpha*t/2
+                            N_ll = -s*alpha*t^2/3
+                            N_lm = alpha*t^2*(1/2 - s/6)
+    D = (1+s)*Phi           d2 log D/dl^2  =  t^2*s*(4+s)/(12*(1+s)^2)
+                            d2 log D/dl dm = -t^2*(6+4s+s^2)/(12*(1+s)^2)
+
+so `(N_ll*N - N_l^2)/N^2` and `(N_lm*N - N_l*N_m)/N^2` give the two entries. N
+is `gam_num`, which the function already formed cancellation-free. The mixed
+numerator needs the bracket
+`B(s) = (1/2 - s/6) - alpha*(1/2 + s/3 + s^2/12)`, which vanishes to **fourth**
+order, and `_gamma_d2_bracket` takes it by series below s = 2 and directly
+above. Accuracy is now 2.2e-15 (dl^2) and 2.2e-16 (dl dm) over s from 1e-6 to
+10, so the closed form beats the autodiff it replaced (3.14e-10 at s=1e-3) by
+about 1e7 as well. The small-s limits are -1/mu^2 and 17t^2/36.
+
+**No conformance vector reaches this entry**, which is why the defect survived
+a conformant port: `log_gamma` is multiplied by zero in every committed stats
+case, and regenerating after the fix moved nothing (worst gap 0.00e+00). It is
+pinned instead by
+`test_the_log_gamma_second_derivatives_match_exact_arithmetic` and
+`the_log_gamma_limits_are_approached_at_the_right_order` in both
+implementations. The limit tests assert the ORDER of approach, O(s) for the
+mixed entry and O(s^2) for the other, which is the signature a cancelling
+implementation cannot fake; a magnitude bound alone would have passed the old
+route at s = 1e-3.
+
+**Twenty series terms were not enough and twenty-four are.** At s = 2 the
+truncation is 2.66e-14 against 2.70e-16, and s = 2 is an ordinary point,
+mu = 2 at t = 1. Both implementations shipped twenty for about an hour;
+`the_bracket_matches_exact_arithmetic` caught it in both at once, which is the
+argument for pinning a helper against exact arithmetic rather than only
+pinning what calls it. A seam test that samples either SIDE of the seam
+measures the function's own slope, 3e-12 relative across 2e-12 of s, and fails
+on correct code: compare the two branches AT the seam.
+
+Two earlier versions of this paragraph quoted worst-case figures that do not
+reproduce: "2.0e-13 against 2.6e-12" from seven paths at three (mu, t), then
+"1.2e-14 for s = mu t >= 0.01" with autodiff "marginally ahead, 1.2e-4 against
+1.9e-4 at s = 1e-6". Neither grid was wide enough, and the second is off by
+about sixty-fold at the project's own rates. **Measure over several
+flow-conserving paths and several (mu, t) before quoting a worst case here**;
+one path at one (mu, t) has given a wrong answer, and a wrong direction, twice.
+Only
+`_wfst_scores_smooth` still calls
+`jax.grad`, and nothing in production reaches it; the tests keep it as a second
+opinion. The write-up is `sec:second-derivatives` in
+`tex/lhopital-limits.tex`.
+
+**`jet.rs` is now test-only and gated behind `cfg(test)`.** CLAUDE.md used to
+say it should be deleted once the reference stopped differentiating. It was
+kept instead, because its role changed: it no longer reproduces autodiff, it
+independently checks the closed forms, propagating partials through the
+expression tree of beta and gamma where `scores.rs` evaluates limit formulas in
+`s = mu t` alone. The two share no algebra, and
+`the_second_derivatives_agree_with_finite_differences` compares them at 1e-9.
+Deleting it remains a one-line change if that second opinion stops earning its
+keep.
+
+**Two autodiff uses survive, and neither is a BDI sufficient statistic.**
+Recorded so nobody has to rediscover them. (1) `_wfst_scores_smooth` in
+`bdi.py` still calls `jax.grad`; nothing in production reaches it and the tests
+keep it as a second opinion against the closed forms. (2)
+`train/mixfrag_cherry_em.py` takes `jax.value_and_grad` of `_bin_indel_logZ`
+at lines 457 and 507, which is the supplement B.6 **score identity**: the
+E-step reads `n_ab = dlogZ/dlog tau_ab`, `F_f = d/dlog r_f`, `E_f = d/dlog s_f`
+off a per-bin log-partition. That is differentiating a partition function to
+get expected counts, not converting counts into B, D and S, so the rule above
+does not reach it; the statistics it feeds then go through
+`tkf91_stats_from_counts`, which is closed-form. **It is still a place a
+non-JAX port would need autodiff**, so if MixFrag is ever ported, this is the
+piece with no closed form behind it. Raised rather than changed: deciding
+whether B.6 should acquire one is a modelling question, not a cleanup.
+
+**Only two derivatives are needed and nothing purely in mu.** `eq:ES-limit`
+reads `d2/dlambda dmu` and `d2/dlambda^2`, so the tables carry two entries per
+group. `log alpha` and `log(1-alpha)` do not depend on lambda, so all four of
+theirs vanish; `log beta` and `log(1-gamma)` share a regular part with
+`K_ll = -t^2(2s-1)/(12(1+s)^2)` and `K_lm = t^2(2s+5)/(12(1+s)^2)`, `log beta`
+adding `-1/lambda^2` to the first; the complements follow by one chain rule.
+**`K_lm` carries an extra +1/2 in its bracket** because `D = r(1+sr)` depends on
+mu explicitly as well as through u, which is the term most worth re-checking if
+these are ever touched.
+
+**The equal-rate limit presumes the counts conserve flow**, which the general
+branch does not. The exposure numerator vanishes at lambda == mu only for a
+flow, and forward-backward always produces one, so this is a precondition
+rather than a defect. It fails silently: a hand-made count matrix gives a
+finite, plausible, wrong E[S]. Build test counts from actual state paths and
+assert inflow equals outflow at M, I and D. Two measurement traps cost real time
+here and are worth knowing: `checks/bdi_stats_oracle_check.py` sets
+`getcontext().prec = 60` **at import**, so setting precision beforehand is
+silently undone, and its `stats()` uses a fixed finite-difference step of
+1e-25, which straddles the singularity once eps is smaller and returns garbage.
+For truth at lambda == mu, scale the step to eps and Richardson-extrapolate the
+general identity from two eps a decade apart.
 
 **The statistics vectors were re-baselined on the closed forms**, which moved
 `tkf91_stats` and `tkf92_stats` and no other suite. Measured against 60-digit

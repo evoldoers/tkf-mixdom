@@ -37,11 +37,24 @@ EQUAL_RATE_THRESHOLD = 1e-4
 # regime real Pfam fits hit (κ ≈ 0.93). That is also the source of the
 # downstream conservation-law warnings (audit ledger #9).
 #
-# See tkf/lhopital-and-conservation.md for the empirical bias table
-# and conservation derivation. With threshold = 1e-10, float64 div
-# cancellation error is < 1e-5, far below the BDI estimate's
-# statistical SE.
-ES_LHOPITAL_THRESHOLD = 1e-10
+# Where E[S] stops dividing by eps and takes its limit instead. The two routes
+# fail in opposite directions, so the setting is a minimax: the exposure
+# quotient loses digits as eps shrinks, and the limit carries an O(|1-kappa|)
+# error that shrinks with it. Measured against 120-digit arithmetic over five
+# flow-conserving paths, six (mu, t) spanning five decades each, and ten
+# |1-kappa| from 1e-3 to 1e-12, the worst relative error over the whole grid is
+#
+#     1e-10   1.67e-03      1e-8   2.75e-05      1e-6   3.32e-07
+#      1e-9   1.38e-04      1e-7   3.37e-06      1e-5   3.76e-07
+#
+# so 1e-6 is the optimum and the 1e-10 this replaced was the worst of the six,
+# by about 5000x. The worst case is an I/D alternating path at mu=1, t=0.01;
+# a grid of one path misses it and makes 1e-7 look best, so widen the grid
+# before re-tuning this. An earlier comment here claimed "float64 div
+# cancellation error is < 1e-5" at 1e-10, which is off by two orders, and cited
+# tkf/lhopital-and-conservation.md, a path that does not exist in this
+# repository. The derivation is sec:second-derivatives in tex/lhopital-limits.tex.
+ES_LHOPITAL_THRESHOLD = 1e-6
 
 
 # --- BDI parameters (α, β, γ, κ) ---
@@ -108,30 +121,149 @@ def tkf_beta(ins_rate, del_rate, t):
     return ins_rate * t * r / (del_rate * t * r + 1.0)
 
 
+_GAMMA_SERIES_TERMS = 35
+
+
+def _G_diff(m, u, d):
+    """G(m) - G(u) with G(x) = (e^x - 1 - x)/x, by whichever exact form here
+    does not cancel.
+
+    The loss is governed by the ratio u/m, which is 1 - κ, and not by the
+    magnitudes: the difference of a smooth function at two points loses digits
+    exactly as those points converge. So the branch keys on that ratio first.
+
+    * u < 0, or u/m ≤ 1/2: the plain difference. For u < 0, G(m) > 0 > G(u),
+      so it is a sum of magnitudes; for u ≤ m/2 the two values differ by at
+      least a factor and nothing cancels.
+    * u/m > 1/2 with u < 2: the divided-difference series
+
+          G(m) - G(u) = (m-u) Σ_{k≥1} (Σ_{j<k} m^j u^{k-1-j}) / (k+1)!
+
+      which is exact, and for m, u ≥ 0 every term is positive, so it cannot
+      cancel at any magnitude. Here m < 2u < 4 bounds the term count: the
+      term at k is at most k·4^{k-1}/(k+1)!, below 1e-19 by k = 35.
+    * u/m > 1/2 with u ≥ 2: factor e^u out of the exact rearrangement
+      G(m) - G(u) = [u e^m - m e^u + (m-u)]/(mu). Writing d = m - u, which is
+      λt while β's εt cap is inactive, and using e^m = e^u e^d,
+
+          G(m) - G(u) = d [e^u (u·expm1(d)/d - 1) + 1] / (mu)
+
+      whose bracket is dominated by e^u·u for u ≥ 2 and so does not cancel.
+
+    Every branch is computed and selected, there being no data-dependent
+    control flow under `jit`; the unused large-u branch is held at u = 2 so
+    its `exp` cannot overflow into a selected NaN.
+    """
+    m_safe = jnp.where(m > 0.0, m, 1.0)
+    close = (u >= 0.0) & (u / m_safe > 0.5)
+
+    total = jnp.zeros_like(m * u * d)
+    h = jnp.ones_like(total)          # h_1 = 1
+    u_pow = jnp.ones_like(total)      # u^0
+    fact = 2.0                        # (k+1)! at k = 1
+    for k in range(1, _GAMMA_SERIES_TERMS + 1):
+        total = total + h / fact
+        u_pow = u_pow * u
+        h = m * h + u_pow             # h_{k+1} = m h_k + u^k
+        fact = fact * (k + 2)
+    series = d * total
+
+    u_big = jnp.where(close & (u >= 2.0), u, 2.0)
+    large = (d * (jnp.exp(u_big) * (u_big * _expm1_ratio(d) - 1.0) + 1.0)
+             / (m_safe * u_big))
+
+    direct = m * _expm1_ratio2(m) - u * _expm1_ratio2(u)
+
+    return jnp.where(close, jnp.where(u >= 2.0, large, series), direct)
+
+
 def tkf_gamma(ins_rate, del_rate, t):
     """Orphan parameter γ = 1 - μβ/(λ(1-α)).
 
-    Two things differ from a direct transcription.
+    Written over the common denominator (1 + μtr)Φ, which has no vanishing
+    factor, γ = N/D with
 
-    1 - α is formed as -expm1(-μt) rather than as 1 - exp(-μt). The
-    subtraction cancels for small μt, and γ divides by the result: at
-    μt = 5e-6 the naive form costs 2.2e-12 absolute, and γ is the largest
-    source of disagreement between independent implementations of this
-    model anywhere in the conformance vectors.
+        D = (1 + μtr)Φ        N = Φ - μtr·α = α·μt·[G(μt) - G((μ-λ)t)]
+
+    the second equality following from e^m - 1 - mr = m[G(m) - G(u)] with
+    G(x) = (e^x - 1 - x)/x. Both forms of N are exact and each cancels where
+    the other does not, so the branch is on ρ = μtrα/Φ, which is precisely
+    what measures the loss in the subtraction: ρ → 1 is total cancellation,
+    ρ → 0 none.
+
+    The direct form Φ - μtrα is what a transcription writes, and it cancels
+    as μt → 0, where the true γ is about μt/2.
+
+    Measured against 200-digit arithmetic over 1721 points in μ, t and κ, all
+    of them with γ > 1e-30 so that `ratio_gam`'s clamp cannot make two zeros
+    look alike: this form holds to 4.92e-15 and the quotient reaches 3.93e+08,
+    the one better on 1634 points, worse on 80 and tied on 7. Its worst case is
+    at μ=3.16e-3, t=31.6, κ=0.5, where μt is 0.0999 and `_expm1_ratio2` is at
+    its series/quotient seam; that is where the residual lives, not at any
+    underflow boundary. The same figures are quoted in `tkf_gamma` in
+    rust/tkf-core/src/lib.rs, from this measurement, since the two evaluate the
+    same algorithm. Do not quote a number taken over a grid that includes
+    γ below 1e-30: the comparison is meaningless there, and it was the source
+    of two earlier figures in this docstring that did not reproduce.
 
     No L'Hôpital branch is needed. With β exact at λ=μ (see `tkf_beta`),
-    substituting β = s/(1+s) and μ = λ into the expression above gives
-    1 - 1/((1+s)·φ) with φ = (1-e^{-s})/s, which is precisely the limit
-    formula the old threshold switched to.
+    substituting β = s/(1+s) and μ = λ gives 1 - 1/((1+s)·φ) with
+    φ = (1-e^{-s})/s, which is the limit formula the old threshold switched
+    to. At u = 0 it is the plain difference that is selected, `close` being
+    false there, and it returns G(m) exactly; the series formula agrees at
+    u = 0 but is not the path taken, so do not instrument it expecting to see
+    the equal-rate case go through.
 
-    The guard stays: as t → 0 both β and 1 - α vanish and the quotient is
-    0/0, with γ → 0.
+    The guard stays: as t → 0 both β and 1 - α vanish, the quotient is 0/0,
+    and γ → 0. Returning 1 there instead is a sign inversion that the
+    `zero-time` conformance case exists to catch.
     """
-    beta = tkf_beta(ins_rate, del_rate, t)
-    Phi = -jnp.expm1(-del_rate * t)
-    return jnp.where(
-        jnp.abs(Phi) < 1e-30, 0.0,
-        1.0 - del_rate * beta / (ins_rate * jnp.maximum(Phi, 1e-30)))
+    m = del_rate * t
+    # εt is capped at 300 exactly as in `tkf_beta`, and for the same reason:
+    # above 709.78 the exponential overflows and γ goes to NaN. The two must
+    # cap identically, since γ is defined through β and a mismatch would break
+    # the relation between them. 300 is far past the point where β is λ/μ to
+    # machine precision, so no value changes.
+    u = jnp.minimum((del_rate - ins_rate) * t, 300.0)
+    Phi = -jnp.expm1(-m)
+    alpha = jnp.exp(-m)
+    r = _expm1_ratio(u)
+    mr = m * r
+
+    Phi_safe = jnp.where(jnp.abs(Phi) < 1e-30, 1.0, Phi)
+    mra = mr * alpha
+    # `_G_diff` is handed λt directly, not m - u. The two agree analytically,
+    # but at κ = 1e-12 the subtraction m - u cancels twelve digits and costs
+    # the whole gain: 1.6e-4 relative against 1.1e-16 from λt. Where the εt
+    # cap above is active the two also differ, and there m - u is the faithful
+    # one, but that window is entirely below γ = 1e-30, which is the floor
+    # `ratio_gam` clamps at and so the point past which no caller can tell one
+    # zero from another.
+    # `_G_diff`'s arguments are held in range wherever its answer is discarded.
+    # `jnp.where` evaluates both sides, and while the unselected value is thrown
+    # away, an `inf` in it still reaches the backward pass as a NaN: `_G_diff`
+    # computes `exp(u)` and `_expm1_ratio2(m)`, which overflow past 709.78, and a
+    # 35-term power of m, which overflows past m ≈ 1.1e9. Unclamped, γ's value
+    # stayed in [0, 1] everywhere while 550 of the 1001 cells with κ ≤ 1 on the
+    # grid in `tkf_beta`'s docstring returned a non-finite gradient, against none
+    # before this form; at λ=0.99998, μ=1, t=800 the value is right to 8e-17 and
+    # all three partials are NaN. `train/tkf92_adam_fb.py` differentiates this
+    # path, so that is a silent NaN in a training step.
+    #
+    # Clamping cannot change a selected value: the G-difference form is reached
+    # only where μtrα exceeds Φ/2, which over a grid of 37,026 points spanning
+    # sixteen decades in each of λ, μ and t never happens past μt = 100 or
+    # λt = 1, and `_G_diff` is finite throughout that region. Measured: no value
+    # moves anywhere on the grid, and the non-finite gradients go to none.
+    use_g = mra > 0.5 * Phi_safe
+    m_g = jnp.where(use_g, m, 1.0)
+    u_g = jnp.where(use_g, u, 0.5)
+    d_g = jnp.where(use_g, ins_rate * t, 0.5)
+    numerator = jnp.where(use_g,
+                          alpha * m * _G_diff(m_g, u_g, d_g),
+                          Phi_safe - mra)
+    return jnp.where(jnp.abs(Phi) < 1e-30, 0.0,
+                     numerator / ((1.0 + mr) * Phi_safe))
 
 
 def tkf_kappa(ins_rate, del_rate):
@@ -170,12 +302,17 @@ def _expm1_ratio2(x):
     1. The series is used out to |x| < 0.1, where twelve terms hold it to
     1e-23.
 
-    The crossover is the worst case, on its quotient side: 4.5e-16 at x = 0.1
-    and 1.1e-15 at x = -0.1001, against 8.0e-17 just inside the series. Over
-    60,000 draws with μ and t log-uniform on [1e-6, 1e6] and |1-κ| on
-    [1e-16, 1], the β score derivatives built on this hold to 1.8e-15 relative
-    against 150-digit arithmetic, the worst case landing at u = 0.119, just
-    past the seam. They reproduce the published limit exactly at λ=μ.
+    The crossover is the worst case, on its quotient side: **2.34e-15 at
+    x = 0.1** exactly, and 9.1e-16 at x = -0.1, against 2.7e-17 just inside the
+    series at x = 0.099999. The β score derivatives built on this hold to
+    2.52e-15 (∂/∂λ) and 3.06e-15 (∂/∂μ) relative against 120-digit
+    arithmetic over twelve decades each of μ and t and sixteen of |1-κ|, the
+    worst case at μ=1e-5, t=1e6, |1-κ|=0.01. They reproduce the published limit
+    exactly at λ=μ.
+
+    These read 4.5e-16 and 1.8e-15 until 2026-12-29, both measured on a grid
+    that did not include the seam point itself. Include x = ±0.1 exactly in
+    any grid that re-measures this.
     """
     series = _RATIO2_COEFFS[-1]
     for c in reversed(_RATIO2_COEFFS[:-1]):
@@ -220,47 +357,307 @@ def _logP_wfst_smooth(lam, mu, t, n_alpha, n_1malpha, n_beta, n_1mbeta,
             n_gamma * log_gamma + n_1mgamma * log_1mgamma)
 
 
-def _es_limit_analytic(groups, cons, del_rate, t, T_total):
-    """E[S] at λ=μ via analytic L'Hôpital limit (eq:ES-limit).
+# Coefficients of C(s) = 12·B(s)/s⁴, the bracket `_score_second_derivatives`
+# needs for log γ. B(s) = (1/2 - s/6) - e^{-s}(1/2 + s/3 + s²/12) is the exact
+# numerator of ∂²log N/∂λ∂μ at λ=μ, and it vanishes to fourth order: writing
+# the exponential as its series, the s^k coefficient of e^{-s}(6+4s+s²) is
+# (-1)^k(k-2)(k-3)/k!, which kills k=2 and k=3 against 6-2s and leaves
+#
+#     12·B(s) = -Σ_{k≥4} (-1)^k (k-2)(k-3) s^k / k!
+#
+# so C(s) = Σ_{j≥0} (-1)^{j+1}(j+1)(j+2) s^j/(j+4)!, starting -1/12 + s/20.
+_GAMMA_BRACKET_COEFFS = tuple(
+    ((-1.0) ** (_j + 1)) * (_j + 1) * (_j + 2) / float(_f)
+    for _j, _f in enumerate((
+        24, 120, 720, 5040, 40320, 362880, 3628800, 39916800,
+        479001600, 6227020800, 87178291200, 1307674368000,
+        20922789888000, 355687428096000, 6402373705728000,
+        121645100408832000, 2432902008176640000, 51090942171709440000,
+        1124000727777607680000, 25852016738884976640000,
+        620448401733239439360000, 15511210043330985984000000,
+        403291461126605635584000000, 10888869450418352160768000000,
+    )))
 
-    Uses jax.grad on the smooth WFST log-likelihood to compute:
-        E[S] = μ·∂²logP/∂λ∂μ − ∂logP/∂λ − μ·∂²logP/∂λ² − t
+_GAMMA_BRACKET_SEAM = 2.0
 
-    The smooth β/γ formulas make this differentiable at λ=μ.
+
+def _gamma_d2_bracket(s):
+    """B(s) = (1/2 - s/6) - e^{-s}(1/2 + s/3 + s²/12), without its cancellation.
+
+    Formed directly this vanishes to O(s⁴) out of O(1) terms, so f64 keeps
+    nothing at the small end: at s=1e-4 and s=1e-8 the direct form returns
+    **exactly 0.0**, a relative error of 1. The series is used there instead.
+
+    Figures below are worst-over-a-sweep, not single points, because every
+    earlier version of this paragraph quoted a point and was wrong about the
+    interval. Over (0, 2] the series holds to **7.9e-16**, worst at s=1.93
+    (2.7e-16 at s=2 itself, which is what the old text quoted for the whole
+    interval). Over [2, 8] the direct form holds to **1.2e-15**, worst at
+    s=2.15 (7.9e-17 at s=2 itself).
+
+    The seam is at s = 2 and not at 1 because the direct side is much worse
+    lower down: 2.9e-15 at s=1 exactly and 3.4e-14 worst over [0.9, 1.1]. So
+    the seam choice costs about 1.2e-15 where s=1 would cost 3.4e-14.
+
+    **Twenty terms do not reach this and twenty-four do**: at s=2 the series
+    carries 2.66e-14 truncated at twenty against 2.70e-16 at twenty-four. The
+    table ran to twenty for about an hour on 2026-12-29, when a Rust test
+    pinning the helper against exact arithmetic caught it in both
+    implementations at once; s=2 is an ordinary point, mu=2 at t=1, so this
+    was a live inaccuracy and not a boundary nicety.
+
+    **The series branch overflows and so is held in range.** Its last term is
+    s^23·C_23, which passes f64's ceiling at about s=1e14; `jnp.where`
+    evaluates both sides, and an `inf` the forward pass discards still reaches
+    the backward pass as a NaN. That is the same defect `tkf_gamma`'s
+    `_G_diff` carried, measured there at 550 non-finite gradients in 1001
+    cells, so the argument is clamped rather than the output.
+
+    The direct branch needs a clamp of its own, on the exponential group
+    alone. Regrouping `α(s²/12)` as `(αs)(s/12)` keeps the VALUE finite, since
+    α underflows to zero at s≈745 while s² survives to s≈1.3e154, but it does
+    not keep the GRADIENT finite: reverse mode sends the cotangent s/12 back
+    through the product, forming s·(s/12) past f64's ceiling, and `inf` times
+    the zero `d(e^{-s})/ds` is a NaN. Measured: finite to s=1e154 and NaN from
+    s=1e155. So the exponential's argument is capped at 800, where α is
+    already exactly zero, which changes neither the value nor the derivative:
+    past that cap the whole group is zero and its true derivative is zero to
+    machine precision, while `1/2 - s/6`, which carries the answer, keeps the
+    uncapped s.
+    """
+    use_series = s <= _GAMMA_BRACKET_SEAM
+    s_series = jnp.where(use_series, s, 1.0)
+
+    series = _GAMMA_BRACKET_COEFFS[-1]
+    for c in reversed(_GAMMA_BRACKET_COEFFS[:-1]):
+        series = series * s_series + c
+    s2 = s_series * s_series
+    from_series = s2 * s2 * series / 12.0
+
+    s_exp = jnp.minimum(s, 800.0)
+    alpha = jnp.exp(-s_exp)
+    alpha_s = alpha * s_exp
+    direct = (0.5 - s / 6.0) - (0.5 * alpha + alpha_s / 3.0
+                                + alpha_s * (s_exp / 12.0))
+
+    return jnp.where(use_series, from_series, direct)
+
+
+def _score_second_derivatives(del_rate, t):
+    """∂²log ξ/∂λ² and ∂²log ξ/∂λ∂μ at λ=μ, for the six WFST groups.
+
+    `eq:ES-limit` needs exactly these two and no derivative purely in μ, so
+    only two are returned per group. The derivation is
+    `tex/lhopital-limits.tex`, `sec:second-derivatives`.
+
+    Writing s = μt, the regular part of the β pair shared with log(1-γ) has
+
+        K_λλ = -t²(2s-1)/(12(1+s)²)      K_λμ = t²(2s+5)/(12(1+s)²)
+
+    from N = h-r = -1/2, N' = h'-r' = -1/3, D = r(1+sr) = 1+s and
+    D' = (1+2s)/2 at u = 0, giving N'D - ND' = (2s-1)/12. The second of the
+    two carries an extra -N r² = 1/2 in the bracket, because D depends on μ
+    explicitly as well as through u. log β adds -1/λ² to K_λλ; log α and
+    log(1-α) do not depend on λ at all, so all four of theirs vanish. The two
+    complementary groups follow by the chain rule with no further limits.
+
+    Each expression was checked against the textbook β and γ differentiated
+    numerically at λ = μ(1-d) in 120-digit arithmetic, where the discrepancy
+    falls linearly in d: a correct limit rather than a correct value at one
+    point.
+
+    Returns dict mapping parameter name to (∂²/∂λ², ∂²/∂λ∂μ).
     """
     mu = del_rate
+    s = mu * t
+    one_plus_s = 1.0 + s
+    denom = 12.0 * one_plus_s * one_plus_s
 
-    # Extract count groups as plain JAX scalars
-    n_a = groups['log_alpha']
-    n_1a = groups['log_1malpha']
-    n_b = groups['log_beta']
-    n_1b = groups['log_1mbeta']
-    n_g = groups['log_gamma']
-    n_1g = groups['log_1mgamma']
+    K_ll = -(t * t) * (2.0 * s - 1.0) / denom
+    K_lm = (t * t) * (2.0 * s + 5.0) / denom
 
-    # f(λ) = cons + μ·∂logP/∂μ − λ·∂logP/∂λ − λ·T_total
-    # E[S] = f'(μ) by L'Hôpital (eq:ES-limit)
+    d2_beta = (-1.0 / (mu * mu) + K_ll, K_lm)
+    d2_1mgamma = (K_ll, K_lm)
+
+    # The values at λ=μ. β = s/(1+s) is the r=1 case of λtr/(1+μtr); γ follows
+    # from γ = 1 - μβ/(λΦ) at λ=μ. Φ is `-expm1` for the reason given in
+    # `_score_derivatives_general`. The Φ→0 branch is `tkf_gamma`'s, and it is
+    # here rather than inlined away because γ=1 at t=0 instead of 0 is a sign
+    # inversion that already cost the Rust port a bug, pinned since by the
+    # `zero-time` case in `bdi_primitives`.
+    Phi = -jnp.expm1(-s)
+    Phi_degenerate = jnp.abs(Phi) < 1e-30
+    # γ = ((1+s)Φ - s)/((1+s)Φ) = N/D, and the numerator N cancels completely
+    # in f64 for small s: at s=1e-18 the quotient form gives exactly 0 where
+    # the true γ is s/2 = 5e-19. Writing R2 = (s-Φ)/s², which `_expm1_ratio2`
+    # evaluates by series, the numerator is s(Φ - sR2) identically, since
+    # sΦ - s²R2 = sΦ - (s - Φ) = (1+s)Φ - s. That subtraction is Φ against
+    # Φ/2, so it costs one bit instead of every digit. Only N is wanted here,
+    # γ itself having gone with the complement route for log γ below.
+    # N = (1+s)Phi - s = Phi - s*alpha, by two forms that cancel in opposite
+    # places. s(Phi - sR2), with R2 = (s-Phi)/s^2 from `_expm1_ratio2`, is the
+    # identity s*Phi - s^2*R2 = s*Phi - (s - Phi) = (1+s)Phi - s, whose
+    # subtraction is Phi against Phi/2 and so costs one bit instead of every
+    # digit as s -> 0: the plain quotient returns exactly 0 at s=1e-18 where
+    # the true N is s^2/2. But it cancels at the OTHER end, forming
+    # Phi - (1 - Phi/s) and losing log10(s) digits: 1.0e-14 at s=100, 8.9e-5 at
+    # 1e12, and **exactly 0 from s = 7.19e15**, which made N^2 zero and both
+    # log gamma entries NaN. Phi - s*alpha has the mirror behaviour, exact from
+    # s ~ 100 upward and cancelling only for small s, so the two are taken on
+    # either side of s = 1, where both sit at 9.4e-17 and agree.
     #
-    # f'(λ) = μ·∂²logP/∂λ∂μ − ∂logP/∂λ − λ·∂²logP/∂λ² − T_total
+    # The small-s branch is held in range as well: `_expm1_ratio2(-s)` forms
+    # s^2 in its quotient arm, which overflows past s ~ 1.3e154, and `jnp.where`
+    # evaluates both sides.
+    s_small = jnp.minimum(s, 1.0)
+    ratio2 = _expm1_ratio2(-s_small)
+    gam_num = jnp.where(s <= 1.0,
+                        s_small * (Phi - s_small * ratio2),
+                        Phi - s * jnp.exp(-jnp.minimum(s, 800.0)))
+
+    # log(1-β) is EXACT and needs no chain rule. Writing u = (μ-λ)t, the
+    # identity ur = expm1(u) gives 1-β = e^u/(1+μtr), so
+    # log(1-β) = u + log Φ - log D. u is linear in λ and Φ does not depend on λ
+    # at all, so both second derivatives are exactly MINUS those of log D,
+    # which the γ block below already forms. Verified symbolically, residual 0.
     #
-    # We compute this via jax.grad of the E[S] numerator.
+    # This took the complement rule until 2026-12-29 and lost digits the same
+    # way log γ did, though far less consequentially: the λ² entry was off by
+    # 4.2e-10 relative at s=1e-3, 2.0e-04 at 1e-6 and 1.0 at 1e-8. The entry's
+    # absolute size is O(t²s) and vanishes with s, so the large relative error
+    # carried no weight downstream: substituting the closed form moved E[S] by
+    # at most 2.8e-16 relative over four flow-conserving count matrices at five
+    # (μ, t). It is replaced because it is exact and free, not because the old
+    # numbers were doing harm.
+    #
+    # The degenerate reasoning that lived in the removed `_complement` helper
+    # is kept with the γ block, where a guard is still needed.
 
-    def _numerator(lam):
-        """E[S] numerator f(λ) = cons + μ·∂logP/∂μ − λ·∂logP/∂λ − λ·T_total."""
-        # ∂logP/∂λ
-        dlogP_dlam = jax.grad(
-            lambda l: _logP_wfst_smooth(l, mu, t, n_a, n_1a, n_b, n_1b, n_g, n_1g)
-        )(lam)
-        # ∂logP/∂μ (at this λ)
-        dlogP_dmu = jax.grad(
-            lambda m: _logP_wfst_smooth(lam, m, t, n_a, n_1a, n_b, n_1b, n_g, n_1g)
-        )(mu)
-        return cons + mu * dlogP_dmu - lam * dlogP_dlam - lam * T_total
+    # log γ does NOT take the complement route, though it is the complement of
+    # log(1-γ) and the rule applies. The rule carries a factor (1-γ)/γ, which
+    # is 2/s as s→0, against a bracket that has to cancel to O(s), so the loss
+    # goes as 1/s and swallows the answer: against 250-digit arithmetic the
+    # complement gave 1.16e-06 relative at s=1e-3, 3.51e-04 at 1e-4, 7.22e-01
+    # at 1e-5 and 4.68e+02 at 1e-6, the last being an answer wrong by a factor
+    # of 470. The λ² entry was unaffected (1.9e-15), the cancellation living in
+    # the mixed one, but both are taken the new way here so the group has one
+    # derivation rather than two.
+    #
+    # Instead γ = N/D is differentiated as it stands, log γ = log N - log D.
+    # Both factors are elementary at λ=μ, where r=1, r'=1/2, r''=1/3:
+    #
+    #   N = Φ - sα            N_λ = sαt/2,  N_μ = sαt/2
+    #                         N_λλ = -sαt²/3,  N_λμ = αt²(1/2 - s/6)
+    #   D = (1+s)Φ            ∂²log D/∂λ² = t²s(4+s)/(12(1+s)²)
+    #                         ∂²log D/∂λ∂μ = -t²(6+4s+s²)/(12(1+s)²)
+    #
+    # and (N_λλ N - N_λ²)/N², (N_λμ N - N_λ N_μ)/N² reduce to the two lines
+    # below, the second through the bracket B(s) that `_gamma_d2_bracket`
+    # evaluates. Verified against 250-digit arithmetic: both entries exact to
+    # 1e-91 symbolically, and 2.2e-15 / 3.7e-16 worst in f64 over s from 1e-6
+    # to 10, against the complement's 4.7e+02. The s→0 limits are -1/μ² and
+    # 17t²/36.
+    #
+    # N is formed as `gam_num` above, which is already cancellation-free; the
+    # λ² numerator adds two positive terms and so needs nothing further.
+    N = gam_num
+    N_safe = jnp.where(Phi_degenerate, 1.0, N)
+    N2 = N_safe * N_safe
+    alpha_eq = jnp.exp(-s)
+    s_alpha = s * alpha_eq
+    t2 = t * t
 
-    # E[S] = f'(μ) = d/dλ[f(λ)]|_{λ=μ}
-    lam_val = jnp.array(float(mu))
-    E_S = jax.grad(_numerator)(lam_val)
-    return float(E_S)
+    d2_logN_ll = -s_alpha * t2 * (N_safe / 3.0 + s_alpha / 4.0) / N2
+    d2_logN_lm = alpha_eq * t2 * _gamma_d2_bracket(s) / N2
+    # Grouped so neither numerator forms t^2*s^2 on its own. These are
+    # quadratic in s where the K terms above are linear, so at t = 1e100 the
+    # ungrouped t^2*s*(4+s) overflows to inf although the answer, about
+    # t^2/12, is representable; dividing by one factor of (1+s) first keeps
+    # every partial product in range. Measured identical to the ungrouped
+    # form to 1 ulp over s from 1e-6 to 1e3.
+    d2_logD_ll = t2 * (s / one_plus_s) * ((4.0 + s) / (12.0 * one_plus_s))
+    d2_logD_lm = -t2 * ((6.0 + 4.0 * s + s * s) / one_plus_s) / (12.0 * one_plus_s)
+
+    # γ=0 carries no weight in log P: a transition of probability zero cannot
+    # appear in a count matrix drawn from the same (λ, μ, t). Zero there, with
+    # N held off zero above so the discarded branch reaches no gradient as a
+    # NaN. Returning zero is also what the autodiff this route replaced did
+    # implicitly, `log(max(·, 1e-30))` being constant in the clamped region and
+    # so differentiating to zero. Clamping and dividing instead turns the floor
+    # into a 1e30 amplifier: at λ=μ=1, t=1e-18 with n[D,I]=1 that put E[S] at
+    # 2.5e23 against a true 2.3e-18, silently, the sign checks downstream only
+    # firing on a negative.
+    d2_gamma = (jnp.where(Phi_degenerate, 0.0, d2_logN_ll - d2_logD_ll),
+                jnp.where(Phi_degenerate, 0.0, d2_logN_lm - d2_logD_lm))
+
+    # And log(1-β), exactly, as the note above the γ block derives. No guard:
+    # 1-β = 1/(1+s) at λ=μ is bounded below by 1/(1+s) for every finite s, so
+    # it never degenerates the way γ does.
+    d2_1mbeta = (-d2_logD_ll, -d2_logD_lm)
+
+    return {
+        'log_alpha': (0.0, 0.0),
+        'log_1malpha': (0.0, 0.0),
+        'log_beta': d2_beta,
+        'log_1mbeta': d2_1mbeta,
+        'log_gamma': d2_gamma,
+        'log_1mgamma': d2_1mgamma,
+    }
+
+
+def _es_limit_core(groups, cons, del_rate, t, T_total):
+    """E[S] at λ=μ from the closed forms, as pure jnp so it stays vmappable.
+
+    `eq:ES-limit` is
+
+        E[S] = μ ∂²logP/∂λ∂μ - ∂logP/∂λ - μ ∂²logP/∂λ² - T
+
+    with every derivative at λ=μ, and log P a weighted sum of the group logs,
+    so each derivative of log P is the same weighted sum of the table entries.
+    """
+    mu = del_rate
+    d1 = _score_derivatives_general(mu, mu, t)
+    d2 = _score_second_derivatives(mu, t)
+
+    dlogP_dlam = 0.0
+    d2logP_dlam2 = 0.0
+    d2logP_dlamdmu = 0.0
+    for g in _WFST_GROUPS:
+        n_g = groups[g]
+        dlogP_dlam = dlogP_dlam + n_g * d1[g][0]
+        d2logP_dlam2 = d2logP_dlam2 + n_g * d2[g][0]
+        d2logP_dlamdmu = d2logP_dlamdmu + n_g * d2[g][1]
+
+    del cons  # fixed by the alignment; it differentiates away in f'(λ)
+    return (mu * d2logP_dlamdmu - dlogP_dlam
+            - mu * d2logP_dlam2 - T_total)
+
+
+def _es_limit_analytic(groups, cons, del_rate, t, T_total):
+    """E[S] at λ=μ by the closed-form L'Hôpital limit (eq:ES-limit).
+
+        E[S] = μ ∂²logP/∂λ∂μ - ∂logP/∂λ - μ ∂²logP/∂λ² - T
+
+    with every derivative at λ=μ and taken from the closed-form tables, not by
+    differentiating the likelihood. This took `jax.grad` on
+    `_logP_wfst_smooth` until 2026-12-30; the reason it no longer does is in
+    CLAUDE.md, under the rule against autodiff in the BDI statistics.
+
+    Measured against a 150-digit extrapolation of the general identity, over
+    nine flow-conserving path-derived count matrices at each of fourteen
+    (μ, t): more accurate than the autodiff it replaces on 75 of 126
+    comparisons, less accurate on 27. For s = μt ≥ 0.01 its worst relative
+    error is 1.2e-14. Below s ≈ 1e-5 both routes lose most of their digits to
+    the γ cancellation `_score_derivatives_general` carries, and there autodiff
+    is marginally ahead (1.2e-4 against 1.9e-4 at s = 1e-6), so quote no figure
+    from this function that was not measured across s.
+
+    This presumes the counts conserve flow, as the general branch does not.
+    The numerator vanishes at λ=μ only for a flow, and forward-backward always
+    produces one; hand-made counts give a plausible wrong answer here with no
+    warning, which is a precondition rather than a defect.
+    """
+    return float(_es_limit_core(groups, cons, del_rate, t, T_total))
 
 
 # --- Score derivatives ---
@@ -270,8 +667,10 @@ def score_derivatives(ins_rate, del_rate, t):
 
     Takes no branch at λ=μ. The β terms were the only ones singular in
     ε = μ-λ, and are now written so their 1/ε poles cancel symbolically rather
-    than numerically. Against 150-digit arithmetic they hold to 1.8e-15
-    relative over twelve decades of μ and t and sixteen of |1-κ|, and
+    than numerically. Against 120-digit arithmetic they hold to 2.52e-15
+    (∂/∂λ) and 3.06e-15 (∂/∂μ) relative over twelve decades each of μ and t
+    and sixteen of |1-κ| (this said 1.8e-15, off a grid that missed
+    `_expm1_ratio2`'s seam), and
     reproduce the published limit exactly at λ=μ, where the old switch carried
     an O(|1-κ|) error of up to 1e-4 just inside its window and the general
     formulas it switched away from were already wrong by 5.7e-9. The change
@@ -727,7 +1126,7 @@ def tkf91_stats_from_counts(n_trans, ins_rate, del_rate, t, T=None):
     else:
         # L'Hôpital limit (eq:ES-limit from lhopital-limits.tex):
         # E[S] = f'(μ) where f(λ) is the E[S] numerator.
-        # Uses analytic second derivatives via JAX autodiff on smooth β/γ.
+        # Second derivatives from the closed-form table, not autodiff.
         E_S = _es_limit_analytic(groups, cons, del_rate, t, T_total)
 
     E_B = lam_score + float(ins_rate) * E_S + float(ins_rate) * T_total
@@ -934,35 +1333,20 @@ def _bdi_limit_core(n_trans, ins_rate, del_rate, t, T_total):
     n_lg = n_trans[D, I]
     n_l1mg = n_trans[D, M] + n_trans[D, D] + n_trans[D, E]
 
-    dlogP_dlam = jax.grad(
-        lambda l: _logP_wfst_smooth(
-            l, del_rate, t, n_la, n_l1ma, n_lb, n_l1mb, n_lg, n_l1mg)
-    )(ins_rate)
-    dlogP_dmu = jax.grad(
-        lambda m: _logP_wfst_smooth(
-            ins_rate, m, t, n_la, n_l1ma, n_lb, n_l1mb, n_lg, n_l1mg)
-    )(del_rate)
-    lam_score = ins_rate * dlogP_dlam
-    mu_score = del_rate * dlogP_dmu
+    grp = {'log_alpha': n_la, 'log_1malpha': n_l1ma,
+           'log_beta': n_lb, 'log_1mbeta': n_l1mb,
+           'log_gamma': n_lg, 'log_1mgamma': n_l1mg}
+
+    # The scores are taken at the actual λ, which is near μ but not at it, so
+    # they come from the general table; only E[S] is a limit. That asymmetry
+    # was here before and is kept.
+    lam_score, mu_score = _wfst_scores(grp, ins_rate, del_rate, t)
 
     cons = jnp.sum(n_trans[:, I]) - jnp.sum(n_trans[:, D])
 
-    # L'Hôpital limit (eq:ES-limit). f(λ) = cons + μ·∂logP/∂μ − λ·∂logP/∂λ
-    # − λ·T_total; E[S] = f'(μ).
-    mu = del_rate
-
-    def _numerator(lam):
-        d_lam = jax.grad(
-            lambda l: _logP_wfst_smooth(
-                l, mu, t, n_la, n_l1ma, n_lb, n_l1mb, n_lg, n_l1mg)
-        )(lam)
-        d_mu = jax.grad(
-            lambda m: _logP_wfst_smooth(
-                lam, m, t, n_la, n_l1ma, n_lb, n_l1mb, n_lg, n_l1mg)
-        )(mu)
-        return cons + mu * d_mu - lam * d_lam - lam * T_total
-
-    E_S = jax.grad(_numerator)(mu)
+    # L'Hôpital limit (eq:ES-limit), from the closed-form second-derivative
+    # table rather than by differentiating the likelihood twice.
+    E_S = _es_limit_core(grp, cons, del_rate, t, T_total)
 
     E_B = lam_score + ins_rate * E_S + ins_rate * T_total
     E_D = mu_score + del_rate * E_S

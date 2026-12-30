@@ -72,24 +72,31 @@
 //!
 //! `cond(U) = sqrt(pi_max / pi_min)`, so the obvious worry is that an uneven
 //! `pi` costs accuracy in proportion, with an error floor of about
-//! `eps / sqrt(pi_min)`. **Measured, it is better than that, by a margin that
-//! depends on the alphabet.** Worst disagreement with [`expm`] over `t` in
-//! `[0.01, 10]`, on a generic symmetric `S` with one frequency pushed down to
-//! the floor:
+//! `eps / sqrt(pi_min)`. **Measured, it does not materialize.** Worst
+//! disagreement with [`expm`] over `t` in `[0.01, 0.1, 0.5, 1, 2, 5, 10]`, with
+//! one frequency pushed down to the floor and the rest equal, on the
+//! exchangeability `S[i][j] = 1 + (i*j mod 7)` off the diagonal:
 //!
 //! ```text
 //!  pi_min    4 letters   20 letters   eps/sqrt(pi_min)
-//!   1e-3       3.9e-16      2.4e-15        7.0e-15
-//!   1e-6       5.6e-16      5.1e-14        2.2e-13
-//!   1e-9       3.7e-16      1.5e-12        7.0e-12
-//!  1e-12       5.6e-16      7.6e-12        2.2e-10
-//!  1e-15       4.4e-16      3.2e-11        7.0e-9
+//!   1e-3       1.4e-15      2.8e-15        7.0e-15
+//!   1e-6       5.0e-16      5.4e-15        2.2e-13
+//!   1e-9       4.9e-15      3.6e-15        7.0e-12
+//!  1e-12       1.5e-15      8.9e-15        2.2e-10
+//!  1e-15       3.4e-15      7.2e-15        7.0e-9
 //! ```
 //!
-//! At four letters the loss does not materialize at all: the error sits at
-//! rounding however small `pi_min` gets, seven orders below the bound. At
-//! twenty it does grow, and tracks `eps / sqrt(pi_min)` to within a factor of
-//! about five.
+//! The error sits at rounding at both alphabet sizes, however small `pi_min`
+//! gets, and does not track the bound: at `pi_min = 1e-15` it is six orders
+//! below it.
+//!
+//! `accuracy_table::the_header_accuracy_table_reproduces` prints this table, so
+//! the numbers can be checked rather than taken on trust. That test exists
+//! because an earlier version of this table was not reproducible: it did not
+//! record which `S` produced it, and its twenty-letter column claimed the error
+//! grows to 3.2e-11 and "tracks `eps / sqrt(pi_min)` to within a factor of
+//! about five", which no `S` tried here reproduces. State the generator with
+//! any figure that replaces these.
 //!
 //! The bound is pessimistic because `U` and `U^{-1}` are not computed
 //! independently. `U^{-1} = V^T D^{1/2}` is the exact inverse of
@@ -1549,6 +1556,51 @@ mod tests {
         assert_eq!(f.len(), 1);
         for &t in &[0.0, 1.0, 1e6] {
             assert_eq!(f.transition(t), vec![1.0]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod accuracy_table {
+    use super::*;
+
+    /// Reproduce the module header's accuracy table.
+    ///
+    /// Not an assertion about a bound: it prints the table so the header can be
+    /// checked against it. Run with `--nocapture`.
+    #[test]
+    fn the_header_accuracy_table_reproduces() {
+        for &a in &[4usize, 20usize] {
+            println!("  {} letters:", a);
+            for &pm in &[1e-3f64, 1e-6, 1e-9, 1e-12, 1e-15] {
+                let rest = (1.0 - pm) / (a - 1) as f64;
+                let mut pi = vec![rest; a];
+                pi[0] = pm;
+                // A generic symmetric exchangeability.
+                let mut s = vec![0.0f64; a * a];
+                for i in 0..a {
+                    for j in 0..a {
+                        if i != j {
+                            s[i * a + j] = 1.0 + ((i * j) % 7) as f64;
+                        }
+                    }
+                }
+                let fac = GtrFactor::new(&s, &pi).expect("valid generator");
+                let q = fac.generator();
+                let mut worst = 0.0f64;
+                for &t in &[0.01f64, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0] {
+                    let viaeig = fac.transition(t);
+                    let viapade = expm(&q, a, t).expect("pade");
+                    for k in 0..a * a {
+                        let d = (viaeig[k] - viapade[k]).abs();
+                        if d > worst {
+                            worst = d;
+                        }
+                    }
+                }
+                println!("    pi_min {:7.0e}   worst {:9.2e}   eps/sqrt(pi_min) {:9.2e}",
+                         pm, worst, f64::EPSILON / pm.sqrt());
+            }
         }
     }
 }

@@ -3,7 +3,7 @@
  "reference": "tkfmixdom (JAX)",
  "suites": {
   "bdi_primitives": {
-   "cases": 13,
+   "cases": 14,
    "tolerance": 1e-13
   },
   "consistency": {
@@ -19,7 +19,7 @@
    "tolerance": 1e-12
   },
   "m_step_indel": {
-   "cases": 134,
+   "cases": 146,
    "tolerance": 1e-12
   },
   "mea": {
@@ -39,19 +39,19 @@
    "tolerance": 1e-13
   },
   "tkf91_stats": {
-   "cases": 66,
+   "cases": 72,
    "tolerance": 1e-10
   },
   "tkf91_trans": {
-   "cases": 11,
+   "cases": 12,
    "tolerance": 1e-13
   },
   "tkf92_stats": {
-   "cases": 132,
+   "cases": 144,
    "tolerance": 1e-10
   },
   "tkf92_trans": {
-   "cases": 55,
+   "cases": 60,
    "tolerance": 1e-13
   }
  }

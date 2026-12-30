@@ -16,12 +16,19 @@
 //! ```
 //!
 //! and both scores are derivatives of the WFST log-likelihood with respect to
-//! the rates. The reference takes them by autodiff. There is none here, so
-//! [`jet`] carries the derivatives through the same expressions instead. The
-//! alternative, differentiating beta and gamma by hand through the `expm1`
-//! reparameterization and again for the second order, is error-prone in a way
-//! that tests do not reliably catch, since a wrong term in one second
-//! derivative moves only the 54 equal-rate cases.
+//! the rates. Both implementations now evaluate closed-form derivative
+//! tables: `scores::score_derivatives` for the first order and
+//! `scores::score_second_derivatives` for the two the equal-rate limit needs.
+//! The reference differentiated instead until 2026-12-29, which is why this
+//! crate once carried its own dual numbers.
+//!
+//! Deriving beta and gamma by hand through the `expm1` reparameterization,
+//! and again for the second order, is the kind of algebra that is wrong in
+//! one term and passes most of the suite anyway, a wrong second derivative
+//! moving only the 54 equal-rate cases. The mitigation is the `jet` module,
+//! compiled for the tests alone, which reaches the same quantities by
+//! propagating partials through the expression tree and shares no algebra
+//! with the limit formulas it checks.
 //!
 //! # The equal-rate point
 //!
@@ -53,18 +60,37 @@
 //! window is narrow because the general branch is well conditioned right up to
 //! it: the `expm1` form of beta has no cancellation to speak of.
 
+/// Forward-mode dual numbers, compiled for the tests alone.
+///
+/// This was the production route to the equal-rate second derivatives until
+/// 2026-12-30, when `scores::score_second_derivatives` took over. It is kept
+/// as an independent check on those closed forms rather than deleted: it
+/// propagates partials through the expression tree of beta and gamma, where
+/// `scores` evaluates limit formulas in `s = mu t` alone, so the two share no
+/// algebra. `the_second_derivatives_agree_with_finite_differences` compares
+/// them at 1e-9.
+#[cfg(test)]
 pub mod jet;
 pub mod mstep;
 pub mod scores;
 
 pub use mstep::{m_step_ext, m_step_indel, ExtPrior, IndelPrior, IndelStats};
 
+#[cfg(test)]
 use jet::Jet;
 use tkf_core::{Trans, D, E, I, M, S};
 
 /// The reference's `ES_LHOPITAL_THRESHOLD`: inside this `|1 - kappa|` the
 /// exposure quotient is replaced by its limit.
-pub const ES_LHOPITAL_THRESHOLD: f64 = 1e-10;
+///
+/// A minimax between two routes that fail in opposite directions: the quotient
+/// loses digits as eps shrinks and the limit's `O(|1 - kappa|)` error grows with
+/// it. Against 120-digit arithmetic over five flow-conserving paths, six
+/// `(mu, t)` and ten `|1 - kappa|`, the worst relative error is 1.67e-3 at
+/// 1e-10, 2.75e-5 at 1e-8, 3.37e-6 at 1e-7, 3.32e-7 at 1e-6 and 3.76e-7 at
+/// 1e-5, so 1e-6 is the optimum. This was 1e-10 until 2026-12-29, the worst of
+/// the six. Keep it equal to the reference's constant.
+pub const ES_LHOPITAL_THRESHOLD: f64 = 1e-6;
 
 /// The floor under every logarithm, matching the reference's `1e-30`.
 const LOG_FLOOR: f64 = 1e-30;
@@ -219,11 +245,15 @@ pub fn transition_count_groups(n: &Counts) -> Groups {
 
 /// `(e^x - 1) / x` over a [`Jet`], continuous at zero where it is 1.
 ///
+/// Test-only since 2026-12-30: production reaches the statistics through
+/// `scores`, and the Jet path is kept as an independent check on it.
+///
 /// The branch and its cutoff are the reference's. Below `1e-5` the quotient
 /// has lost most of its digits to cancellation and the cubic Taylor polynomial
 /// is used instead; the two agree to better than f64's resolution there. The
 /// polynomial is evaluated in Jet arithmetic, so the derivative switches
 /// branch with the value, exactly as `jnp.where` does under autodiff.
+#[cfg(test)]
 fn expm1_ratio(x: Jet) -> Jet {
     if x.v.abs() < 1e-5 {
         // `1.0 + x/2.0 + x*x/6.0 + x*x*x/24.0`, associating left to right and
@@ -240,6 +270,7 @@ fn expm1_ratio(x: Jet) -> Jet {
 }
 
 /// `alpha = exp(-mu t)`: the chance a surviving link still carries its residue.
+#[cfg(test)]
 fn alpha_jet(mu: Jet, t: f64) -> Jet {
     (mu * (-t)).exp()
 }
@@ -249,6 +280,7 @@ fn alpha_jet(mu: Jet, t: f64) -> Jet {
 /// `beta = lambda t r / (mu t r + 1)` with `r = expm1(eps t)/(eps t)` and
 /// `eps = mu - lambda`. The cap on `eps t` is the reference's 300, and is
 /// applied to the Jet so the derivative freezes with the value.
+#[cfg(test)]
 fn beta_jet(lam: Jet, mu: Jet, t: f64) -> Jet {
     let eps = mu - lam;
     let r = expm1_ratio((eps * t).min_const(300.0));
@@ -262,6 +294,7 @@ fn beta_jet(lam: Jet, mu: Jet, t: f64) -> Jet {
 /// `beta` and `Phi` vanish and the quotient is 0/0; the limit is `gamma = 0`,
 /// and the guard returns it as a constant, which also stops the derivative,
 /// as the reference's `jnp.where` does.
+#[cfg(test)]
 fn gamma_jet(lam: Jet, mu: Jet, t: f64) -> Jet {
     let beta = beta_jet(lam, mu, t);
     let phi = -((mu * (-t)).exp_m1());
@@ -278,6 +311,7 @@ fn gamma_jet(lam: Jet, mu: Jet, t: f64) -> Jet {
     -((mu * beta) / (lam * phi_c)) + 1.0
 }
 
+#[cfg(test)]
 impl std::ops::Add<f64> for &Jet {
     type Output = Jet;
     fn add(self, c: f64) -> Jet {
@@ -286,6 +320,7 @@ impl std::ops::Add<f64> for &Jet {
 }
 
 /// The WFST log-likelihood: counts times logs, over the six groups.
+#[cfg(test)]
 fn log_p_wfst(lam: Jet, mu: Jet, t: f64, g: &Groups) -> Jet {
     let alpha = alpha_jet(mu, t);
     let beta = beta_jet(lam, mu, t);
@@ -355,9 +390,9 @@ pub fn tkf91_stats_from_counts(
     // The scores come from the closed-form derivative table in `scores`, which
     // is the whole point of the port: the reference's claim is that these
     // statistics have closed forms as functions of the transition counts, and a
-    // language without autodiff is where that claim has to pay off. `Jet` is
-    // still reached below, at the equal-rate point alone, because the limit
-    // there needs second derivatives that `scores` does not yet carry.
+    // language without autodiff is where that claim has to pay off. The
+    // equal-rate branch below takes its second derivatives from the same
+    // module; no `Jet` is built here, nor anywhere outside the tests.
     let d = scores::score_derivatives(ins_rate, del_rate, t);
     let lam_score = ins_rate * groups.weighted_dl(&d);
     let mu_score = del_rate * groups.weighted_dm(&d);
@@ -371,12 +406,20 @@ pub fn tkf91_stats_from_counts(
     let e_s = if (1.0 - kappa).abs() >= ES_LHOPITAL_THRESHOLD {
         (cons + mu_score - lam_score - ins_rate * t_total) / (ins_rate - del_rate)
     } else {
-        // The limit of the same quotient, by differentiating its numerator.
-        // This is the one place second derivatives are read, and so the only
-        // reason `Jet` still exists; `tex/lhopital-limits.tex` carries the
-        // closed forms that would retire it.
-        let lp = log_p_wfst(Jet::var_lambda(ins_rate), Jet::var_mu(del_rate), t, &groups);
-        del_rate * lp.dlm - lp.dl - del_rate * lp.dll - t_total
+        // The limit of the same quotient, by differentiating its numerator,
+        // from the closed-form second-derivative table. Every derivative is
+        // at lambda == mu, so the first ones come from the table at that
+        // point rather than at the actual lambda.
+        //
+        // This presumes the counts conserve flow, as the branch above does
+        // not: the numerator vanishes at lambda == mu only for a flow, and
+        // forward-backward always produces one. See
+        // `the_equal_rate_limit_needs_counts_that_form_a_flow`.
+        let d1 = scores::score_derivatives(del_rate, del_rate, t);
+        let d2 = scores::score_second_derivatives(del_rate, t);
+        del_rate * groups.weighted_dm(&d2) - groups.weighted_dl(&d1)
+            - del_rate * groups.weighted_dl(&d2)
+            - t_total
     };
 
     Ok(Stats {
@@ -488,8 +531,17 @@ mod tests {
                 "beta drifted at ({lam}, {mu}, {t}): {} vs {b_ref}",
                 b.v
             );
+            // 1e-13, not 1e-14, and the slack is the Jet's own. It builds
+            // gamma from the quotient 1 - mu beta/(lambda Phi), which is what
+            // `tkf_core::tkf_gamma` did until 2026-12-30 and no longer does:
+            // that form cancels as mu t falls, and at (0.03, 0.04, 0.5) it is
+            // off by 1.95e-14 against 60-digit arithmetic where the scalar is
+            // off by 3.2e-17. Giving the Jet the scalar's algebra would close
+            // the gap and destroy the independence this comparison exists for,
+            // so the tolerance carries it instead. A wrong term would move
+            // these by percent, not by 1e-14.
             assert!(
-                (g.v - g_ref).abs() <= 1e-14 * g_ref.abs().max(1e-300),
+                (g.v - g_ref).abs() <= 1e-13 * g_ref.abs().max(1e-300),
                 "gamma drifted at ({lam}, {mu}, {t}): {} vs {g_ref}",
                 g.v
             );
@@ -554,6 +606,26 @@ mod tests {
         assert!(
             (lp.dlm - fd_lm).abs() < 1e-4 * fd_lm.abs().max(1.0),
             "d2/dldm {} vs {fd_lm}",
+            lp.dlm
+        );
+
+        // The closed forms that replaced the Jet in production, checked
+        // against the Jet itself. The two share no algebra: `Jet` propagates
+        // partials through the expression tree of beta and gamma, while
+        // `score_second_derivatives` evaluates the limit formulas of
+        // `sec:second-derivatives` in `s = mu t` alone. Keeping that second
+        // opinion is why `jet.rs` outlived its production use.
+        let d2 = scores::score_second_derivatives(mu, t);
+        let closed_ll = g.weighted_dl(&d2);
+        let closed_lm = g.weighted_dm(&d2);
+        assert!(
+            (lp.dll - closed_ll).abs() < 1e-9 * lp.dll.abs().max(1.0),
+            "d2/dl2: Jet {} vs closed form {closed_ll}",
+            lp.dll
+        );
+        assert!(
+            (lp.dlm - closed_lm).abs() < 1e-9 * lp.dlm.abs().max(1.0),
+            "d2/dldm: Jet {} vs closed form {closed_lm}",
             lp.dlm
         );
     }

@@ -2,12 +2,23 @@
 //!
 //! The sufficient statistics need `dlogP/dlambda` and `dlogP/dmu`, and at
 //! `lambda == mu` they need `d2logP/dlambda2` and `d2logP/dlambda dmu` as
-//! well. The JAX reference gets all four by autodiff over the smooth beta and
-//! gamma. There is no autodiff here, and hand-differentiating beta and gamma
-//! twice through the `expm1` reparameterization is the kind of algebra that
-//! is wrong in one term and passes most tests anyway.
+//! well. **Neither implementation obtains any of them by autodiff**, and this
+//! module is not on the path that produces them: `scores.rs` evaluates the
+//! closed-form tables, as the reference does since 2026-12-29 and 2026-12-30.
+//! This header said the reference "gets all four by autodiff" until
+//! 2026-12-29, which was true when it was written and is the opposite of the
+//! project's standing rule.
 //!
-//! So the derivatives are carried rather than derived. A [`Jet`] holds a value
+//! What it is for now is an independent check. `scores.rs` evaluates limit
+//! formulas in `s = mu t` alone; this propagates partials through the
+//! expression tree of beta and gamma. The two share no algebra, which is what
+//! makes `the_second_derivatives_agree_with_finite_differences` worth running,
+//! and hand-differentiating beta and gamma twice through the `expm1`
+//! reparameterization is the kind of algebra that is wrong in one term and
+//! passes most tests anyway. It is `#[cfg(test)]`, so no shipped code path
+//! builds one.
+//!
+//! The derivatives are carried rather than derived. A [`Jet`] holds a value
 //! and its first and second partials with respect to lambda and mu; every
 //! operation propagates them by the chain and product rules. Writing beta and
 //! gamma once over `Jet` gives the same four numbers the reference's autodiff

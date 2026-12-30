@@ -13,9 +13,9 @@ meant to match one.
 |---|---|
 | Python modules | 139 |
 | Python test files | 140 |
-| Python test definitions | 1858 |
+| Python test definitions | 1867 |
 | Rust crates | 4 |
-| Rust test definitions | 171 |
+| Rust test definitions | 176 |
 
 ## The package
 
@@ -324,14 +324,14 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 
 ### `tests/level2_structural/`
 
-37 files, 451 test definitions.
+37 files, 453 test definitions.
 
 | File | Tests |
 |---|---|
 | `test_banded_mixture.py` | 11 |
 | `test_beam.py` | 16 |
 | `test_bionj.py` | 9 |
-| `test_dp.py` | 16 |
+| `test_dp.py` | 18 |
 | `test_dp_sampling.py` | 5 |
 | `test_em.py` | 4 |
 | `test_evolve.py` | 10 |
@@ -424,11 +424,11 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 
 ### `tests/level4_rigorous/`
 
-11 files, 129 test definitions.
+11 files, 136 test definitions.
 
 | File | Tests |
 |---|---|
-| `test_bdi_lhopital.py` | 25 |
+| `test_bdi_lhopital.py` | 32 |
 | `test_bdi_new.py` | 23 |
 | `test_conformance_vectors.py` | 12 |
 | `test_constrained_vjp.py` | 3 |
@@ -473,7 +473,7 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 | Crate | Test definitions | Files with tests |
 |---|---|---|
 | `tkf-align` | 75 | 9 |
-| `tkf-core` | 45 | 3 |
-| `tkf-train` | 37 | 5 |
+| `tkf-core` | 46 | 3 |
+| `tkf-train` | 41 | 5 |
 | `tkf-wasm` | 14 | 1 |
 

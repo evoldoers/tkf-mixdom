@@ -272,18 +272,76 @@ class TestZeroMassChart:
         # so the total counts the path's steps: a real statistic, not a zero.
         assert float(jnp.sum(expected_trans)) > 1.0
 
-    def test_the_gradient_stays_finite(self):
-        """The sentinel exists to keep gradients finite; the guard must too."""
+    @pytest.mark.parametrize('ext,t,what', [
+        (0.6, 0.4, 'a healthy chart'),
+        (1.0, 0.4, 'a chart the guard zeroes'),
+        (0.6, 0.0, 'a zero-length branch'),
+    ])
+    def test_the_gradient_stays_finite(self, ext, t, what):
+        """The sentinel exists to keep gradients finite; the guard must too.
+
+        The zero-mass settings are the point. This test ran at ext=0.6, t=0.4
+        alone until 2026-12-29, which is an ordinary healthy chart: the guard is
+        never reached there, so the test passed whether or not it existed and
+        pinned nothing about it. `jnp.where` evaluates both branches, so a guard
+        is exactly the construct that can turn a finite gradient into a NaN.
+        """
         Q, pi = rate_matrix_jc69(4)
         state_types = jnp.array([S, M, I, D, E])
         x = jnp.array([0, 1, 2, 3, 0, 1])
         y = jnp.array([0, 2, 1, 3])
 
         def ll(ins_rate):
-            sub_matrix = transition_matrix(Q, 0.4)
-            log_trans = safe_log(tkf92_trans(ins_rate, 0.031, 0.4, 0.6))
-            return forward_backward_2d(
-                log_trans, state_types, x, y, sub_matrix, pi)[0]
+            sub_matrix = transition_matrix(Q, t)
+            log_trans = safe_log(tkf92_trans(ins_rate, 0.031, t, ext))
+            lp, post, trans = forward_backward_2d(
+                log_trans, state_types, x, y, sub_matrix, pi)
+            return lp + jnp.sum(post) + jnp.sum(trans)
 
         g = jax.grad(ll)(0.03)
-        assert bool(jnp.isfinite(g)), f'gradient went to {g}'
+        assert bool(jnp.isfinite(g)), f'gradient went to {g} on {what}'
+
+    def test_every_forward_backward_guards_its_outputs(self):
+        """The guard belongs to all of them, not only the 2D entry point.
+
+        It went into `forward_backward_2d` alone on 2026-12-28. Four siblings
+        normalize by subtracting the same `log_prob` and returned the same
+        fabricated counts on an empty chart: `forward_backward_1d`,
+        `forward_backward_1d_associative`, `forward_backward_1d_padded` and
+        `forward_backward_2d_banded`. This asserts the shared helper reaches
+        each of them, by source, since constructing an empty chart in every
+        parameterization is a larger fixture than the property needs.
+        """
+        import inspect
+        from tkfmixdom.jax.dp import hmm as hmm_mod
+
+        for name in ('forward_backward_1d', 'forward_backward_1d_associative',
+                     'forward_backward_1d_padded', 'forward_backward_2d',
+                     'forward_backward_2d_banded'):
+            fn = getattr(hmm_mod, name)
+            src = inspect.getsource(getattr(fn, '__wrapped__', fn))
+            assert '_zero_if_no_mass' in src, (
+                f'{name} normalizes by log_prob without the zero-mass guard; '
+                f'on an empty chart it returns a posterior of 1.0 and a full '
+                f'set of expected transition counts')
+
+    def test_the_1d_forward_backward_reports_no_counts_without_mass(self):
+        """The 1D guard, exercised rather than asserted by source."""
+        from tkfmixdom.jax.dp.hmm import forward_backward_1d
+
+        # A machine that cannot reach its final state: every transition into E
+        # is zero, so no path terminates and the chart carries no mass.
+        n_states = 5
+        trans = jnp.full((n_states, n_states), 0.2).at[:, E].set(0.0)
+        log_trans = safe_log(trans)
+        log_emissions = jnp.zeros((4, n_states))
+
+        log_prob, posteriors, expected_trans = forward_backward_1d(
+            log_trans, log_emissions)
+        assert log_prob < -1e29, 'expected the zero sentinel'
+        assert float(jnp.max(jnp.abs(posteriors))) == 0.0, (
+            f'posterior of {float(jnp.max(jnp.abs(posteriors)))} on a chart '
+            f'with no probability mass')
+        assert float(jnp.sum(jnp.abs(expected_trans))) == 0.0, (
+            f'{float(jnp.sum(jnp.abs(expected_trans)))} expected transitions '
+            f'on a chart with no probability mass')

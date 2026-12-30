@@ -629,10 +629,10 @@ $X_i = \partial\log x/\partial\theta_i$,
   \right)
 \label{eq:complement-second}
 \end{equation}
-which gives $\log(1{-}\beta)$ from~\eqref{eq:d2logbeta} and, applied
-in the other direction, $\log\gamma$
-from~\eqref{eq:d2log1mgamma}. The values needed are those at
-$\insrate = \delrate$,
+which gives $\log(1{-}\beta)$ from~\eqref{eq:d2logbeta} with $x = \beta$, and
+$\log\gamma$ from~\eqref{eq:d2log1mgamma} with $x = 1{-}\gamma$, since
+$\log(1-x)$ is then $\log\gamma$ and the $X_i$ are the derivatives of
+$\log(1{-}\gamma)$. The values needed are those at $\insrate = \delrate$,
 \begin{equation}
 \beta = \frac{s}{1 + s},
 \qquad
@@ -650,6 +650,72 @@ $\insrate = \delrate(1 - \epsilon)$ in 120-digit arithmetic: the
 discrepancy falls linearly in $\epsilon$ for every group at every
 setting tried, which is the signature of a correct limit rather than
 a correct value at one point.
+
+\paragraph{Why $\log\gamma$ is not taken from (\ref{eq:complement-second}).}
+The chain rule above is exact, but the implementation does not use it
+for $\log\gamma$, and the reason is the factor $(1-\gamma)/\gamma$ it
+carries. Since $\gamma \to s/2$ as $s \to 0$, that factor grows as
+$2/s$, and it multiplies a bracket whose two terms must cancel to
+$O(s)$. In double precision the result loses a digit for every decade
+$s$ falls: measured against 250-digit arithmetic, the relative error of
+$\partial^2\log\gamma/\partial\insrate\partial\delrate$ is
+$1.2\times10^{-6}$ at $s = 10^{-3}$ and $4.7\times10^{2}$ at
+$s = 10^{-6}$, the latter being an answer wrong by a factor of 470.
+The $\partial^2/\partial\insrate^2$ entry is unaffected, the
+cancellation living in the mixed one alone.
+
+Writing $\gamma = N/D$ with $N = \Phi - \delrate\evoltime\,r\alpha$ and
+$D = (1 + \delrate\evoltime\,r)\Phi$, the identity $\Phi + \alpha = 1$
+gives $1 - \gamma = \delrate\evoltime\,r/D$ exactly, so
+$\log\gamma = \log N - \log D$ and each factor can be differentiated as
+it stands. At $\insrate = \delrate$, where $r = 1$, $r' = 1/2$ and
+$r'' = 1/3$,
+\begin{equation}
+\begin{aligned}
+N &= \Phi - s\alpha, &
+N_{\insrate} &= N_{\delrate} = \tfrac{1}{2}s\alpha\evoltime, \\
+N_{\insrate\insrate} &= -\tfrac{1}{3}s\alpha\evoltime^2, &
+N_{\insrate\delrate} &= \alpha\evoltime^2\left(\tfrac{1}{2} - \tfrac{s}{6}\right),
+\end{aligned}
+\label{eq:gamma-numerator-derivs}
+\end{equation}
+and $D = (1+s)\Phi$ contributes
+\begin{equation}
+\frac{\partial^2\log D}{\partial\insrate^2}
+  = \frac{s(4+s)\evoltime^2}{12(1+s)^2},
+\qquad
+\frac{\partial^2\log D}{\partial\insrate\partial\delrate}
+  = -\frac{(6 + 4s + s^2)\evoltime^2}{12(1+s)^2}
+\label{eq:gamma-denominator-derivs}
+\end{equation}
+so that $(N_{\insrate\insrate}N - N_{\insrate}^2)/N^2$ and
+$(N_{\insrate\delrate}N - N_{\insrate}N_{\delrate})/N^2$ supply the
+rest. Neither expression carries the offending factor, and both reach
+$2\times10^{-15}$ or better across twelve decades of $s$.
+
+One cancellation remains, confined to a single scalar function. The
+mixed numerator reduces to $\alpha\evoltime^2 B(s)/N^2$ with
+\begin{equation}
+B(s) = \left(\tfrac{1}{2} - \tfrac{s}{6}\right)
+       - \alpha\left(\tfrac{1}{2} + \tfrac{s}{3} + \tfrac{s^2}{12}\right)
+     = -\frac{1}{12}\sum_{k \ge 4} \frac{(-1)^k (k{-}2)(k{-}3)}{k!}\,s^k
+\label{eq:gamma-bracket}
+\end{equation}
+the series form following because the $s^k$ coefficient of
+$\alpha(6 + 4s + s^2)$ is $(-1)^k(k{-}2)(k{-}3)/k!$, which vanishes at
+$k = 2$ and $k = 3$ and so cancels against $6 - 2s$ term by term. $B$
+therefore vanishes to fourth order out of terms of size $1/2$, and the
+closed form keeps nothing below $s \approx 1$. The implementation sums
+the series for $s \le 2$ and uses the closed form above, each being
+accurate to $3\times10^{-16}$ on its own side.
+
+The small-$s$ limits serve as an independent check on all of this:
+$\partial^2\log\gamma/\partial\insrate^2 \to -1/\delrate^2$ as $O(s^2)$
+and
+$\partial^2\log\gamma/\partial\insrate\partial\delrate \to 17\evoltime^2/36$
+as $O(s)$. The order of approach is the part worth testing, since an
+implementation that loses digits as $1/s$ still produces a plausible
+magnitude.
 
 \paragraph{Alternative: direct gradient on $\delrate$.}
 At equal rates, the BDI has a single parameter $\delrate$.

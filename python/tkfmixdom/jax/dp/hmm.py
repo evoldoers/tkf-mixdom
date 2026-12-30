@@ -108,6 +108,40 @@ def logsumexp_pair(a, b):
 NEG_INF = -1e30
 
 
+def _zero_if_no_mass(log_prob, *outputs):
+    """Zero forward-backward outputs on a chart that carries no probability.
+
+    Every forward-backward here normalizes by subtracting `log_prob`. When the
+    chart is empty `log_prob` is the NEG_INF sentinel and so are the forward and
+    backward terms, so the subtraction is sentinel minus sentinel: the
+    cancellation gives exp(0) = 1 and the routine returns a posterior of exactly
+    1.0 at blocked cells plus a full set of expected transition counts, for a
+    pair the model assigns zero probability. Those counts are finite and in
+    range, so nothing downstream can tell them from real sufficient statistics,
+    and the closed-form M-steps would consume them as such. Measured on a 10x7
+    pair with trained TKF92 parameters: ext=1.0 produced 25 expected transitions
+    and t=0.0 produced 127, both against log_prob = -1e30. Both are ordinary
+    parameter values, a fragment that never ends and a zero-length branch.
+
+    The sentinel is not the cause and must not be replaced. Under -inf these
+    cases give NaN instead, and -inf also makes d(log_prob)/d(lambda) NaN, since
+    logsumexp over a fully masked cell set has no finite derivative.
+
+    The 0.5 factor is a margin, not a response to a measured drift in this
+    quantity. `log_prob` comes from the forward chart alone, which clamps, and
+    on all three zero-mass cases reachable from the tests it is exactly NEG_INF
+    to the bit. An earlier version of this comment justified the factor by the
+    ~131x sentinel drift seen in the row-scan cores; that drift is real but
+    belongs to the backward inner scan, which does not feed `log_prob`. The
+    factor stays because drift can only move downward and a real
+    log-probability here runs to a few thousand nats at most, so a margin of
+    5e29 nats cannot fire on one.
+    """
+    has_mass = log_prob > 0.5 * NEG_INF
+    return tuple(jnp.where(has_mass, out, jnp.zeros_like(out))
+                 for out in outputs)
+
+
 def safe_log(x):
     """Log that maps exact zeros to NEG_INF instead of -inf or log(1e-30)≈-69.
 
@@ -245,6 +279,7 @@ def forward_backward_1d(log_trans, log_emissions, init_state=S, final_state=E):
                 log_emissions[0][None, :] + betas[0][None, :] - log_prob)
     expected_trans = expected_trans + jnp.exp(log_init)
 
+    posteriors, expected_trans = _zero_if_no_mass(log_prob, posteriors, expected_trans)
     return log_prob, posteriors, expected_trans
 
 
@@ -396,6 +431,7 @@ def forward_backward_1d_associative(log_trans, log_emissions,
                 log_emissions[0][None, :] + betas[0][None, :] - log_prob)
     expected_trans = expected_trans + jnp.exp(log_init)
 
+    posteriors, expected_trans = _zero_if_no_mass(log_prob, posteriors, expected_trans)
     return log_prob, posteriors, expected_trans
 
 
@@ -604,6 +640,7 @@ def forward_backward_1d_padded(log_trans, log_emissions, seq_length,
     expected_trans = jnp.where(is_empty, empty_trans, expected_trans)
     posteriors = jnp.where(is_empty, jnp.zeros_like(posteriors), posteriors)
 
+    posteriors, expected_trans = _zero_if_no_mass(log_prob, posteriors, expected_trans)
     return log_prob, posteriors, expected_trans
 
 
@@ -2130,36 +2167,10 @@ def forward_backward_2d(log_trans, state_types, x_seq, y_seq, sub_matrix, pi,
     log_count_E = F[Lx, Ly, :] + log_trans[:, e_idx] - log_prob
     expected_trans = expected_trans.at[:, e_idx].add(jnp.exp(log_count_E))
 
-    # A chart with no probability mass must report no counts.
-    #
-    # Every quantity above is normalized by subtracting log_prob. When the
-    # chart is empty, log_prob is the NEG_INF sentinel and so are F and B, so
-    # the subtraction is sentinel minus sentinel: the cancellation gives
-    # exp(0) = 1 and the DP returns a posterior of exactly 1.0 at the blocked
-    # cells, plus a full set of expected transition counts, for a pair the
-    # model assigns zero probability. Those counts are finite and in range, so
-    # nothing downstream can tell them from real sufficient statistics, and the
-    # closed-form M-steps would consume them as such.
-    #
-    # Two ordinary parameter values reach this, neither of them synthetic.
-    # t = 0 is a zero-length branch. ext -> 1 is the fragment-never-ends
-    # boundary, which an unconstrained extension fit can approach, and which
-    # r <- F/(F+E) hits exactly whenever E is zero. Measured on a 10x7 pair
-    # with trained TKF92 parameters: ext=1.0 produced 25 expected transitions
-    # and t=0.0 produced 127, both against log_prob = -1e30.
-    #
-    # The sentinel is not the cause and must not be replaced. Under -inf these
-    # same cases give NaN instead, and -inf also makes d(log_prob)/d(lambda)
-    # NaN, since logsumexp over a fully masked cell set has no finite
-    # derivative. The sentinel is what keeps the gradient finite.
-    #
-    # The 0.5 factor leaves room for sentinel drift, which reaches ~131x
-    # NEG_INF in the row-scan cores because the backward inner scan does not
-    # clamp. Real log-probabilities in this repository are a few thousand nats
-    # at most, so the test cannot fire on one.
-    _has_mass = log_prob > 0.5 * NEG_INF
-    posteriors = jnp.where(_has_mass, posteriors, 0.0)
-    expected_trans = jnp.where(_has_mass, expected_trans, 0.0)
+    # A chart with no probability mass must report no counts; see
+    # `_zero_if_no_mass`, which every forward-backward here shares.
+    posteriors, expected_trans = _zero_if_no_mass(
+        log_prob, posteriors, expected_trans)
 
     return log_prob, posteriors, expected_trans
 
@@ -2679,6 +2690,7 @@ def forward_backward_2d_banded(log_trans, state_types, x_seq, y_seq,
     log_count_E = f_final + log_trans[:, e_idx] - log_prob
     expected_trans = expected_trans.at[:, e_idx].add(jnp.exp(log_count_E))
 
+    posteriors_bands, expected_trans = _zero_if_no_mass(log_prob, posteriors_bands, expected_trans)
     return log_prob, posteriors_bands, expected_trans
 
 

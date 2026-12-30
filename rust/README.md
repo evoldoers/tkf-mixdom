@@ -23,7 +23,7 @@ node tests/node.mjs
 |---|---|---|
 | `tkf-core` | BDI primitives, TKF91 and TKF92 transition matrices, the GTR substitution model | done, conformant |
 | `tkf-align` | emissions, banded forward-backward, posteriors, Viterbi, MEA, consistency | all four decoders done and conformant; the memory policy is still unchecked |
-| `tkf-wasm` | the WebAssembly surface over the two above | done; emits a 153 KB module with generated TypeScript |
+| `tkf-wasm` | the WebAssembly surface over the two above | done; emits a 146 KB module with generated TypeScript |
 | `tkf-train` | BDI sufficient statistics and the closed-form M-steps | done and conformant over 346 cases: the statistics, the kappa-quadratic on the rates, and the Beta posterior on the fragment extension |
 | `tkf-gpu` | `wgpu` backend, native and WebGPU from one shader set | not started |
 | `tkf-cli` | the `tkf` command | not started |
@@ -66,17 +66,24 @@ none is needed: over a common denominator the `1/eps` poles cancel
 symbolically, and `r = expm1(u)/u` and `h = (e^u - 1 - u)/u^2` take their
 values 1 and 1/2 at `u = 0`.
 
-The second derivatives are what `tkf-train::jet` is still for. A `Jet` holds a
-value and its first and second partials in the two rates, every operation
-propagates them by the chain and product rules, and beta and gamma are written
-once over that type, so the numbers come out of the same expressions without a
-second derivation to keep in step with the first. Differentiating beta and
-gamma by hand through the `expm1` reparameterization, twice, is the kind of
-algebra that is wrong in one term and passes most of the suite anyway: a wrong
-second derivative moves only the 54 equal-rate cases.
-`tex/lhopital-limits.tex` `sec:second-derivatives` carries those closed forms,
-verified but not yet ported, so `Jet` is reached only inside the equal-rate
-branch of `tkf91_stats_from_counts`.
+The second derivatives come from `score_second_derivatives` in the same module.
+Only two are needed, `d2/dlambda dmu` and `d2/dlambda^2`, and nothing purely in
+`mu`, so the table carries two entries per group. `tex/lhopital-limits.tex`
+`sec:second-derivatives` is the derivation.
+
+`tkf-train::jet` is what they replaced, and it was kept rather than deleted. A
+`Jet` holds a value and its first and second partials in the two rates, every
+operation propagates them by the chain and product rules, and beta and gamma
+are written once over that type. That made it a faithful stand-in for the
+reference's autodiff while the reference still differentiated; now that neither
+does, it is an independent oracle instead, propagating partials through the
+expression tree where `scores` evaluates limit formulas in `s = mu t` alone.
+The two share no algebra, which is the point:
+`the_second_derivatives_agree_with_finite_differences` compares them at 1e-9,
+and differentiating beta and gamma by hand through the `expm1`
+reparameterization, twice, is exactly the kind of algebra that is wrong in one
+term and passes most of the suite anyway. It is gated behind `cfg(test)`, so
+nothing in production reaches it.
 
 Two details there are not stylistic, and both were measured against 60-digit
 decimal arithmetic rather than argued:
@@ -99,10 +106,15 @@ own 5.4e-10. On two of the six it is the more accurate of the two.
 `python/checks/near_equal_es_check.py` is the oracle: standard library only,
 no package imports, and it forms beta as the textbook quotient rather than the
 rearrangement, so it shares no algebra with what it judges. It reports that the
-committed `E[S]` vectors are themselves off by up to 3.0e-10, and that the
-error is not confined to small `|1 - kappa|`: `slow-delete-only` sits at 0.5
-and is off by 2.3e-10. Delete-heavy cases head the list whatever their rates,
-which points at gamma. CI runs it as a guard.
+committed `E[S]` vectors on the approach to equal rates are off by up to
+5.4e-10, and that away from it they hold to 5.2e-13, so the error is confined
+to small `|1 - kappa|`. CI runs it as a guard.
+
+This paragraph said the opposite until 2026-12-29, citing `slow-delete-only` at
+`|1 - kappa| = 0.5` as off by 2.3e-10 and concluding that delete-heavy cases
+head the list whatever their rates. That was measured before the closed forms
+replaced autodiff in the reference, and re-running the check does not reproduce
+it. Run it rather than quoting this.
 
 `tkf-core` and `tkf-align` depend on nothing outside `core` and `std`'s
 float math, which is the discipline `machineboss/rust/fused-plan7` sets and
@@ -117,7 +129,7 @@ Neither library declares a `[lib] crate-type`, so the wasm32 build emits
 assumption that target breaks, which is all it ever did.
 
 **`tkf-wasm` is what emits the module.** It declares `cdylib`, so
-`wasm-pack build` writes a 153 KB `.wasm` with a JavaScript loader and
+`wasm-pack build` writes a 146 KB `.wasm` with a JavaScript loader and
 generated TypeScript declarations. It is also where `wasm-bindgen` lives,
 and the only place: the two libraries stay dependency-free and know nothing
 of a browser, so they remain usable from a native binary, from Python

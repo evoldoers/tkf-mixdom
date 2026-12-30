@@ -6,12 +6,21 @@
 //! mediated entirely by JSON, which is what lets CI check it without a JAX
 //! install.
 //!
-//! The reference obtains both scores, and at the equal-rate point two second
-//! derivatives, by autodiff. This crate carries the derivatives through the
-//! same expressions with [`tkf_train::jet`] instead. The two routes are
-//! different machinery over identical algebra, so agreement here is a real
-//! check on the port rather than a restatement of it: a wrong term in any one
-//! partial moves the answers these cases pin.
+//! Both implementations evaluate the same closed-form derivative tables, so
+//! what these cases pin is a transcription: that the Rust reads the same
+//! formulas the reference does and gets the same doubles out. That was not
+//! always so. The reference differentiated until 2026-12-29 and this crate
+//! answered with its own dual numbers, which made the agreement a comparison
+//! of two machineries; taking both onto the closed forms is what cut the
+//! worst disagreement about thirtyfold and let `NEAR_EQUAL_ES_TOL` fall to
+//! 5e-10.
+//!
+//! The independent check moved rather than vanished. `tkf_train::jet` is
+//! compiled for the tests alone and still propagates partials through the
+//! expression tree of beta and gamma; the comparison lives in the crate's own
+//! unit tests, in `the_second_derivatives_agree_with_finite_differences`.
+//! Integration tests link a build without `cfg(test)`, so no case here can
+//! reach a `Jet` even in principle.
 
 use std::path::PathBuf;
 
@@ -192,7 +201,7 @@ fn the_tkf91_statistics_match_the_reference() {
         agree(nm, "E_S", got.e_s, f(expected, "E_S"), es_tol, &mut worst);
     }
 
-    assert_eq!(cases(&suite).len(), 66, "the suite changed size");
+    assert_eq!(cases(&suite).len(), 72, "the suite changed size");
     assert!(
         n_near_equal > 0,
         "no case sits on the approach to equal rates, so the widened E[S] \
@@ -267,7 +276,7 @@ fn the_tkf92_statistics_match_the_reference() {
         );
     }
 
-    assert_eq!(cases(&suite).len(), 132, "the suite changed size");
+    assert_eq!(cases(&suite).len(), 144, "the suite changed size");
     assert!(n_equal_rate > 0, "the equal-rate limit went unchecked");
     assert!(n_near_equal > 0, "the near-equal approach went unchecked");
     println!(
@@ -319,7 +328,7 @@ fn the_equal_rate_cases_match_on_their_own() {
         }
     }
     assert_eq!(
-        checked, 54,
+        checked, 72,
         "the number of equal-rate cases changed; the limit branch's coverage \
          is not what it was"
     );
@@ -391,7 +400,7 @@ fn the_rate_m_step_matches_the_reference() {
         }
     }
 
-    assert_eq!(cases(&suite).len(), 134, "the suite changed size");
+    assert_eq!(cases(&suite).len(), 146, "the suite changed size");
     assert_eq!(
         n_fallback, 2,
         "the fallback branch's cases are not where they were; it is the branch \
