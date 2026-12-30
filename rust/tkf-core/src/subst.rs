@@ -1598,8 +1598,12 @@ mod accuracy_table {
                         }
                     }
                 }
-                println!("    pi_min {:7.0e}   worst {:9.2e}   eps/sqrt(pi_min) {:9.2e}",
-                         pm, worst, f64::EPSILON / pm.sqrt());
+                println!(
+                    "    pi_min {:7.0e}   worst {:9.2e}   eps/sqrt(pi_min) {:9.2e}",
+                    pm,
+                    worst,
+                    f64::EPSILON / pm.sqrt()
+                );
             }
         }
     }

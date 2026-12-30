@@ -1437,5 +1437,4 @@ mod tests {
         assert!(PairModel::build_tkf92(0.05, 0.05, 1.0, 0.7).is_ok());
         assert!(PairModel::build_tkf92(0.0311, 0.0317, 0.4, 0.674).is_ok());
     }
-
 }

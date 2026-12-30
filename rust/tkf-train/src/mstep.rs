@@ -256,7 +256,6 @@ pub fn m_step_ext(ext_count: f64, notext_count: f64, prior: &ExtPrior) -> f64 {
     a / (a + b)
 }
 
-
 /// The ancestor-length-conditioned rate M-step, `eq:mstep-cond`.
 ///
 /// ```text
@@ -288,8 +287,8 @@ pub fn m_step_ext(ext_count: f64, notext_count: f64, prior: &ExtPrior) -> f64 {
 pub fn m_step_indel_conditioned(stats: &IndelStats, prior: &CondPrior) -> (f64, f64) {
     let ins = (stats.b + prior.alpha_lam - 1.0).max(0.0)
         / (stats.s + stats.t + prior.beta_lam).max(DENOM_FLOOR);
-    let del = (stats.d + prior.alpha_mu - 1.0).max(0.0)
-        / (stats.s + prior.beta_mu).max(DENOM_FLOOR);
+    let del =
+        (stats.d + prior.alpha_mu - 1.0).max(0.0) / (stats.s + prior.beta_mu).max(DENOM_FLOOR);
     (ins, del)
 }
 

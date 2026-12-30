@@ -75,8 +75,7 @@ pub mod mstep;
 pub mod scores;
 
 pub use mstep::{
-    m_step_ext, m_step_indel, m_step_indel_conditioned, CondPrior, ExtPrior, IndelPrior,
-    IndelStats,
+    m_step_ext, m_step_indel, m_step_indel_conditioned, CondPrior, ExtPrior, IndelPrior, IndelStats,
 };
 
 #[cfg(test)]
@@ -420,7 +419,8 @@ pub fn tkf91_stats_from_counts(
         // `the_equal_rate_limit_needs_counts_that_form_a_flow`.
         let d1 = scores::score_derivatives(del_rate, del_rate, t);
         let d2 = scores::score_second_derivatives(del_rate, t);
-        del_rate * groups.weighted_dm(&d2) - groups.weighted_dl(&d1)
+        del_rate * groups.weighted_dm(&d2)
+            - groups.weighted_dl(&d1)
             - del_rate * groups.weighted_dl(&d2)
             - t_total
     };

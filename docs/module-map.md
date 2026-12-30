@@ -13,7 +13,7 @@ meant to match one.
 |---|---|
 | Python modules | 142 |
 | Python test files | 149 |
-| Python test definitions | 1976 |
+| Python test definitions | 1977 |
 | Rust crates | 5 |
 | Rust test definitions | 197 |
 
@@ -330,7 +330,7 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 
 ### `tests/level2_structural/`
 
-41 files, 497 test definitions.
+41 files, 498 test definitions.
 
 | File | Tests |
 |---|---|
@@ -358,7 +358,7 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 | `test_mixture_mstep.py` | 8 |
 | `test_model_card.py` | 9 |
 | `test_mstep_monotone_pseudocount.py` | 5 |
-| `test_params.py` | 15 |
+| `test_params.py` | 16 |
 | `test_per_pair_t_coherence.py` | 8 |
 | `test_protein_gap.py` | 12 |
 | `test_protein_models.py` | 16 |

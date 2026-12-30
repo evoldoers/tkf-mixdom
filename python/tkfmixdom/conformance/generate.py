@@ -1404,16 +1404,45 @@ def _dumps(payload):
 CROSS_BUILD_FLOORS = {
     ("tkf91_stats", "E_S"): 1e-8,
     ("tkf92_stats", "E_S"): 1e-8,
-    # `m_step_indel` takes the same statistics as its inputs, so they carry the
-    # same cross-build variance. Its own outputs, the two rates, stay at the
-    # suite tolerance: those are what this suite exists to pin, and one ulp on
-    # an input moves them by 3.8e-13 relative at worst over all 132 cases.
+    # The two M-step suites take the same statistics as their inputs, so they
+    # carry the same cross-build variance. Their outputs need a floor too, in
+    # `CROSS_BUILD_RELATIVE_FLOORS` below; this comment used to say they did
+    # not, "one ulp on an input moves them by 3.8e-13 relative at worst", and
+    # CI refuted it. One ulp does, but the floor these inputs are granted is
+    # 1e-8 ABSOLUTE, which on a small S is many ulp.
     ("m_step_indel", "B"): 1e-8,
     ("m_step_indel", "D"): 1e-8,
     ("m_step_indel", "S"): 1e-8,
     ("m_step_cond", "B"): 1e-8,
     ("m_step_cond", "D"): 1e-8,
     ("m_step_cond", "S"): 1e-8,
+}
+
+
+# The same loosening, expressed relatively, for fields whose magnitude varies
+# too much across a suite for one absolute number to serve. The two M-step
+# suites return rates from 2.51 to 10000.01, so an absolute floor generous
+# enough for the largest means nothing on the smallest.
+#
+# **An output cannot be more reproducible than its input, and leaving these at
+# the suite tolerance while flooring B, D and S was self-contradictory.** Both
+# suites divide by `S` or `S + T`, which the `slow-*` and `equal-short-time-*`
+# rate cases make tiny, so a drift of `dS` reaches the output multiplied by
+# `rate / S`. That is why the inputs stay inside their 1e-8 floor while the
+# outputs move by up to 1.3e-06 absolute.
+#
+# Measured in CI on 2026-12-30, generating under jax 0.12 and numpy 2.6 against
+# vectors built here under 0.4 and 2.4: 33 fields moved across the two suites,
+# worst **3.6e-08 relative** (`m_step_indel/slow-empty-flat`, del_rate, 1.302e-06
+# on a value of 36.459). The floor is 1e-6, about 28x that, and still four
+# decades tighter than any change to the M-step algebra, which moves a rate by
+# percent. The declared suite tolerances are untouched, so the Rust tests, which
+# compare on one machine, keep reading 1e-12 and 1e-13.
+CROSS_BUILD_RELATIVE_FLOORS = {
+    ("m_step_indel", "ins_rate"): 1e-6,
+    ("m_step_indel", "del_rate"): 1e-6,
+    ("m_step_cond", "ins_rate"): 1e-6,
+    ("m_step_cond", "del_rate"): 1e-6,
 }
 
 
@@ -1433,11 +1462,21 @@ def _check_tol(suite, field):
                CROSS_BUILD_FLOORS.get((suite.get("suite"), field), 0.0))
 
 
-def _numeric_gap(a, b, path, field, tol, problems, label):
+def _check_rel(suite, field):
+    """The relative part of `--check`'s tolerance, zero for most fields."""
+    return CROSS_BUILD_RELATIVE_FLOORS.get((suite.get("suite"), field), 0.0)
+
+
+def _numeric_gap(a, b, path, field, tol, problems, label, rel=0.0):
     """Walk two expected-value trees together, recording the worst gap.
 
     Returns the largest absolute difference seen. Shape and type differences
     are structural, so they go to `problems` rather than being measured.
+
+    `rel` adds a relative term, for fields whose magnitude varies too much
+    across one suite for a single absolute tolerance to mean the same thing at
+    both ends. Zero for every field but the M-step suites' output rates; see
+    `CROSS_BUILD_RELATIVE_FLOORS`.
     """
     if isinstance(a, bool) or isinstance(b, bool):
         if a != b:
@@ -1445,10 +1484,12 @@ def _numeric_gap(a, b, path, field, tol, problems, label):
         return 0.0
     if isinstance(a, (int, float)) and isinstance(b, (int, float)):
         gap = abs(float(a) - float(b))
-        if not gap <= tol:
+        allowed = max(tol, rel * max(abs(float(a)), abs(float(b))))
+        if not gap <= allowed:
             problems.append(
-                f"{label}: {path} differs by {gap:.3e}, past the {tol:.0e} "
-                f"tolerance for {field} (reference {a!r}, on disk {b!r})")
+                f"{label}: {path} differs by {gap:.3e}, past the "
+                f"{allowed:.0e} tolerance for {field} "
+                f"(reference {a!r}, on disk {b!r})")
         return gap
     if isinstance(a, list) and isinstance(b, list):
         if len(a) != len(b):
@@ -1456,7 +1497,7 @@ def _numeric_gap(a, b, path, field, tol, problems, label):
                 f"{label}: {path} has {len(b)} entries, reference has {len(a)}")
             return 0.0
         return max((_numeric_gap(x, y, f"{path}[{i}]", field, tol, problems,
-                                 label)
+                                 label, rel)
                     for i, (x, y) in enumerate(zip(a, b))), default=0.0)
     if isinstance(a, dict) and isinstance(b, dict):
         if a.keys() != b.keys():
@@ -1466,7 +1507,7 @@ def _numeric_gap(a, b, path, field, tol, problems, label):
                 f"only on disk: {sorted(b.keys() - a.keys())})")
             return 0.0
         return max((_numeric_gap(a[k], b[k], f"{path}.{k}", field, tol,
-                                 problems, label)
+                                 problems, label, rel)
                     for k in a), default=0.0)
     if a != b:
         problems.append(f"{label}: {path} is {b!r}, reference has {a!r}")
@@ -1523,7 +1564,8 @@ def _compare_suite(name, on_disk, built):
             for field in ref_in:
                 worst = max(worst, _numeric_gap(
                     ref_in[field], disk_in[field], f"inputs.{field}", field,
-                    _check_tol(built, field), problems, label))
+                    _check_tol(built, field), problems, label,
+                    _check_rel(built, field)))
         ref_exp, disk_exp = ref.get("expected", {}), disk.get("expected", {})
         if ref_exp.keys() != disk_exp.keys():
             problems.append(
@@ -1534,7 +1576,8 @@ def _compare_suite(name, on_disk, built):
         for field in ref_exp:
             worst = max(worst, _numeric_gap(
                 ref_exp[field], disk_exp[field], f"expected.{field}", field,
-                _check_tol(built, field), problems, label))
+                _check_tol(built, field), problems, label,
+                    _check_rel(built, field)))
         # Every other case-level key, compared the same way. Without this the
         # comparison covered `name`, `notes`, `inputs` and `expected` alone, and
         # two further keys exist and are read by the Rust tests: `in_place_gap`

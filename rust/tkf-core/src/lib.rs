@@ -197,7 +197,6 @@ pub fn tkf_beta(ins_rate: f64, del_rate: f64, t: f64) -> f64 {
     ins_rate * t * r / (del_rate * t * r + 1.0)
 }
 
-
 /// `(e^x - 1 - x)/x^2`, continuous at zero where it is 1/2.
 ///
 /// The series seam sits at `|x| < 0.1`, matching the reference's
@@ -631,5 +630,4 @@ mod tests {
             }
         }
     }
-
 }

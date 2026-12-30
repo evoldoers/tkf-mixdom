@@ -122,7 +122,6 @@ fn f(v: &Value, key: &str) -> f64 {
 /// expression it was covering for could be fixed.
 const NEAR_EQUAL_ES_TOL: f64 = 5e-10;
 
-
 /// Is this case close to the equal-rate point without being at it?
 ///
 /// At `kappa == 1` exactly the limit branch is taken and is well conditioned,
@@ -388,8 +387,22 @@ fn the_conditioned_rate_m_step_matches_the_reference() {
         };
 
         let (ins, del) = tkf_train::m_step_indel_conditioned(&stats, &prior);
-        agree(nm, "ins_rate", ins, f(expected, "ins_rate"), tol, &mut worst);
-        agree(nm, "del_rate", del, f(expected, "del_rate"), tol, &mut worst);
+        agree(
+            nm,
+            "ins_rate",
+            ins,
+            f(expected, "ins_rate"),
+            tol,
+            &mut worst,
+        );
+        agree(
+            nm,
+            "del_rate",
+            del,
+            f(expected, "del_rate"),
+            tol,
+            &mut worst,
+        );
 
         // Rates are never negative, whatever the prior does to the numerator.
         assert!(
@@ -529,4 +542,3 @@ fn the_extension_m_step_matches_the_reference() {
         worst.1
     );
 }
-
