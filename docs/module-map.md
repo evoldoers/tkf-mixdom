@@ -12,8 +12,8 @@ meant to match one.
 | | |
 |---|---|
 | Python modules | 142 |
-| Python test files | 149 |
-| Python test definitions | 1977 |
+| Python test files | 151 |
+| Python test definitions | 1985 |
 | Rust crates | 5 |
 | Rust test definitions | 197 |
 
@@ -293,12 +293,13 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 
 ### `tests/level1_smoke/`
 
-30 files, 246 test definitions.
+32 files, 254 test definitions.
 
 | File | Tests |
 |---|---|
 | `test_adam_loss_phase5.py` | 11 |
 | `test_adam_mixdom2_param_transforms.py` | 2 |
+| `test_checkpoint_rates_round_trip.py` | 3 |
 | `test_cli.py` | 25 |
 | `test_compiled_model.py` | 22 |
 | `test_constrained_emit_jax_vs_numpy.py` | 1 |
@@ -321,12 +322,13 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 | `test_padding.py` | 11 |
 | `test_pair_format.py` | 19 |
 | `test_partition_recon_felsenstein_pt_cache.py` | 10 |
+| `test_resume_keeps_estimating_subst.py` | 3 |
 | `test_round_robin_pairs.py` | 4 |
 | `test_t_grad_phase5b.py` | 10 |
 | `test_train_pfam_loads_mixdom2_warm_init.py` | 2 |
-| `test_training_alignment.py` | 22 |
+| `test_training_alignment.py` | 23 |
 | `test_unit_normalized_warning.py` | 4 |
-| `test_wildcard.py` | 8 |
+| `test_wildcard.py` | 9 |
 
 ### `tests/level2_structural/`
 
