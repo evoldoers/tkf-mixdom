@@ -74,7 +74,7 @@ const T_SERIES_COEFFS: [f64; 18] = [
     3.6859949406653103e-29,
 ];
 
-/// `T(x) = 1/x - 1/(e^x - 1)`, by series. For `|x| <= 1` only.
+/// `T(x) = 1/x - 1/(e^x - 1)`, by series. For `|x| <= 2` only.
 ///
 /// The direct form subtracts two poles, each about `1/x`, to reach 1/2, so it
 /// keeps nothing as x falls: at `x = 1e-12` it returns 0.
@@ -88,7 +88,11 @@ pub fn bernoulli_t(x: f64) -> f64 {
     0.5 + x * acc
 }
 
-/// `(T(m) - T(u))/(m - u)`, by series. For `0 <= u <= m <= 1` only.
+/// `(T(m) - T(u))/(m - u)`, by series. For `|u| <= 2` and `|m| <= 2` only.
+///
+/// u may be negative, which is kappa > 1: the terms then alternate in sign and
+/// some cancellation returns, but the series still holds to 1e-16 out to
+/// |u| = 2, measured against 200-digit arithmetic.
 ///
 /// Taking it as written subtracts two values agreeing to about `|m-u|/12`, and
 /// `m - u` is `lambda*t`, which goes to zero on its own. Term by term,
@@ -295,18 +299,33 @@ pub fn score_derivatives(ins_rate: f64, del_rate: f64, t: f64) -> ScoreDerivs {
     let m_mu = del_rate * t;
     let dlog_1mgamma = Deriv {
         dl: beta_dl_regular,
-        // Chosen on u as well as m, not on m alone. The Bernoulli series
-        // converges only for |x| < 2*pi, and 0 <= u <= m holds just when
-        // lambda <= mu; past that u goes negative without bound while m stays
-        // under the seam. Selecting on m alone was wrong by 82% at lambda=5,
-        // mu=0.5, t=1, and the sum is accurate to 6.57e-16 there, so kappa > 1
-        // keeps the sum. No vector covers lambda > mu, in any of the three
-        // statistics suites.
-        dm: if m_mu <= 1.0 && u_raw >= 0.0 {
-            let u_c = u_raw.clamp(0.0, m_mu);
+        // Chosen on |u| and m, and on neither alone. The Bernoulli series
+        // converges for |x| < 2*pi; it is taken on `(m <= 2) & (|u| <= 2)`
+        // and the sum outside. Both halves were learned by being wrong:
+        // selecting on m alone sent kappa > 1 into a series outside its
+        // radius (82% off at lambda=5, mu=0.5, t=1), and adding `u >= 0`
+        // then cut off the small-|u| part of kappa > 1, where the sum is
+        // catastrophic rather than imprecise: it subtracts two O(1/mu) terms,
+        // so its relative error goes as 1/(kappa*m^2), and at lambda=1.5e-3,
+        // mu=1e-3, t=1e-6 it returns -5.74e-14 against a true 6.25e-16, 9284%
+        // wrong and the wrong sign. The sign of u says nothing about which
+        // form to use, only its size.
+        //
+        // Against 200-digit arithmetic the series holds to 1e-16 out to
+        // |u| = 2 and degrades past it (3e-14 at 3, 5e-10 at 4). Widening m
+        // from 1 to 2 also repairs the small-kappa band above the old seam,
+        // where the sum is 4.4e-08 off at m = 2, kappa = 1e-8 and 249% off at
+        // kappa = 1e-16.
+        //
+        // Left standing: the sum loses relative accuracy for 2 < m < 20 at
+        // very small kappa (1.3e-07 at m = 5, kappa = 1e-8), keeping about one
+        // ulp of t in absolute terms, and |u| > 2 with m <= 2 needs
+        // kappa > 1 + 2/m, where it is 3.6e-07 at worst. Neither is reached by
+        // a fitted model.
+        dm: if m_mu <= 2.0 && u_raw.abs() <= 2.0 {
             ins_rate * t * t
                 * (r_u * bernoulli_t(m_mu)
-                    + u_c.exp() * bernoulli_t_divided_difference(u_c, m_mu))
+                    + u_raw.exp() * bernoulli_t_divided_difference(u_raw, m_mu))
                 / one_plus_mtr
         } else {
             (1.0 / del_rate - t * alpha / phi_safe) + dlog_beta.dm

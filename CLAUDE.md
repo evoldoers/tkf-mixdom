@@ -371,24 +371,44 @@ homogeneous polynomial, accumulated by `h_k = m·h_(k-1) + u^k` in 34
 multiply-adds rather than 324. **0 ≤ u ≤ m holds whenever λ ≤ μ**, so the
 series' domain is exactly where it is selected and nothing can overflow.
 
-**The branch is chosen on u as well as m, and choosing it on m alone was a
-defect.** The Bernoulli series converges only for |x| < 2π, and 0 ≤ u ≤ m holds
-exactly when λ ≤ μ; past that u goes negative without bound while m stays under
-the seam, so κ > 1 entered a series outside its radius. With u clipped into
-range the result was not a visible divergence but a plausible wrong number:
-**82% wrong** at λ=5, μ=0.5, t=1, returning 0.0801 against a true 0.4506, and
-`tkf91_stats_from_counts` turned that into ordinary-looking B, D and S. The
-model forbids κ > 1 and **no vector covers it**, λ > μ appearing in none of the
-332 cases of the three statistics suites, but the public entry point accepts it.
-The sum branch is accurate to 6.57e-16 there, so κ > 1 keeps the sum. The
-lambda session found this, by asking what the series does outside its radius
-rather than by testing a value.
+**The branch is chosen on |u| and m, as `(m ≤ 2) & (|u| ≤ 2)`, and each half
+was learned by being wrong.** Selecting on m alone sent κ > 1 into a series
+outside its radius of convergence, since 0 ≤ u ≤ m holds only for λ ≤ μ: with u
+clipped that returned a plausible wrong number rather than a divergence, **82%
+off** at λ=5, μ=0.5, t=1. Adding `u ≥ 0` fixed that and **opened a worse hole**,
+sending the whole small-|u| part of κ > 1 to the sum, which subtracts two
+O(1/μ) terms and so loses as 1/(κm²): at λ=1.5e-3, μ=1e-3, t=1e-6 it returned
+-5.74e-14 against a true 6.25e-16, **9284% wrong and the wrong sign**, where
+the m-alone predicate had been right to 1e-9. **The sign of u says nothing
+about which form to use, only its size.** Against 200-digit arithmetic the
+series holds to 1e-16 out to |u| = 2 and degrades past it, 3e-14 at 3 and
+5e-10 at 4.
 
-Worst over the same 72-setting grid is now **3.45e-16**, 6.57e-16 for κ > 1,
-and the conformance case goes from 8.73e-13 to **1.65e-16**. Above the seam the sum is kept: the
-quantity is exponentially small there (at m = 100, κ = 1e-8 the truth is
-3.68e-48) and both forms sit at the ulp level in absolute terms, so the
-relative figures in that corner are noise and should not be quoted as errors.
+Widening m from 1 to 2 also repairs the small-κ band just above the old seam,
+where the sum is wrong by 4.4e-08 at m = 2, κ = 1e-8 and by **249%** at
+κ = 1e-16. **The claim that m > 1 is safe because the quantity is
+exponentially small there was false**: at m = 2 the truth is 3.18e-9 with
+e^-m = 0.135, so the smallness is the factor κ, not the exponential, and the
+two regions overlap only past m ≈ 20. What holds instead is the absolute
+argument, the sum keeping about one ulp of t, which is the scale the whole
+derivative table shares.
+
+**What is left, recorded rather than claimed covered.** The sum still loses
+relative accuracy for 2 < m < 20 at very small κ (1.3e-07 at m = 5, κ = 1e-8);
+|u| > 2 with m ≤ 2 needs κ > 1 + 2/m, a λ billions of times μ, where the sum is
+3.6e-07 at worst; and six cells of a 1656-cell grid still give a NaN gradient,
+all at rates past 1e40, where `_expm1_ratio2`'s quotient forms `x*x` past
+1.3e154 and overflows. **No vector covers λ > μ at all**, in none of the 332
+cases of the three statistics suites, which is why none of this moved a vector.
+
+Two reviews and the lambda session each found one piece of this; none of the
+three found all of it.
+
+Worst in the series region is **7.8e-16** over the settings above, measured to
+200 digits; the conformance case goes from 8.73e-13 to **1.65e-16**. An earlier
+version of this entry quoted 3.45e-16, measured on a grid a review could not
+reproduce as a worst case; it reads 6.3e-16 to 7.1e-16 on wider grids, which is
+about 3 ulp and does not change the conclusion.
 
 **It also removed a tolerance.** `NEAR_EQUAL_ES_TOL` had been raised to 1e-9
 for the new cases, then narrowed to a named exception; the repair moved the

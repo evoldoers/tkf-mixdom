@@ -322,7 +322,7 @@ _T_SERIES_COEFFS = (
 
 
 def _bernoulli_T(x):
-    """T(x) = 1/x - 1/(e^x - 1), by series. For |x| <= 1 only.
+    """T(x) = 1/x - 1/(e^x - 1), by series. For |x| <= 2 only.
 
     The direct form subtracts two poles, each about 1/x, to reach 1/2, so it
     keeps nothing as x falls: at x = 1e-12 it returns 0. The series has no
@@ -336,7 +336,11 @@ def _bernoulli_T(x):
 
 
 def _bernoulli_T_divided_difference(u, m):
-    """(T(m) - T(u))/(m - u), by series. For 0 <= u <= m <= 1 only.
+    """(T(m) - T(u))/(m - u), by series. For |u| <= 2 and |m| <= 2 only.
+
+    u may be negative, which is kappa > 1: the terms then alternate in sign
+    and some cancellation returns, but the series still holds to 1e-16 out to
+    |u| = 2 against 200-digit arithmetic, degrading to 3e-14 at |u| = 3.
 
     Taking it as written would subtract two values that agree to about
     |m-u|/12, and m - u is lambda*t, which goes to zero on its own. The series
@@ -385,9 +389,17 @@ def _expm1_ratio2(x):
     that did not include the seam point itself. Include x = ±0.1 exactly in
     any grid that re-measures this.
     """
+    # The series argument is held inside the series' own region. `jnp.where`
+    # evaluates both sides, and this degree-11 Horner polynomial overflows
+    # past |x| ~ 1e28, so for |x| larger the discarded side returned a finite
+    # value with a NaN gradient. Reached at (mu-lambda)*t past 6.38e31, where
+    # |x|^10 crosses 1.8e308: `u` is capped above at 300 by its callers but not
+    # below, so kappa > 1 runs there. Clamping changes no selected value, the
+    # series never being chosen outside |x| < 0.1.
+    x_series = jnp.clip(x, -0.5, 0.5)
     series = _RATIO2_COEFFS[-1]
     for c in reversed(_RATIO2_COEFFS[:-1]):
-        series = series * x + c
+        series = series * x_series + c
     safe = jnp.where(jnp.abs(x) < 1e-30, 1.0, x)
     return jnp.where(jnp.abs(x) < 0.1, series, (jnp.expm1(x) - x) / (safe * safe))
 
@@ -974,31 +986,57 @@ def _score_derivatives_general(ins_rate, del_rate, t):
     # series' domain is exactly where it is selected: e^u <= e and no term can
     # overflow. Above the seam the divided difference would subtract, so the
     # sum is kept there, where it is accurate.
-    # **The branch is chosen on u as well as m, and not on m alone.** The
-    # Bernoulli series converges only for |x| < 2*pi, and `0 <= u <= m` holds
-    # just when lambda <= mu. Past that u goes negative without bound while m
-    # stays under the seam, so a condition on m alone would send kappa > 1 into
-    # the series. The model forbids kappa > 1, but `tkf91_stats_from_counts`
-    # accepts it and returns ordinary-looking values, and no vector covers it:
-    # lambda > mu appears in none of the 332 cases of the three statistics
-    # suites. Selecting on m alone was wrong by **82%** at lambda=5, mu=0.5,
-    # t=1 (0.0801 against a true 0.4506) and by 2% at u = -0.1, with the clamp
-    # below turning what would have been a visible 1e13 into a plausible wrong
-    # number. The sum is accurate to 6.57e-16 over those same settings, so
-    # kappa > 1 keeps it. The lambda session found this.
+    # **The branch is chosen on |u| and m, and on neither alone.** The
+    # Bernoulli series converges for |x| < 2*pi and is selected on
+    # `(m <= 2) & (|u| <= 2)`; the sum is kept outside. Both halves of that
+    # condition were learned by being wrong:
     #
-    # The clamps stay for the gradient's sake: `jnp.where` evaluates the series
-    # even where the sum is selected, so u is held in [0, m] and m in [0, 1] to
-    # keep the discarded side's 39 terms in range.
-    m_clamped = jnp.clip(m_mu, 0.0, 1.0)
-    u_clamped = jnp.clip(u_raw, 0.0, m_clamped)
-    gamma_dm_series = ins_rate * t * t * (
-        r_u * _bernoulli_T(m_clamped)
+    # - **m alone sent kappa > 1 into a series outside its radius.** For
+    #   lambda > mu, u goes negative without bound while m stays under the
+    #   seam. With u clipped to [0, m] the answer was not a divergence but a
+    #   plausible wrong number, 82% off at lambda=5, mu=0.5, t=1.
+    # - **`u >= 0` then cut off the whole small-|u| region of kappa > 1**,
+    #   where the sum is catastrophic rather than merely imprecise. The sum
+    #   forms `1/mu - t*alpha/Phi` as a literal subtraction of two O(1/mu)
+    #   terms, so its relative error goes as 1/(kappa*m^2): at lambda=1.5e-3,
+    #   mu=1e-3, t=1e-6 it returns -5.74e-14 against a true 6.25e-16, **9284%
+    #   wrong and the wrong sign**, which the statistics then turn into
+    #   ordinary-looking B, D and S. The sign of u says nothing about which
+    #   form to use; only its size does.
+    #
+    # Measured against 200-digit arithmetic, the series holds to 1e-16 out to
+    # |u| = 2 and degrades past it (3e-14 at |u| = 3, 5e-10 at |u| = 4), so the
+    # bound is 2 on both arguments and the sum takes over where the series
+    # would start to lose. Widening m from 1 to 2 also repairs the small-kappa
+    # band just above the old seam, where the sum is wrong by 4.4e-08 at m = 2,
+    # kappa = 1e-8 and by **249%** at kappa = 1e-16, the series being 6e-16 and
+    # 7.8e-16 there.
+    #
+    # **What is left.** The sum still loses relative accuracy for 2 < m < 20
+    # with very small kappa (1.3e-07 at m = 5, kappa = 1e-8), and its absolute
+    # error stays near one ulp of t, which is the scale the whole derivative
+    # table shares. The region needing |u| > 2 with m <= 2 is
+    # kappa > 1 + 2/m, a lambda billions of times mu, and the sum is 3.6e-07
+    # there at worst. Neither is reached by a fitted model; both are recorded
+    # rather than claimed covered. The quantity is NOT exponentially small
+    # across the whole of m > 2, which an earlier version of this comment
+    # asserted: at m = 2 the truth is 3.18e-9 with e^-m = 0.135, so the
+    # smallness is the factor kappa and not the exponential, and the two
+    # regions overlap only past m ~ 20.
+    #
+    # The clamps hold every argument of the discarded side in range, `jnp.where`
+    # evaluating both: the prefactor and denominator are neutralized too, not
+    # just T and Delta, because the VJP of the division overflowed for m past
+    # 1e94 when only the series' own arguments were bounded.
+    _in_series = (m_mu <= 2.0) & (jnp.abs(u_raw) <= 2.0)
+    m_clamped = jnp.where(_in_series, jnp.clip(m_mu, 0.0, 2.0), 0.0)
+    u_clamped = jnp.where(_in_series, jnp.clip(u_raw, -2.0, 2.0), 0.0)
+    gamma_dm_series = jnp.where(_in_series, ins_rate * t, 0.0) * t * (
+        jnp.where(_in_series, r_u, 1.0) * _bernoulli_T(m_clamped)
         + jnp.exp(u_clamped)
         * _bernoulli_T_divided_difference(u_clamped, m_clamped)
-    ) / one_plus_mtr
-    dlog_1mgamma_dm = jnp.where((m_mu <= 1.0) & (u_raw >= 0.0),
-                                gamma_dm_series,
+    ) / jnp.where(_in_series, one_plus_mtr, 1.0)
+    dlog_1mgamma_dm = jnp.where(_in_series, gamma_dm_series,
                                 mu_pair + dlog_beta_dm)
 
     # log γ = -(1-γ)/γ * d log(1-γ).

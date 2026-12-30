@@ -1092,9 +1092,23 @@ def test_the_gamma_mu_derivative_survives_kappa_above_one():
 
     # u = (mu - lam)*t ranges from -1e-6 to -99 here, spanning the series'
     # radius of convergence at |u| = 2*pi and well past it.
+    # **The first version of this test sampled m = mu*t in [0.4, 1] only, and
+    # so was blind to the defect the fix for it introduced.** Selecting the
+    # series on `u >= 0` sent every kappa > 1 to the sum, which subtracts two
+    # O(1/mu) terms and so loses as 1/(kappa*m^2): at lam=1.5e-3, mu=1e-3,
+    # t=1e-6 that returned -5.74e-14 against a true 6.25e-16, 9284% wrong and
+    # the wrong sign. All eight original settings passed at 6.6e-16 throughout.
+    # The small-m rows below are the ones that matter; a review found them.
     for lam, mu, t in ((5.0, 0.5, 1.0), (1.0, 0.5, 1.0), (10.0, 0.5, 1.0),
                        (2.0, 1.0, 0.5), (0.5, 0.4, 1.0), (100.0, 1.0, 1.0),
-                       (0.5, 0.499999, 1.0), (7.0, 1.0, 1.0)):
+                       (0.5, 0.499999, 1.0), (7.0, 1.0, 1.0),
+                       # small m, where the sum is catastrophic
+                       (1.5e-3, 1e-3, 1e-6), (1.5, 1.0, 1e-9),
+                       (1.000001, 1.0, 1e-9), (2.0, 1.0, 1e-6),
+                       (10.0, 1.0, 1e-6), (1.5, 1.0, 1e-3),
+                       (1e6, 1.0, 1e-9),
+                       # just above the old m seam, small kappa
+                       (1e-8, 1.0, 2.0), (1e-16, 1.0, 2.0)):
         want = truth(lam, mu, t)
         got = mpf(float(score_derivatives(lam, mu, t)['log_1mgamma'][1]))
         rel = float(abs(got - want) / abs(want))
