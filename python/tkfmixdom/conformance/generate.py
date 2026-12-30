@@ -500,14 +500,9 @@ def suite_pair_hmm_viterbi():
     the last emitting state. The End state is not a step of the path, though
     the transition into it is in the score.
 
-    The reference is ``viterbi_2d``, which is a plain Python loop and is not
-    jitted, so it works at real sequence length with no geometric padding.
-    That is why these cases are small.
-
-    (The `dp-kernels` branch makes it a jitted anti-diagonal scan at padded
-    sizes with a host-side traceback, which is why those cases are small rather
-    than why they have to be. Whoever lands that branch rewrites this
-    paragraph; it describes the code in this tree, not that one.)
+    The reference is ``viterbi_2d``, a jitted anti-diagonal scan at
+    geometric-bin padded sizes with a host-side traceback. It was an unjitted
+    Python loop when these cases were chosen, which is why they are small.
     """
     import jax.numpy as jnp
     from tkfmixdom.jax.dp.hmm import viterbi_2d

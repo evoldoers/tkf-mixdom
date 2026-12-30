@@ -51,7 +51,8 @@ def singlet_log_prob(seq, sing_start, sing_trans, sing_end, pis):
     log_pis = np.log(np.maximum(np.asarray(pis, dtype=np.float64), 1e-300))
 
     # Precompute emission log-probs for the sequence: (L, N)
-    log_emit = log_pis[:, seq].T  # (L, N)
+    # A wildcard, one past the alphabet, has probability 1.
+    log_emit = np.pad(log_pis, ((0, 0), (0, 1)))[:, seq].T  # (L, N)
 
     # Forward pass (vectorized over states)
     alpha = log_start + log_emit[0]  # (N,)

@@ -10,6 +10,7 @@ import jax.random as jr
 import numpy as np
 
 from ..core.params import tkf_alpha, tkf_beta, tkf_gamma, tkf_kappa
+from .pair_hmm import backward_structural_log
 
 
 def simulate_stationary_sequence(rng, ins_rate, del_rate, sub_pi,
@@ -162,62 +163,6 @@ def simulate_pair(rng, ins_rate, del_rate, t, sub_matrix, sub_pi, max_len=1000):
     return ancestor, descendant, alignment
 
 
-def _tkf92_backward_structural_log(tau, ancestor, sub_pi):
-    """Log-space backward structural probabilities for TKF92 guided sampling.
-
-    logB[ai, s] = log P(eventually consume rest of ancestor from position ai
-    in state s, reaching E; marginalising over descendant characters).
-
-    Computed in log space (numpy.logaddexp) so the recurrence is stable for
-    arbitrarily long ancestors.  The earlier float64 version underflowed for
-    ancestors longer than ~22 characters at low-rate regimes, silently
-    truncating descendants.
-    """
-    from ..core.params import S, M, I, D, E
-
-    L = len(ancestor)
-    pi_np = np.asarray(sub_pi)
-    tau_np = np.asarray(tau)
-    NEG = -np.inf
-    LOG_ZERO_GUARD = 1e-300
-    log_tau = np.log(np.where(tau_np > 0, tau_np, LOG_ZERO_GUARD))
-    log_pi = np.log(np.where(pi_np > 0, pi_np, LOG_ZERO_GUARD))
-    one_minus_II = 1.0 - tau_np[I, I]
-    log_one_minus_II = (np.log(one_minus_II) if one_minus_II > 0
-                        else NEG)
-
-    logB = np.full((L + 1, 5), NEG)
-    logB[L, E] = 0.0
-    # B[L, I] = tau[I, E] / (1 - tau[I, I]); rest combine via logaddexp.
-    logB[L, I] = log_tau[I, E] - log_one_minus_II
-    logB[L, M] = np.logaddexp(log_tau[M, E], log_tau[M, I] + logB[L, I])
-    logB[L, D] = np.logaddexp(log_tau[D, E], log_tau[D, I] + logB[L, I])
-    logB[L, S] = np.logaddexp(log_tau[S, E], log_tau[S, I] + logB[L, I])
-
-    for ai in range(L - 1, -1, -1):
-        log_px = log_pi[ancestor[ai]]
-        # Solve B(I, ai) first (has self-loop):
-        # B(I, ai) = [tau[I, M]*px*B(M, ai+1) + tau[I, D]*px*B(D, ai+1)] / (1-tau[I, I])
-        log_numer_I = np.logaddexp(
-            log_tau[I, M] + log_px + logB[ai + 1, M],
-            log_tau[I, D] + log_px + logB[ai + 1, D],
-        )
-        logB[ai, I] = log_numer_I - log_one_minus_II
-        for s in [S, M, D]:
-            terms = np.array([
-                log_tau[s, M] + log_px + logB[ai + 1, M],
-                log_tau[s, I] + logB[ai, I],
-                log_tau[s, D] + log_px + logB[ai + 1, D],
-            ])
-            # log-sum-exp over the three branches.
-            m = terms.max()
-            if m == NEG:
-                logB[ai, s] = NEG
-            else:
-                logB[ai, s] = m + np.log(np.sum(np.exp(terms - m)))
-    return logB
-
-
 def simulate_descendant_tkf92(rng, ancestor, ins_rate, del_rate, t, ext, sub_matrix, sub_pi):
     """Simulate descendant sequence given ancestor under TKF92.
 
@@ -253,7 +198,8 @@ def simulate_descendant_tkf92(rng, ancestor, ins_rate, del_rate, t, ext, sub_mat
 
     # Backward structural probabilities in log space (numerically stable for
     # arbitrarily long ancestors).
-    logB = _tkf92_backward_structural_log(tau, ancestor_np, sub_pi)
+    logB = backward_structural_log(tau, np.array([S, M, I, D, E]), ancestor_np,
+                                   sub_pi)
     log_pi_local = np.log(np.where(pi_np > 0, pi_np, 1e-300))
     NEG = -np.inf
 

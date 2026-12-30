@@ -311,6 +311,9 @@ def adam_loss_from_delta(uc, delta, n_dom, n_frag,
             - For MixDom2: above + 'class_W' (C, A), 'class_U' (C, A, A),
               'class_match_counts' (C, A, A), 'class_insert_counts' (C, A),
               'class_delete_counts' (C, A), 'classdist_counts' (D, F, C).
+            - Optional, zero if absent: 'dom_match_wild_counts' (D, A) and
+              'class_match_wild_counts' (C, A), ancestors matched to a
+              wildcard.
         n_dom, n_frag: model dimensions.
         ins_prior, ..., dom_S_gamma: prior hyperparameters.
 
@@ -357,7 +360,8 @@ def adam_loss_from_delta(uc, delta, n_dom, n_frag,
         jnp.asarray(params['dom_pis']),
         jnp.asarray(delta['dom_match_counts']),
         jnp.asarray(delta['dom_insert_counts']),
-        jnp.asarray(delta['dom_delete_counts']))
+        jnp.asarray(delta['dom_delete_counts']),
+        jnp.asarray(delta.get('dom_match_wild_counts', 0.0)))
 
     # ---- per-class additions for MixDom2 ----
     if is_mixdom2:
@@ -370,7 +374,8 @@ def adam_loss_from_delta(uc, delta, n_dom, n_frag,
             jnp.asarray(params['class_pis']),
             jnp.asarray(delta['class_match_counts']),
             jnp.asarray(delta['class_insert_counts']),
-            jnp.asarray(delta['class_delete_counts']))
+            jnp.asarray(delta['class_delete_counts']),
+            jnp.asarray(delta.get('class_match_wild_counts', 0.0)))
         q_classdist = _classdist_q_term(
             jnp.asarray(params['classdist']),
             jnp.asarray(delta['classdist_counts']))

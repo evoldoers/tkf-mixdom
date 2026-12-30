@@ -39,6 +39,7 @@ from ..core.params import (
     tkf91_trans, mixfrag_trans, mixfrag_pair_index,
 )
 from ..dp.hmm import forward_backward_2d
+from ..util.padding import pad_to_bin
 from .tkf92_svi_bw import (
     _bin_bucket_pairs, _stack_bucket, _bdi_stats_batch, m_step_lam_mu,
 )
@@ -495,8 +496,10 @@ def _mixfrag_s_residue_stats(post, x_pad, y_pad, Lx_real, Ly_real, F, A):
 
     post: (Lx_pad+1, Ly_pad+1, 3F+2) posterior state probabilities on the
     1-indexed grid (grid row i <-> x[i-1], column j <-> y[j-1]).
-    Returns (mc (F,A,A), ins (F,A), dele (F,A)):
+    Returns (mc (F,A,A), wild (F,A), ins (F,A), dele (F,A)):
         mc[f,a,b]  = sum_{i,j} post[i,j,M_f] 1[x_i=a] 1[y_j=b]
+        wild[f,a]  = the same with y_j a wildcard: a is a draw from pi_f,
+                     but no substitution is observed
         ins[f,b]   = sum_{i,j} post[i,j,I_f] 1[y_j=b]
         dele[f,a]  = sum_{i,j} post[i,j,D_f] 1[x_i=a]
     Residues with index >= A (wildcards) are routed to a dropped one-hot
@@ -518,10 +521,11 @@ def _mixfrag_s_residue_stats(post, x_pad, y_pad, Lx_real, Ly_real, F, A):
     post_D = post[:, :, D0:D0 + F]
     # (A+1, Ly_pad+1, F): contract the ancestor axis first.
     tmp = jnp.einsum('ia,ijf->ajf', ox, post_M)
-    mc = jnp.einsum('ajf,jb->fab', tmp, oy)[:, :A, :A]
+    pairs = jnp.einsum('ajf,jb->fab', tmp, oy)
+    mc, wild = pairs[:, :A, :A], pairs[:, :A, A]
     ins = jnp.einsum('ijf,jb->fb', post_I, oy)[:, :A]
     dele = jnp.einsum('ijf,ia->fa', post_D, ox)[:, :A]
-    return mc, ins, dele
+    return mc, wild, ins, dele
 
 
 def _mixfrag_s_log_emit_table(state_types, x_pad, y_pad, t, Qs, pis):
@@ -553,7 +557,7 @@ def _estep_pair_mixfrag_s_core(x_pad, y_pad, t, Lx_real, Ly_real,
         log_emit_table=table, real_Lx=Lx_real, real_Ly=Ly_real)
     resolved5, F_f, E_f, L_coef, M_coef = _mixfrag_chi_resolve_core(
         n_chi, lam, mu, t, exts, weights)
-    mc, ins, dele = _mixfrag_s_residue_stats(
+    mc, wild, ins, dele = _mixfrag_s_residue_stats(
         post, x_pad, y_pad, Lx_real, Ly_real, F, A)
     # Holmes-Rubin dwell / transition statistics at THIS pair's t, per
     # fragtype (vmapped over f): W (F,A), U (F,A,A).  Done inside the jitted
@@ -568,6 +572,7 @@ def _estep_pair_mixfrag_s_core(x_pad, y_pad, t, Lx_real, Ly_real,
         'L': L_coef,
         'M': M_coef,
         'mc': mc,
+        'wild': wild,
         'ins': ins,
         'del': dele,
         'W': W,
@@ -667,7 +672,8 @@ def estep_batch_mixfrag_s(xs_pad, ys_pad, ts, Lx_real, Ly_real,
         'S': jnp.maximum(E_S, 0.0),
         'L': out['L'], 'M': out['M'], 'T': T_batch,
         'F_f': out['F_f'], 'E_f': out['E_f'],
-        'mc': out['mc'], 'ins': out['ins'], 'del': out['del'],
+        'mc': out['mc'], 'wild': out['wild'], 'ins': out['ins'],
+        'del': out['del'],
         'W': out['W'], 'U': out['U'],
     }
 
@@ -747,7 +753,7 @@ def _aggregate_chunk_suff_mfs(bd, n_real, W_stack, U_stack):
     mc = np.asarray(bd['mc'][sl])
     ins = np.asarray(bd['ins'][sl])
     dele = np.asarray(bd['del'][sl])
-    anc = mc.sum(axis=-1)                                  # (n, F, A)
+    anc = mc.sum(axis=-1) + np.asarray(bd['wild'][sl])     # (n, F, A)
     return {
         'B': float(jnp.sum(bd['B'][sl])), 'D': float(jnp.sum(bd['D'][sl])),
         'S': float(jnp.sum(bd['S'][sl])), 'L': float(jnp.sum(bd['L'][sl])),
@@ -765,21 +771,6 @@ def _aggregate_chunk_suff_mfs(bd, n_real, W_stack, U_stack):
 # -------------------------------------------------------------------------
 
 
-def _coarse_pad_to_bin(n, stride):
-    """Pad n to the next member of every ``stride``-th geometric bin (always
-    itself a member of the fine bin list, so the FB's own ``_pad_to_bin`` of
-    the padded length is the identity and no second padding happens)."""
-    from ..dp.hmm import _pad_to_bin, _GEOM_BINS
-    n_fine = _pad_to_bin(n)
-    if stride <= 1:
-        return n_fine
-    coarse = [b for i, b in enumerate(_GEOM_BINS) if b >= 4 and i % stride == 0]
-    for b in coarse:
-        if b >= n_fine:
-            return b
-    return n_fine
-
-
 def bucket_pairs_lazy(pairs, bin_stride=1):
     """Group (x, y, t) pairs by (Lx_pad, Ly_pad) bin key WITHOUT padding the
     stored arrays (the full corpus is ~1M pairs; padding up front would
@@ -791,8 +782,8 @@ def bucket_pairs_lazy(pairs, bin_stride=1):
     distinct JIT shapes to compile on the first pass over a large corpus."""
     buckets = {}
     for x, y, t in pairs:
-        key = (_coarse_pad_to_bin(int(x.shape[0]), bin_stride),
-               _coarse_pad_to_bin(int(y.shape[0]), bin_stride))
+        key = (pad_to_bin(int(x.shape[0]), bin_stride),
+               pad_to_bin(int(y.shape[0]), bin_stride))
         buckets.setdefault(key, []).append((x, y, float(t)))
     return buckets
 
@@ -1293,8 +1284,9 @@ def _mixfrag_s_log_emit_columns(states_pad, anc_pad, desc_pad, L_real, t,
 def _mixfrag_s_residue_stats_1d(post, states_pad, anc_pad, desc_pad, L_real,
                                 F, A):
     """Per-fragtype residue statistics from the (L_pad, 3F+2) column
-    posteriors: mc[f,a,b] over M columns, ins[f,b] over I columns, del[f,a]
-    over D columns.  Wildcards (index >= A) go to a dropped one-hot slot."""
+    posteriors: mc[f,a,b] over M columns, wild[f,a] over M columns whose
+    descendant is a wildcard, ins[f,b] over I columns, del[f,a] over D
+    columns.  Other wildcards (index >= A) go to a dropped one-hot slot."""
     _, M0, I0, D0, _ = mixfrag_pair_index(F)
     L_pad = int(states_pad.shape[0])
     dt = post.dtype
@@ -1308,10 +1300,11 @@ def _mixfrag_s_residue_stats_1d(post, states_pad, anc_pad, desc_pad, L_real,
     post_I = post[:, I0:I0 + F] * ((col == TYPE_I) & real)[:, None]
     post_D = post[:, D0:D0 + F] * ((col == TYPE_D) & real)[:, None]
     tmp = jnp.einsum('lf,la->lfa', post_M, oa)
-    mc = jnp.einsum('lfa,lb->fab', tmp, ob)[:, :A, :A]
+    pairs = jnp.einsum('lfa,lb->fab', tmp, ob)
+    mc, wild = pairs[:, :A, :A], pairs[:, :A, A]
     ins = jnp.einsum('lf,lb->fb', post_I, ob)[:, :A]
     dele = jnp.einsum('lf,la->fa', post_D, oa)[:, :A]
-    return mc, ins, dele
+    return mc, wild, ins, dele
 
 
 def _estep_pair_mixfrag_s_path_core(states_pad, anc_pad, desc_pad, L_real, t,
@@ -1331,12 +1324,13 @@ def _estep_pair_mixfrag_s_path_core(states_pad, anc_pad, desc_pad, L_real, t,
         scan_mode=scan_mode)
     resolved5, F_f, E_f, L_coef, M_coef = _mixfrag_chi_resolve_core(
         n_chi, lam, mu, t, exts, weights)
-    mc, ins, dele = _mixfrag_s_residue_stats_1d(
+    mc, wild, ins, dele = _mixfrag_s_residue_stats_1d(
         post, states_pad, anc_pad, desc_pad, L_real, F, A)
     W, U = jax.vmap(holmes_rubin_weighted_stats,
                     in_axes=(0, 0, None, 0))(Qs, pis, t, mc)
     return {'log_p': log_p, 'resolved5': resolved5, 'F_f': F_f, 'E_f': E_f,
-            'L': L_coef, 'M': M_coef, 'mc': mc, 'ins': ins, 'del': dele,
+            'L': L_coef, 'M': M_coef, 'mc': mc, 'wild': wild, 'ins': ins,
+            'del': dele,
             'W': W, 'U': U}
 
 
@@ -1403,7 +1397,8 @@ def estep_batch_mixfrag_s_path(states_pad, anc_pad, desc_pad, L_real, ts,
         'S': jnp.maximum(E_S, 0.0),
         'L': out['L'], 'M': out['M'], 'T': T_batch,
         'F_f': out['F_f'], 'E_f': out['E_f'],
-        'mc': out['mc'], 'ins': out['ins'], 'del': out['del'],
+        'mc': out['mc'], 'wild': out['wild'], 'ins': out['ins'],
+        'del': out['del'],
         'W': out['W'], 'U': out['U'],
     }
 
@@ -1426,7 +1421,7 @@ def bucket_pairs_lazy_path(pairs, bin_stride=1):
     Returns {L_pad: [pair, ...]}."""
     buckets = {}
     for p in pairs:
-        key = _coarse_pad_to_bin(int(np.asarray(p[0]).shape[0]), bin_stride)
+        key = pad_to_bin(int(np.asarray(p[0]).shape[0]), bin_stride)
         buckets.setdefault(key, []).append(p)
     return buckets
 
@@ -1538,12 +1533,13 @@ def _estep_pair_mixfrag_s_ma_core(x_pad, y_pad, t, Lx_real, Ly_real, mi, mj,
         log_emit_table=table, real_Lx=Lx_real, real_Ly=Ly_real)
     resolved5, F_f, E_f, L_coef, M_coef = _mixfrag_chi_resolve_core(
         n_chi, lam, mu, t, exts, weights)
-    mc, ins, dele = _mixfrag_s_residue_stats(
+    mc, wild, ins, dele = _mixfrag_s_residue_stats(
         post, x_pad, y_pad, Lx_real, Ly_real, F, A)
     W, U = jax.vmap(holmes_rubin_weighted_stats,
                     in_axes=(0, 0, None, 0))(Qs, pis, t, mc)
     return {'log_p': log_p, 'resolved5': resolved5, 'F_f': F_f, 'E_f': E_f,
-            'L': L_coef, 'M': M_coef, 'mc': mc, 'ins': ins, 'del': dele,
+            'L': L_coef, 'M': M_coef, 'mc': mc, 'wild': wild, 'ins': ins,
+            'del': dele,
             'W': W, 'U': U}
 
 
@@ -1613,7 +1609,8 @@ def estep_batch_mixfrag_s_match_aligned(xs_pad, ys_pad, ts, Lx_real, Ly_real,
         'S': jnp.maximum(E_S, 0.0),
         'L': out['L'], 'M': out['M'], 'T': T_batch,
         'F_f': out['F_f'], 'E_f': out['E_f'],
-        'mc': out['mc'], 'ins': out['ins'], 'del': out['del'],
+        'mc': out['mc'], 'wild': out['wild'], 'ins': out['ins'],
+        'del': out['del'],
         'W': out['W'], 'U': out['U'],
     }
 
@@ -1635,8 +1632,8 @@ def bucket_pairs_lazy_match_aligned(pairs, bin_stride=1):
     """Group (x, y, t, mi, mj) pairs by (Lx_pad, Ly_pad)."""
     buckets = {}
     for p in pairs:
-        key = (_coarse_pad_to_bin(int(p[0].shape[0]), bin_stride),
-               _coarse_pad_to_bin(int(p[1].shape[0]), bin_stride))
+        key = (pad_to_bin(int(p[0].shape[0]), bin_stride),
+               pad_to_bin(int(p[1].shape[0]), bin_stride))
         buckets.setdefault(key, []).append(p)
     return buckets
 

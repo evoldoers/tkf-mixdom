@@ -59,10 +59,13 @@ def _expected_loglik_tau(tau, n_trans, match_weight_matrix, Q, pi,
 
 
 def _match_pairs_to_matrix(match_pairs, alphabet_size):
-    """Convert list of (a, b, weight) triples to (A, A) weight matrix."""
+    """Convert list of (a, b, weight) triples to (A, A) weight matrix.
+
+    A pair with a wildcard, an index past the alphabet, is left out."""
     W = np.zeros((alphabet_size, alphabet_size))
     for a, b, w in match_pairs:
-        W[a, b] += w
+        if a < alphabet_size and b < alphabet_size:
+            W[a, b] += w
     return W
 
 

@@ -24,10 +24,10 @@ from functools import partial
 from ..core.params import S, M, I, D, E
 from ..core.ctmc import transition_matrix
 from ..dp.hmm import (
-    forward_backward_2d, pair_hmm_emissions, safe_log,
-    _forward_2d_core, _backward_2d_core, _find_e_idx,
-    _pad_to_bin, _pad_seq, NEG_INF,
+    forward_backward_2d, pair_hmm_emissions, safe_log, NEG_INF,
 )
+from ..dp.wfst import sequence_posteriors, stack_wfst
+from ..util.padding import batch_pairs, pad_pair
 
 
 # ============================================================
@@ -85,6 +85,55 @@ def build_per_domain_sub_matrices(params, t, n_dom):
 # Pairwise posterior computation
 # ============================================================
 
+# The posteriors of a pair take three stages: Forward-Backward at an initial tau,
+# Newton-Raphson on the expected log-likelihood E[LL(tau)] of the counts that
+# gives, and Forward-Backward at the tau it finds. Each stage is jitted by
+# itself. Newton sees only counts, whose shape does not depend on the sequence
+# lengths, so it is not compiled again for every padded shape.
+
+def _newton_tau(expected_ll):
+    """Jitted Newton-Raphson for the tau that maximises ``expected_ll``.
+
+    ``expected_ll(log_tau, *args)`` is a scalar. Returns
+    ``maximize(tau_init, n_newton, *args)``. It always runs n_newton steps and
+    has no Python branches, so it can be vmapped.
+    """
+    grad = jax.grad(expected_ll)
+    hess = jax.grad(grad)
+
+    @jax.jit
+    def maximize(tau_init, n_newton, *args):
+        def step(_, log_tau):
+            g = grad(log_tau, *args)
+            h = hess(log_tau, *args)
+            safe_neg_h = jnp.where(jnp.abs(h) > 1e-10, -h, 1.0)
+            return log_tau + jnp.clip(g / safe_neg_h, -1.0, 1.0)
+
+        log_tau = jax.lax.fori_loop(0, n_newton, step, jnp.log(tau_init))
+        return jnp.exp(jnp.clip(log_tau, jnp.log(1e-4), jnp.log(10.0)))
+
+    return maximize
+
+
+def _posteriors_at_best_tau(fb, newton, tau_init, n_newton, *newton_args):
+    """The three stages. ``fb(tau)`` returns (log_prob, match_posteriors,
+    counts), with ``counts`` the leading arguments of the expected
+    log-likelihood after log_tau."""
+    tau = jnp.asarray(tau_init, jnp.float64)
+    _, _, counts = fb(tau)
+    tau = newton(tau, n_newton, *counts, *newton_args)
+    log_prob, match_posteriors, _ = fb(tau)
+    return match_posteriors, tau, log_prob
+
+
+def _match_counts(posteriors, state_types, x, y, A):
+    """(Lx, Ly) match posteriors and the (A, A) match-emission counts."""
+    match = jnp.sum(posteriors[1:, 1:, :] * (state_types == M), axis=-1)
+    x_onehot = jax.nn.one_hot(x, A, dtype=jnp.float64)
+    y_onehot = jax.nn.one_hot(y, A, dtype=jnp.float64)
+    return match, jnp.einsum('ij,ia,jb->ab', match, x_onehot, y_onehot)
+
+
 # Module-level JIT-cached E[LL(tau)] for TKF92 + LG: defining at module
 # scope (rather than as an inner closure) lets the JIT cache survive
 # across pairs. All pair-specific tensors are explicit arguments.
@@ -102,9 +151,7 @@ def _tkf92_expected_ll(log_tau, n_trans_fixed, match_W_fixed,
     return trans_term + emit_term
 
 
-_tkf92_tau_grad = jax.jit(jax.grad(_tkf92_expected_ll, argnums=0))
-_tkf92_tau_hess = jax.jit(jax.grad(jax.grad(_tkf92_expected_ll, argnums=0),
-                                    argnums=0))
+_tkf92_newton = _newton_tau(_tkf92_expected_ll)
 
 
 # Module-level mixture E[LL(tau)] for K-component TKF92.
@@ -171,9 +218,7 @@ def _mixdom_expected_ll(
     return trans_term + emit_match + emit_insert + emit_delete
 
 
-_mixdom_tau_grad = jax.jit(jax.grad(_mixdom_expected_ll, argnums=0))
-_mixdom_tau_hess = jax.jit(jax.grad(jax.grad(_mixdom_expected_ll, argnums=0),
-                                     argnums=0))
+_mixdom_newton = _newton_tau(_mixdom_expected_ll)
 
 
 def pairwise_posteriors_tkf92(x_seq, y_seq, ins_rate, del_rate, ext,
@@ -199,14 +244,16 @@ def pairwise_posteriors_tkf92(x_seq, y_seq, ins_rate, del_rate, ext,
         tau_opt: optimized evolutionary time
         log_prob: log-probability at optimal tau
     """
-    x_j = jnp.asarray(x_seq)
-    y_j = jnp.asarray(y_seq)
-    mp, tau, lp = _pairwise_posteriors_tkf92_jax(
-        x_j, y_j,
-        jnp.int32(x_j.shape[0]), jnp.int32(y_j.shape[0]),
-        ins_rate, del_rate, ext, jnp.asarray(Q), jnp.asarray(pi),
-        n_newton=n_newton, tau_init=tau_init)
-    return np.asarray(mp), float(tau), float(lp)
+    return _posteriors_of_pair(
+        _pairwise_posteriors_tkf92_jax, x_seq, y_seq,
+        ins_rate, del_rate, ext, Q, pi, n_newton, tau_init)
+
+
+def _posteriors_of_pair(core, x_seq, y_seq, *args):
+    """Run a pairwise-posterior core on one pair, padded to its bin."""
+    match, tau, log_prob = core(*pad_pair(x_seq, y_seq), *args)
+    return (np.asarray(match)[:len(x_seq), :len(y_seq)], float(tau),
+            float(log_prob))
 
 
 def _pairwise_posteriors_tkf92_jax(x, y, real_Lx, real_Ly,
@@ -215,53 +262,13 @@ def _pairwise_posteriors_tkf92_jax(x, y, real_Lx, real_Ly,
     """vmap-safe core of pairwise_posteriors_tkf92. x, y are jnp arrays
     of shape (Lx_pad,), (Ly_pad,); real_Lx, real_Ly are traced scalars
     giving the unpadded lengths."""
-    from ..models.left_regular import make_tkf92_pair_hmm
+    def fb(tau):
+        log_prob, match, n_trans, match_W = _tkf92_fb_at_tau_one(
+            x, y, real_Lx, real_Ly, tau, ins_rate, del_rate, ext, Q, pi)
+        return log_prob, match, (n_trans, match_W)
 
-    A = Q.shape[0]
-    Lx, Ly = x.shape[0], y.shape[0]
-
-    # Step 1: FB at tau_init
-    log_trans0, st0, sub0, pi0 = make_tkf92_pair_hmm(
-        ins_rate, del_rate, tau_init, ext, Q, pi)
-    _, posteriors0, n_trans0 = forward_backward_2d(
-        log_trans0, st0, x, y, sub0, pi0,
-        real_Lx=real_Lx, real_Ly=real_Ly)
-
-    # Step 2: Reduce to sufficient statistics (pure JAX).
-    n_trans_fixed = jax.lax.stop_gradient(n_trans0)
-    post_fixed = jax.lax.stop_gradient(posteriors0)
-    st_j = jnp.asarray(st0)
-    is_M_j = (st_j == M).astype(jnp.float64)
-    X_oh = jax.nn.one_hot(x, A, dtype=jnp.float64)
-    Y_oh = jax.nn.one_hot(y, A, dtype=jnp.float64)
-    post_MM = post_fixed[1:Lx + 1, 1:Ly + 1, :]
-    match_post = jnp.einsum('ijs,s->ij', post_MM, is_M_j)
-    match_W_fixed = jnp.einsum('ij,ia,jb->ab', match_post, X_oh, Y_oh)
-
-    # Step 3: NR via module-level JIT-cached grad/hess (no Python branches).
-    log_tau = jnp.log(jnp.float64(tau_init))
-    for _ in range(n_newton):
-        g = _tkf92_tau_grad(log_tau, n_trans_fixed, match_W_fixed,
-                            ins_rate, del_rate, ext, Q, pi)
-        h = _tkf92_tau_hess(log_tau, n_trans_fixed, match_W_fixed,
-                            ins_rate, del_rate, ext, Q, pi)
-        safe_neg_h = jnp.where(jnp.abs(h) > 1e-10, -h, 1.0)
-        step = jnp.clip(g / safe_neg_h, -1.0, 1.0)
-        log_tau = log_tau + step
-    tau_opt = jnp.exp(jnp.clip(log_tau, jnp.log(1e-4), jnp.log(10.0)))
-
-    # Step 4: FB at optimal tau.
-    log_trans, state_types, sub_matrix, pi_out = make_tkf92_pair_hmm(
-        ins_rate, del_rate, tau_opt, ext, Q, pi)
-    log_prob, posteriors, _ = forward_backward_2d(
-        log_trans, state_types, x, y, sub_matrix, pi_out,
-        real_Lx=real_Lx, real_Ly=real_Ly)
-
-    is_match = (state_types == M)
-    match_posteriors = jnp.sum(
-        posteriors[1:Lx + 1, 1:Ly + 1, :] * is_match[None, None, :],
-        axis=-1)
-    return match_posteriors, tau_opt, log_prob
+    return _posteriors_at_best_tau(fb, _tkf92_newton, tau_init, n_newton,
+                                   ins_rate, del_rate, ext, Q, pi)
 
 
 # ============================================================
@@ -293,63 +300,32 @@ def _mixfrag_expected_ll(log_tau, n_trans_fixed, match_W_fixed,
     return trans_term + emit_term
 
 
-_mixfrag_tau_grad = jax.jit(jax.grad(_mixfrag_expected_ll, argnums=0))
-_mixfrag_tau_hess = jax.jit(jax.grad(jax.grad(_mixfrag_expected_ll, argnums=0),
-                                     argnums=0))
+_mixfrag_newton = _newton_tau(_mixfrag_expected_ll)
+
+
+@jax.jit
+def _mixfrag_fb_at_tau(x, y, real_Lx, real_Ly, tau,
+                       ins_rate, del_rate, exts, weights, Q, pi):
+    """As ``_tkf92_fb_at_tau_one``. The transition counts are (3F+2, 3F+2)."""
+    from ..models.left_regular import make_mixfrag_pair_hmm
+    log_trans, st, sub_matrix, pi_out = make_mixfrag_pair_hmm(
+        ins_rate, del_rate, tau, exts, weights, Q, pi)
+    log_prob, posteriors, n_trans = forward_backward_2d(
+        log_trans, st, x, y, sub_matrix, pi_out,
+        real_Lx=real_Lx, real_Ly=real_Ly)
+    match, match_W = _match_counts(posteriors, st, x, y, Q.shape[0])
+    return log_prob, match, (n_trans, match_W)
 
 
 def _pairwise_posteriors_mixfrag_jax(x, y, real_Lx, real_Ly,
                                      ins_rate, del_rate, exts, weights, Q, pi,
                                      n_newton=5, tau_init=1.0):
     """vmap-safe core of pairwise_posteriors_mixfrag (cf.
-    _pairwise_posteriors_tkf92_jax). Per-pair tau is estimated by NR on
-    E[LL(tau)] reduced from a single FB, then FB is re-run at tau_opt."""
-    from ..models.left_regular import make_mixfrag_pair_hmm
-
-    A = Q.shape[0]
-    Lx, Ly = x.shape[0], y.shape[0]
-
-    # Step 1: FB at tau_init.
-    log_trans0, st0, sub0, pi0 = make_mixfrag_pair_hmm(
-        ins_rate, del_rate, tau_init, exts, weights, Q, pi)
-    _, posteriors0, n_trans0 = forward_backward_2d(
-        log_trans0, st0, x, y, sub0, pi0, real_Lx=real_Lx, real_Ly=real_Ly)
-
-    # Step 2: reduce to sufficient statistics (pure JAX).
-    n_trans_fixed = jax.lax.stop_gradient(n_trans0)
-    post_fixed = jax.lax.stop_gradient(posteriors0)
-    st_j = jnp.asarray(st0)
-    is_M_j = (st_j == M).astype(jnp.float64)
-    X_oh = jax.nn.one_hot(x, A, dtype=jnp.float64)
-    Y_oh = jax.nn.one_hot(y, A, dtype=jnp.float64)
-    post_MM = post_fixed[1:Lx + 1, 1:Ly + 1, :]
-    match_post = jnp.einsum('ijs,s->ij', post_MM, is_M_j)
-    match_W_fixed = jnp.einsum('ij,ia,jb->ab', match_post, X_oh, Y_oh)
-
-    # Step 3: NR on per-pair tau via module-level JIT-cached grad/hess.
-    log_tau = jnp.log(jnp.float64(tau_init))
-    for _ in range(n_newton):
-        g = _mixfrag_tau_grad(log_tau, n_trans_fixed, match_W_fixed,
-                              ins_rate, del_rate, exts, weights, Q, pi)
-        h = _mixfrag_tau_hess(log_tau, n_trans_fixed, match_W_fixed,
-                              ins_rate, del_rate, exts, weights, Q, pi)
-        safe_neg_h = jnp.where(jnp.abs(h) > 1e-10, -h, 1.0)
-        step = jnp.clip(g / safe_neg_h, -1.0, 1.0)
-        log_tau = log_tau + step
-    tau_opt = jnp.exp(jnp.clip(log_tau, jnp.log(1e-4), jnp.log(10.0)))
-
-    # Step 4: FB at optimal tau.
-    log_trans, state_types, sub_matrix, pi_out = make_mixfrag_pair_hmm(
-        ins_rate, del_rate, tau_opt, exts, weights, Q, pi)
-    log_prob, posteriors, _ = forward_backward_2d(
-        log_trans, state_types, x, y, sub_matrix, pi_out,
-        real_Lx=real_Lx, real_Ly=real_Ly)
-
-    is_match = (state_types == M)
-    match_posteriors = jnp.sum(
-        posteriors[1:Lx + 1, 1:Ly + 1, :] * is_match[None, None, :],
-        axis=-1)
-    return match_posteriors, tau_opt, log_prob
+    _pairwise_posteriors_tkf92_jax)."""
+    model = (ins_rate, del_rate, exts, weights, Q, pi)
+    return _posteriors_at_best_tau(
+        lambda tau: _mixfrag_fb_at_tau(x, y, real_Lx, real_Ly, tau, *model),
+        _mixfrag_newton, tau_init, n_newton, *model)
 
 
 def pairwise_posteriors_mixfrag(x_seq, y_seq, ins_rate, del_rate, exts, weights,
@@ -357,14 +333,11 @@ def pairwise_posteriors_mixfrag(x_seq, y_seq, ins_rate, del_rate, exts, weights,
     """MixFrag pairwise residue alignment posteriors (cf.
     pairwise_posteriors_tkf92). ``exts`` (F,) and ``weights`` (F,) are the
     fitted fragtype extension/weight vectors; at F=1 this reduces to TKF92."""
-    x_j = jnp.asarray(x_seq)
-    y_j = jnp.asarray(y_seq)
-    mp, tau, lp = _pairwise_posteriors_mixfrag_jax(
-        x_j, y_j, jnp.int32(x_j.shape[0]), jnp.int32(y_j.shape[0]),
-        jnp.float64(ins_rate), jnp.float64(del_rate),
-        jnp.asarray(exts), jnp.asarray(weights),
-        jnp.asarray(Q), jnp.asarray(pi), n_newton=n_newton, tau_init=tau_init)
-    return np.asarray(mp), float(tau), float(lp)
+    return _posteriors_of_pair(
+        _pairwise_posteriors_mixfrag_jax, x_seq, y_seq,
+        ins_rate, del_rate, jnp.asarray(exts), jnp.asarray(weights), Q, pi,
+        n_newton, tau_init)
+
 
 
 def pairwise_posteriors_tkf92_batched(xs, ys, real_Lxs, real_Lys,
@@ -375,12 +348,13 @@ def pairwise_posteriors_tkf92_batched(xs, ys, real_Lxs, real_Lys,
     Returns (match_post (B, Lx_pad, Ly_pad), tau (B,), lp (B,))."""
     Q_j = jnp.asarray(Q)
     pi_j = jnp.asarray(pi)
+    # One initial tau per pair, so that both Forward-Backward calls have a
+    # batched tau and share a compiled kernel.
     return jax.vmap(
-        lambda x, y, lx, ly: _pairwise_posteriors_tkf92_jax(
+        lambda x, y, lx, ly, tau0: _pairwise_posteriors_tkf92_jax(
             x, y, lx, ly, ins_rate, del_rate, ext, Q_j, pi_j,
-            n_newton=n_newton, tau_init=tau_init),
-        in_axes=(0, 0, 0, 0),
-    )(xs, ys, real_Lxs, real_Lys)
+            n_newton=n_newton, tau_init=tau0),
+    )(xs, ys, real_Lxs, real_Lys, jnp.full(len(xs), tau_init, jnp.float64))
 
 
 # ---------------------------------------------------------------------------
@@ -408,8 +382,8 @@ def pairwise_posteriors_tkf92_batched(xs, ys, real_Lxs, real_Lys,
 #
 #   5. Per-pair τ̂_i (one τ per pair) — NOT shared across the family.
 #
-#   6. Padding: callers must pre-pad sequences to bins via _pad_to_bin /
-#      _pad_seq before invoking this function (pad-to-bin discipline from
+#   6. Padding: callers must pre-pad sequences to bins with
+#      util.padding.pad_pair before invoking this function (pad-to-bin discipline from
 #      pairwise_posteriors_mixdom is enforced at the caller level).
 # ---------------------------------------------------------------------------
 @jax.jit
@@ -426,22 +400,12 @@ def _tkf92_fb_at_tau_one(x, y, real_Lx, real_Ly, tau,
     """
     from ..models.left_regular import make_tkf92_pair_hmm
     A = Q.shape[0]
-    Lx, Ly = x.shape[0], y.shape[0]
     log_trans, st, sub_mat, pi_out = make_tkf92_pair_hmm(
         ins_rate, del_rate, tau, ext, Q, pi)
     log_p, posteriors, n_trans = forward_backward_2d(
         log_trans, st, x, y, sub_mat, pi_out,
         real_Lx=real_Lx, real_Ly=real_Ly)
-    is_M = (jnp.asarray(st) == M).astype(jnp.float64)
-    X_oh = jax.nn.one_hot(x, A, dtype=jnp.float64)
-    Y_oh = jax.nn.one_hot(y, A, dtype=jnp.float64)
-    post_MM = posteriors[1:Lx + 1, 1:Ly + 1, :]
-    match_post = jnp.einsum('ijs,s->ij', post_MM, is_M)
-    match_W = jnp.einsum('ij,ia,jb->ab', match_post, X_oh, Y_oh)
-    is_match = (st == M)
-    mp = jnp.sum(
-        posteriors[1:Lx + 1, 1:Ly + 1, :] * is_match[None, None, :],
-        axis=-1)
+    mp, match_W = _match_counts(posteriors, st, x, y, A)
     return log_p, mp, n_trans, match_W
 
 
@@ -492,7 +456,7 @@ def pairwise_posteriors_tkf92_mixture_family(
     Args:
       pairs_x, pairs_y: (n_pairs, Lx_pad), (n_pairs, Ly_pad) padded
         sequence arrays. CALLER must pad to geometric bins for JIT cache
-        reuse (see `tkfmixdom.jax.dp.hmm._pad_to_bin`).
+        reuse (see `tkfmixdom.jax.util.padding`).
       real_Lxs, real_Lys: (n_pairs,) int32 unpadded lengths.
       anchor_*: single-TKF92 anchor params for the initial τ̂_i fit (the
         ONLY consensus use; every downstream computation is per-component).
@@ -894,50 +858,24 @@ def pairwise_posteriors_distilled(x_seq, y_seq, maraschino_params, n_classes,
 
     log_pi_mix = safe_log(pi_mix)
 
-    # Build emission table: (Lx+1, Ly+1, 5)
-    Lx_pad = _pad_to_bin(Lx)
-    Ly_pad = _pad_to_bin(Ly)
-    x_pad = _pad_seq(x_seq, Lx_pad)
-    y_pad = _pad_seq(y_seq, Ly_pad)
-
-    x_padded = jnp.concatenate([jnp.array([0]), x_pad])  # (Lx_pad+1,)
-    y_padded = jnp.concatenate([jnp.array([0]), y_pad])  # (Ly_pad+1,)
-
-    match_emit = log_e_M[x_padded[:, None], y_padded[None, :]]  # (Lx_pad+1, Ly_pad+1)
-    ins_emit = log_pi_mix[y_padded]    # (Ly_pad+1,)
-    del_emit = log_pi_mix[x_padded]    # (Lx_pad+1,)
-
-    is_M = (state_types == M)
-    is_I = (state_types == I)
-    is_D = (state_types == D)
-    is_emit = is_M | is_I | is_D
-
-    emit = (is_M[None, None, :] * match_emit[:, :, None] +
-            is_I[None, None, :] * ins_emit[None, :, None] +
-            is_D[None, None, :] * del_emit[:, None, None])
-    emit = jnp.where(is_emit[None, None, :], emit, 0.0)
-
-    # Mask padded positions
-    from ..dp.hmm import _emit_mask
-    mask = _emit_mask(Lx, Ly, Lx_pad, Ly_pad, 5)
-    emit = jnp.where(mask, emit, NEG_INF)
+    # Emission table: (Lx+1, Ly+1, 5). Row and column 0 are boundary cells.
+    x_padded = np.concatenate([[0], np.asarray(x_seq)])
+    y_padded = np.concatenate([[0], np.asarray(y_seq)])
+    is_M = np.asarray(state_types) == M
+    emit = np.zeros((Lx + 1, Ly + 1, 5))
+    # Index AA is the wildcard, which has probability 1 as in dp.hmm.
+    log_e_M = np.pad(np.asarray(log_e_M), (0, 1))
+    log_pi_mix = np.pad(np.asarray(log_pi_mix), (0, 1))
+    emit[:, :, M] = log_e_M[x_padded[:, None], y_padded[None, :]]
+    emit[:, :, I] = log_pi_mix[y_padded][None, :]
+    emit[:, :, D] = log_pi_mix[x_padded][:, None]
 
     # Step 4: Forward-Backward
-    _, F_pad = _forward_2d_core(log_trans, state_types, emit, Lx_pad, Ly_pad)
-    B = _backward_2d_core(log_trans, state_types, emit, Lx, Ly)
+    log_prob, posteriors, _ = forward_backward_2d(
+        log_trans, state_types, x_seq, y_seq, None, None, log_emit_table=emit)
+    match_posteriors = np.asarray(posteriors)[1:Lx+1, 1:Ly+1][:, :, is_M].sum(-1)
 
-    e_idx = _find_e_idx(state_types)
-    log_prob = jax.nn.logsumexp(F_pad[Lx, Ly, :] + log_trans[:, e_idx])
-    F = F_pad[:Lx + 1, :Ly + 1, :]
-
-    posteriors = jnp.exp(F + B - log_prob)
-
-    # Sum over M-type states
-    match_posteriors = jnp.sum(
-        posteriors[1:Lx+1, 1:Ly+1, :] * is_M[None, None, :],
-        axis=-1)
-
-    return np.asarray(match_posteriors), float(tau_opt), float(log_prob)
+    return match_posteriors, float(tau_opt), float(log_prob)
 
 
 def pairwise_posteriors_wfst(x_seq, y_seq, maraschino_params, n_classes,
@@ -967,10 +905,9 @@ def pairwise_posteriors_wfst(x_seq, y_seq, maraschino_params, n_classes,
         log_prob: log-probability at optimal tau
     """
     from ..distill.maraschino import (
-        distill_mixdom, precompute_mixdom, normalize_freqs_hmm, AA,
+        distill_mixdom, precompute_mixdom, normalize_freqs_hmm,
     )
     from .guide_tree import estimate_pairwise_distance
-    from scipy.special import logsumexp as sp_logsumexp
 
     x_seq = jnp.asarray(x_seq)
     y_seq = jnp.asarray(y_seq)
@@ -996,183 +933,13 @@ def pairwise_posteriors_wfst(x_seq, y_seq, maraschino_params, n_classes,
     dist = distill_mixdom(maraschino_params, tau_opt, n_classes, precomp)
     hmm = normalize_freqs_hmm(dist)
 
-    # Step 3: custom Forward-Backward with compact WFST representation
-    # Forward table: F[i, j] is a (3, AA, AA) array in log space
-    # where F[i,j,s,a,b] = log P(x_1..x_i, y_1..y_j, last_state=(s,a,b))
-    # s: 0=M, 1=I, 2=D
-
-    # Extract log transition tensors
-    NI = float(NEG_INF)
-    lpmm = np.asarray(safe_log(jnp.asarray(hmm['p_mm'])))  # (AA,AA,AA,AA)
-    lpmi = np.asarray(safe_log(jnp.asarray(hmm['p_mi'])))  # (AA,AA,AA)
-    lpmd = np.asarray(safe_log(jnp.asarray(hmm['p_md'])))  # (AA,AA,AA)
-    lpme = np.asarray(safe_log(jnp.asarray(hmm['p_me'])))  # (AA,AA)
-
-    lpim = np.asarray(safe_log(jnp.asarray(hmm['p_im'])))  # (AA,AA,AA,AA)
-    lpii = np.asarray(safe_log(jnp.asarray(hmm['p_ii'])))  # (AA,AA,AA)
-    lpid = np.asarray(safe_log(jnp.asarray(hmm['p_id'])))  # (AA,AA,AA)
-    lpie = np.asarray(safe_log(jnp.asarray(hmm['p_ie'])))  # (AA,AA)
-
-    lpdm = np.asarray(safe_log(jnp.asarray(hmm['p_dm'])))  # (AA,AA,AA,AA)
-    lpdi = np.asarray(safe_log(jnp.asarray(hmm['p_di'])))  # (AA,AA,AA)
-    lpdd = np.asarray(safe_log(jnp.asarray(hmm['p_dd'])))  # (AA,AA,AA)
-    lpde = np.asarray(safe_log(jnp.asarray(hmm['p_de'])))  # (AA,AA)
-
-    lpsm = np.asarray(safe_log(jnp.asarray(hmm['p_sm'])))  # (AA,AA)
-    lpsi = np.asarray(safe_log(jnp.asarray(hmm['p_si'])))  # (AA,AA)
-    lpsd = np.asarray(safe_log(jnp.asarray(hmm['p_sd'])))  # (AA,AA)
-    lpse = float(safe_log(jnp.asarray(np.float64(hmm['p_se']))))
-
-    x_np = np.asarray(x_seq)
-    y_np = np.asarray(y_seq)
-
-    # Forward table: (Lx+1, Ly+1, 3, AA, AA)
-    F = np.full((Lx + 1, Ly + 1, 3, AA, AA), NI)
-
-    # Forward pass
-    # Row 0: only I-type transitions (no x consumed)
-    for j in range(1, Ly + 1):
-        bj = y_np[j - 1]
-        if j == 1:
-            # S -> I(a_pass, bj)
-            F[0, 1, 1, :, bj] = np.maximum(F[0, 1, 1, :, bj], lpsi[:, bj])
-        if j >= 2:
-            # I(a, b_prev) -> I(a, bj)
-            for a in range(AA):
-                vals = F[0, j - 1, 1, a, :] + lpii[a, :, bj]
-                F[0, j, 1, a, bj] = sp_logsumexp(vals)
-
-    # Rows 1..Lx
-    for i in range(1, Lx + 1):
-        ai = x_np[i - 1]
-
-        # Column 0: only D-type transitions
-        if i == 1:
-            F[1, 0, 2, ai, :] = np.maximum(F[1, 0, 2, ai, :], lpsd[ai, :])
-        if i >= 2:
-            for b in range(AA):
-                vals = F[i - 1, 0, 2, :, b] + lpdd[:, b, ai]
-                F[i, 0, 2, ai, b] = sp_logsumexp(vals)
-
-        for j in range(1, Ly + 1):
-            bj = y_np[j - 1]
-
-            # --- M-update: predecessor at (i-1, j-1) ---
-            m_vals = []
-            if i == 1 and j == 1:
-                m_vals.append(lpsm[ai, bj])
-            # From M, I, D sources at (i-1, j-1)
-            src = F[i - 1, j - 1]  # (3, AA, AA)
-            v_m = src[0, :, :] + lpmm[:, :, ai, bj]  # (AA, AA)
-            m_vals.append(sp_logsumexp(v_m))
-            v_i = src[1, :, :] + lpim[:, :, ai, bj]
-            m_vals.append(sp_logsumexp(v_i))
-            v_d = src[2, :, :] + lpdm[:, :, ai, bj]
-            m_vals.append(sp_logsumexp(v_d))
-            F[i, j, 0, ai, bj] = sp_logsumexp(np.array(m_vals))
-
-            # --- I-update: predecessor at (i, j-1) ---
-            src_ij1 = F[i, j - 1]  # (3, AA, AA)
-            # Vectorized over a: for each a, sum over b
-            # M(a,b) -> I(a, bj): lpmi[a, b, bj]
-            contrib_m = sp_logsumexp(src_ij1[0, :, :] + lpmi[:, :, bj], axis=1)  # (AA,)
-            contrib_i = sp_logsumexp(src_ij1[1, :, :] + lpii[:, :, bj], axis=1)  # (AA,)
-            contrib_d = sp_logsumexp(src_ij1[2, :, :] + lpdi[:, :, bj], axis=1)  # (AA,)
-            # Stack and logsumexp over sources for each a
-            stacked = np.stack([contrib_m, contrib_i, contrib_d], axis=0)  # (3, AA)
-            F[i, j, 1, :, bj] = sp_logsumexp(stacked, axis=0)  # (AA,)
-
-            # --- D-update: predecessor at (i-1, j) ---
-            src_i1j = F[i - 1, j]  # (3, AA, AA)
-            # Vectorized over b: for each b, sum over a
-            contrib_m = sp_logsumexp(src_i1j[0, :, :] + lpmd[:, :, ai], axis=0)  # (AA,)
-            contrib_i = sp_logsumexp(src_i1j[1, :, :] + lpid[:, :, ai], axis=0)  # (AA,)
-            contrib_d = sp_logsumexp(src_i1j[2, :, :] + lpdd[:, :, ai], axis=0)  # (AA,)
-            stacked = np.stack([contrib_m, contrib_i, contrib_d], axis=0)  # (3, AA)
-            F[i, j, 2, ai, :] = sp_logsumexp(stacked, axis=0)  # (AA,)
-
-    # Terminal: log_prob = logsumexp over all states at (Lx, Ly) transitioning to E
-    # S->E is only valid at (0,0) but we don't track S in the F table.
-    # For Lx>0 or Ly>0, the empty alignment contributes nothing.
-    term_vals = []
-    term_m = sp_logsumexp(F[Lx, Ly, 0, :, :] + lpme)
-    term_vals.append(term_m)
-    term_i = sp_logsumexp(F[Lx, Ly, 1, :, :] + lpie)
-    term_vals.append(term_i)
-    term_d = sp_logsumexp(F[Lx, Ly, 2, :, :] + lpde)
-    term_vals.append(term_d)
-    # Only include S->E for empty sequences
+    # Step 3: Forward-Backward over (state, ancestor residue, descendant residue)
+    wfst = stack_wfst(lambda name: safe_log(jnp.asarray(hmm['p_' + name])))
     if Lx == 0 and Ly == 0:
-        term_vals.append(lpse)
-    log_prob = sp_logsumexp(np.array(term_vals))
-
-    # Backward pass: B[i,j,s,a,b] = log P(rest, end | state=(s,a,b) at (i,j))
-    B = np.full((Lx + 1, Ly + 1, 3, AA, AA), NI)
-
-    # Terminal
-    B[Lx, Ly, 0, :, :] = lpme
-    B[Lx, Ly, 1, :, :] = lpie
-    B[Lx, Ly, 2, :, :] = lpde
-
-    # Last row (i=Lx): only I-type successors
-    for j in range(Ly - 1, -1, -1):
-        if j >= Ly:
-            continue
-        bj1 = y_np[j]  # char at position j+1 (0-indexed)
-        # s(a,b) -> I(a, bj1): passthrough a, new b'=bj1
-        b_succ = B[Lx, j + 1, 1, :, bj1]  # (AA,) indexed by a
-        for b in range(AA):
-            B[Lx, j, 0, :, b] = np.logaddexp(B[Lx, j, 0, :, b], lpmi[:, b, bj1] + b_succ)
-            B[Lx, j, 1, :, b] = np.logaddexp(B[Lx, j, 1, :, b], lpii[:, b, bj1] + b_succ)
-            B[Lx, j, 2, :, b] = np.logaddexp(B[Lx, j, 2, :, b], lpdi[:, b, bj1] + b_succ)
-
-    # Last column (j=Ly): only D-type successors
-    for i in range(Lx - 1, -1, -1):
-        if i >= Lx:
-            continue
-        ai1 = x_np[i]  # char at position i+1 (0-indexed)
-        # s(a,b) -> D(ai1, b): passthrough b, new a'=ai1
-        b_succ = B[i + 1, Ly, 2, ai1, :]  # (AA,) indexed by b
-        for a in range(AA):
-            B[i, Ly, 0, a, :] = np.logaddexp(B[i, Ly, 0, a, :], lpmd[a, :, ai1] + b_succ)
-            B[i, Ly, 1, a, :] = np.logaddexp(B[i, Ly, 1, a, :], lpid[a, :, ai1] + b_succ)
-            B[i, Ly, 2, a, :] = np.logaddexp(B[i, Ly, 2, a, :], lpdd[a, :, ai1] + b_succ)
-
-    # Interior cells (vectorized over a,b)
-    for i in range(Lx - 1, -1, -1):
-        for j in range(Ly - 1, -1, -1):
-            ai1 = x_np[i] if i < Lx else -1
-            bj1 = y_np[j] if j < Ly else -1
-
-            if ai1 >= 0 and bj1 >= 0:
-                # M-type successor at (i+1, j+1): fully vectorized
-                b_m = B[i + 1, j + 1, 0, ai1, bj1]  # scalar
-                B[i, j, 0] = np.logaddexp(B[i, j, 0], lpmm[:, :, ai1, bj1] + b_m)
-                B[i, j, 1] = np.logaddexp(B[i, j, 1], lpim[:, :, ai1, bj1] + b_m)
-                B[i, j, 2] = np.logaddexp(B[i, j, 2], lpdm[:, :, ai1, bj1] + b_m)
-
-            if bj1 >= 0:
-                # I-type successor at (i, j+1): vectorized
-                b_i = B[i, j + 1, 1, :, bj1]  # (AA,) indexed by a
-                # lpmi[:, :, bj1] is (AA, AA) = (a, b), b_i is (AA,) = (a,)
-                # Result B[i,j,s,a,b] += lpmi[a, b, bj1] + b_i[a]
-                B[i, j, 0] = np.logaddexp(B[i, j, 0], lpmi[:, :, bj1] + b_i[:, None])
-                B[i, j, 1] = np.logaddexp(B[i, j, 1], lpii[:, :, bj1] + b_i[:, None])
-                B[i, j, 2] = np.logaddexp(B[i, j, 2], lpdi[:, :, bj1] + b_i[:, None])
-
-            if ai1 >= 0:
-                # D-type successor at (i+1, j): vectorized
-                b_d = B[i + 1, j, 2, ai1, :]  # (AA,) indexed by b
-                # lpmd[:, :, ai1] is (AA, AA) = (a, b), b_d is (AA,) = (b,)
-                B[i, j, 0] = np.logaddexp(B[i, j, 0], lpmd[:, :, ai1] + b_d[None, :])
-                B[i, j, 1] = np.logaddexp(B[i, j, 1], lpid[:, :, ai1] + b_d[None, :])
-                B[i, j, 2] = np.logaddexp(B[i, j, 2], lpdd[:, :, ai1] + b_d[None, :])
-
-    # Extract match posteriors: vectorized
-    fb_m = F[1:Lx+1, 1:Ly+1, 0, :, :] + B[1:Lx+1, 1:Ly+1, 0, :, :]  # (Lx, Ly, AA, AA)
-    match_posteriors = np.exp(sp_logsumexp(fb_m.reshape(Lx, Ly, -1), axis=2) - log_prob)
-
-    return match_posteriors, float(tau_opt), float(log_prob)
+        return np.zeros((0, 0)), float(tau_opt), float(safe_log(hmm['p_se']))
+    log_prob, match_posteriors = sequence_posteriors(
+        wfst, np.asarray(x_seq), np.asarray(y_seq))
+    return match_posteriors, float(tau_opt), log_prob
 
 
 def pairwise_posteriors_mixdom(x_seq, y_seq, params, n_dom, n_frag,
@@ -1193,27 +960,17 @@ def pairwise_posteriors_mixdom(x_seq, y_seq, params, n_dom, n_frag,
         tau_opt: optimized evolutionary time
         log_prob: log-probability at optimal tau
     """
-    # Geometric-bin padding: every distinct (Lx, Ly) pair triggers a
-    # JIT recompile, and the cumulative CUBIN cache fills GPU memory
-    # within ~10 family alignments. Pad to the next geometric bin so
-    # JAX reuses compiled functions across pairs of similar length.
-    from ..dp.hmm import _pad_to_bin, _pad_seq
-    x_j = jnp.asarray(x_seq)
-    y_j = jnp.asarray(y_seq)
-    real_Lx = int(x_j.shape[0])
-    real_Ly = int(y_j.shape[0])
-    Lx_pad = _pad_to_bin(real_Lx)
-    Ly_pad = _pad_to_bin(real_Ly)
-    x_padded = _pad_seq(x_j, Lx_pad)
-    y_padded = _pad_seq(y_j, Ly_pad)
-    mp, tau, lp = _pairwise_posteriors_mixdom_jax(
-        x_padded, y_padded,
-        jnp.int32(real_Lx), jnp.int32(real_Ly),
-        params, n_dom, n_frag,
-        n_newton=n_newton, tau_init=tau_init, n_em_rounds=n_em_rounds)
-    # Trim posterior back to (real_Lx, real_Ly).
-    mp_real = np.asarray(mp)[:real_Lx, :real_Ly]
-    return mp_real, float(tau), float(lp)
+    return _posteriors_of_pair(
+        _pairwise_posteriors_mixdom_jax, x_seq, y_seq, params, n_dom, n_frag,
+        n_newton, tau_init, n_em_rounds)
+
+
+def _mixdom_arrays(params):
+    """The entries of a MixDom parameter dict that the posteriors read."""
+    keys = ('main_ins', 'main_del', 'dom_ins', 'dom_del', 'dom_weights',
+            'frag_weights', 'ext_rates', 'pi', 'S_exch', 'Q',
+            'class_pi', 'class_S_exch', 'class_dist')
+    return {k: jnp.asarray(params[k], jnp.float64) for k in keys if k in params}
 
 
 def _pairwise_posteriors_mixdom_jax(x, y, real_Lx, real_Ly, params, n_dom, n_frag,
@@ -1230,57 +987,82 @@ def _pairwise_posteriors_mixdom_jax(x, y, real_Lx, real_Ly, params, n_dom, n_fra
     Returns jnp arrays: (match_posteriors (Lx, Ly), tau_opt (), log_prob ()).
     Does NOT call np.asarray or float() — safe for jax.vmap.
     """
-    from ..models.mixdom import build_nested_trans, state_types as mixdom_state_types
-    from ..dp.hmm import pair_hmm_emissions_per_domain
-
-    st = mixdom_state_types(n_dom, n_frag)
-    Lx = x.shape[0]
-    Ly = y.shape[0]
-    is_match = (st == M)
-
     # Step 1: tau optimization via FB counts + NR (returns jnp scalar). One round is a single generalized EM
     # step from tau_init (the submitted paper's anchor time); n_em_rounds > 1 repeats the E-step at the current
     # tau, which converges to the maximum-likelihood branch length.
-    tau_opt = jnp.float64(tau_init)
+    params = _mixdom_arrays(params)
+    tau = jnp.asarray(tau_init, jnp.float64)
     for _ in range(int(n_em_rounds)):
-        tau_opt = _optimize_tau_mixdom(
+        tau = _optimize_tau_mixdom(
             x, y, real_Lx, real_Ly, params, n_dom, n_frag,
-            n_newton=n_newton, tau_init=tau_opt)
+            n_newton=n_newton, tau_init=tau)
 
-    # Step 2: FB at optimal tau for per-domain posteriors.
-    chi_opt, _ = build_nested_trans(
-        params['main_ins'], params['main_del'], tau_opt,
-        jnp.array(params['dom_ins']), jnp.array(params['dom_del']),
-        jnp.array(params['dom_weights']),
-        jnp.array(params['frag_weights']),
-        jnp.array(params['ext_rates']))
-    log_chi_opt = safe_log(chi_opt)
+    # Step 2: FB at optimal tau. Per-class emission when MixDom2 class data is present (Annabel-style).
+    # Otherwise per-domain class-marginal emission, as for the counts.
+    per_class = all(k in params for k in ('class_pi', 'class_S_exch', 'class_dist'))
+    log_prob, match_posteriors, _ = _mixdom_fb_at_tau(
+        x, y, real_Lx, real_Ly, tau, params, n_dom, n_frag, per_class)
+    return match_posteriors, tau, log_prob
 
-    # Per-class emission when MixDom2 class data is present (Annabel-style).
-    # Otherwise fall back to per-domain class-marginal emission.
-    if all(k in params for k in ('class_pi', 'class_S_exch', 'class_dist')):
-        from ..dp.hmm import pair_hmm_emissions_per_class
-        from ..core.ctmc import build_Q_from_S_pi as build_rate_matrix
-        cpi = jnp.asarray(params['class_pi'])
-        cS = jnp.asarray(params['class_S_exch'])
-        cdist = jnp.asarray(params['class_dist'])
-        # Build per-class P(t) at tau_opt.
+
+@partial(jax.jit, static_argnums=(6, 7, 8))
+def _mixdom_fb_at_tau(x, y, real_Lx, real_Ly, tau, params, n_dom, n_frag,
+                      per_class):
+    """Forward-Backward for one pair under MixDom at a given tau.
+
+    Returns:
+        log_prob
+        match_posteriors: (Lx, Ly), summed over the match states
+        counts: (n_trans, match_counts, insert_counts, delete_counts), of
+            shapes (ns, ns), (n_dom, A, A), (n_dom, A), (n_dom, A)
+    """
+    from ..models.mixdom import build_nested_trans, state_types as mixdom_state_types
+    from ..dp.hmm import pair_hmm_emissions_per_class, pair_hmm_emissions_per_domain
+    from ..core.ctmc import build_Q_from_S_pi as build_rate_matrix
+
+    st = mixdom_state_types(n_dom, n_frag)
+    chi, _ = build_nested_trans(
+        params['main_ins'], params['main_del'], tau,
+        params['dom_ins'], params['dom_del'], params['dom_weights'],
+        params['frag_weights'], params['ext_rates'])
+    if per_class:
         class_subs = jax.vmap(
-            lambda S, pi: transition_matrix(build_rate_matrix(S, pi), tau_opt))(cS, cpi)
+            lambda S, pi: transition_matrix(build_rate_matrix(S, pi), tau)
+        )(params['class_S_exch'], params['class_pi'])
         log_emit = pair_hmm_emissions_per_class(
-            st, x, y, class_subs, cpi, cdist, n_dom, n_frag)
+            st, x, y, class_subs, params['class_pi'], params['class_dist'],
+            n_dom, n_frag)
     else:
-        sub_matrices, pis = build_per_domain_sub_matrices(params, tau_opt, n_dom)
+        sub_matrices, pis = build_per_domain_sub_matrices(params, tau, n_dom)
         log_emit = pair_hmm_emissions_per_domain(
             st, x, y, sub_matrices, pis, n_dom, n_frag)
-    log_prob, posteriors, _ = forward_backward_2d(
-        log_chi_opt, st, x, y, None, None, log_emit_table=log_emit,
+    log_prob, posteriors, n_trans = forward_backward_2d(
+        safe_log(chi), st, x, y, None, None, log_emit_table=log_emit,
         real_Lx=real_Lx, real_Ly=real_Ly)
 
-    match_posteriors = jnp.sum(
-        posteriors[1:Lx + 1, 1:Ly + 1, :] * is_match[None, None, :],
-        axis=-1)
-    return match_posteriors, tau_opt, log_prob
+    # Posteriors by domain and state type. Body state s >= 2 is in domain
+    # (s-2) // (5*n_frag); the start and end states have no type M, I or D.
+    ns = st.shape[0]
+    domain = jnp.maximum((jnp.arange(ns) - 2) // (5 * n_frag), 0)
+    in_domain = jax.nn.one_hot(domain, n_dom, dtype=jnp.float64)
+    of_type = lambda t: in_domain * (st == t)[:, None]
+
+    # A wildcard (index A) has an all-zero row.
+    A = params['pi'].shape[-1]
+    x_onehot = jax.nn.one_hot(x, A, dtype=jnp.float64)
+    y_onehot = jax.nn.one_hot(y, A, dtype=jnp.float64)
+
+    # Three small einsums, not one with 4 indices: cuBLAS chokes on the 4D
+    # contraction under vmap when batch * Lx * Ly is large.
+    match = jnp.einsum('ijs,sd->dij', posteriors[1:, 1:], of_type(M))
+    match_counts = jnp.einsum(
+        'daj,jb->dab', jnp.einsum('dij,ia->daj', match, x_onehot), y_onehot)
+    insert_counts = jnp.einsum('dj,ja->da', jnp.einsum(
+        'ijs,sd->dj', posteriors[:, 1:], of_type(I)), y_onehot)
+    delete_counts = jnp.einsum('di,ia->da', jnp.einsum(
+        'ijs,sd->di', posteriors[1:, :], of_type(D)), x_onehot)
+    return (log_prob, jnp.sum(match, axis=0),
+            (n_trans, match_counts, insert_counts, delete_counts))
 
 
 def pairwise_posteriors_mixdom_batched(xs, ys, real_Lxs, real_Lys,
@@ -1295,12 +1077,13 @@ def pairwise_posteriors_mixdom_batched(xs, ys, real_Lxs, real_Lys,
     Returns (match_posteriors (B, Lx_pad, Ly_pad), tau (B,), log_prob (B,)).
     Padded cells have match_posterior == 0.
     """
+    # One initial tau per pair, so that both Forward-Backward calls have a
+    # batched tau and share a compiled kernel.
     return jax.vmap(
-        lambda x, y, lx, ly: _pairwise_posteriors_mixdom_jax(
+        lambda x, y, lx, ly, tau0: _pairwise_posteriors_mixdom_jax(
             x, y, lx, ly, params, n_dom, n_frag,
-            n_newton=n_newton, tau_init=tau_init),
-        in_axes=(0, 0, 0, 0),
-    )(xs, ys, real_Lxs, real_Lys)
+            n_newton=n_newton, tau_init=tau0),
+    )(xs, ys, real_Lxs, real_Lys, jnp.full(len(xs), tau_init, jnp.float64))
 
 
 def _optimize_tau_mixdom(x_seq, y_seq, real_Lx, real_Ly, params, n_dom, n_frag,
@@ -1315,127 +1098,20 @@ def _optimize_tau_mixdom(x_seq, y_seq, real_Lx, real_Ly, params, n_dom, n_frag,
        where chi(tau) and emit(tau) are differentiable functions of tau
     3. Maximize E[LL(tau)] w.r.t. tau via Newton-Raphson using jax.grad
     """
-    from ..models.mixdom import build_nested_trans, state_types as mixdom_state_types
-    from ..core.ctmc import transition_matrix
-    from ..dp.hmm import pair_hmm_emissions_per_domain
-    from ..core.ctmc import build_Q_from_S_pi as build_rate_matrix
-
-    st = mixdom_state_types(n_dom, n_frag)
-    ns = len(st)
-    x = jnp.asarray(x_seq)
-    y = jnp.asarray(y_seq)
-    Lx = x.shape[0]
-    Ly = y.shape[0]
-
-    # Pre-convert params
-    main_ins = jnp.float64(params['main_ins'])
-    main_del = jnp.float64(params['main_del'])
-    dom_ins = jnp.array(params['dom_ins'], dtype=jnp.float64)
-    dom_del = jnp.array(params['dom_del'], dtype=jnp.float64)
-    dom_weights = jnp.array(params['dom_weights'], dtype=jnp.float64)
-    frag_weights = jnp.array(params['frag_weights'], dtype=jnp.float64)
-    ext_rates = jnp.array(params['ext_rates'], dtype=jnp.float64)
-
-    S_exch_arr = jnp.array(params['S_exch'], dtype=jnp.float64)
-    pis_arr = jnp.array(params['pi'], dtype=jnp.float64)
-    if pis_arr.ndim == 1:
-        pis_arr = jnp.tile(pis_arr[None], (n_dom, 1))
-
-    # Step 1: FB at tau_init to get counts
-    tau0 = jnp.float64(tau_init)
-    chi0, _ = build_nested_trans(
-        main_ins, main_del, tau0,
-        dom_ins, dom_del, dom_weights, frag_weights, ext_rates)
-    log_chi0 = safe_log(chi0)
-
-    if S_exch_arr.ndim == 3:
-        sub0 = jax.vmap(
-            lambda S, pi: transition_matrix(build_rate_matrix(S, pi), tau0)
-        )(S_exch_arr, pis_arr)
-    else:
-        sub0 = jax.vmap(
-            lambda pi: transition_matrix(build_rate_matrix(S_exch_arr, pi), tau0)
-        )(pis_arr)
-
-    emit0 = pair_hmm_emissions_per_domain(
-        st, x, y, sub0, pis_arr, n_dom, n_frag)
-    _, posteriors0, n_trans0 = forward_backward_2d(
-        log_chi0, st, x, y, None, None, log_emit_table=emit0,
-        real_Lx=real_Lx, real_Ly=real_Ly)
-
-    # Fix the counts (detach from computation graph)
-    n_trans_fixed = jax.lax.stop_gradient(n_trans0)  # (ns, ns)
-    post_fixed = jax.lax.stop_gradient(posteriors0)   # (Lx+1, Ly+1, ns)
-
-    # Step 2: Reduce FB counts to sufficient statistics for tau optimization
-    # (pure JAX, stays on device — no host transfers).
-    A = int(pis_arr.shape[-1])
-    st_j = jnp.asarray(st)
-    is_M_j = (st_j == 1).astype(jnp.float64)  # (ns,)
-    is_I_j = (st_j == 2).astype(jnp.float64)
-    is_D_j = (st_j == 3).astype(jnp.float64)
-    # domain of body state s (s>=2): (s-2) // (5*n_frag); SS/EE pinned to 0
-    body_idx = jnp.maximum((jnp.arange(ns) - 2) // (5 * n_frag), 0)
-    state_dom = jax.nn.one_hot(body_idx, n_dom, dtype=jnp.float64)  # (ns, n_dom)
-
-    # One-hot of x, y into A columns; wildcard (index A) → all-zero row.
-    X_oh = jax.nn.one_hot(x, A, dtype=jnp.float64)  # (Lx, A)
-    Y_oh = jax.nn.one_hot(y, A, dtype=jnp.float64)  # (Ly, A)
-
-    # Match counts: (n_dom, A, A). Split into three small einsums
-    # rather than one 4-index contraction — cuBLAS autotuner chokes on
-    # the 4D contraction under vmap when the product of batch x Lx x Ly
-    # is large.
-    mask_M = state_dom * is_M_j[:, None]                   # (ns, n_dom)
-    post_MM = post_fixed[1:Lx+1, 1:Ly+1, :]                # (Lx, Ly, ns)
-    W_M = jnp.einsum('ijs,sd->dij', post_MM, mask_M)       # (n_dom, Lx, Ly)
-    # (d, a, j) = sum_i W_M[d, i, j] * X_oh[i, a]
-    tmp_M = jnp.einsum('dij,ia->daj', W_M, X_oh)           # (n_dom, A, Ly)
-    match_counts = jnp.einsum('daj,jb->dab', tmp_M, Y_oh)  # (n_dom, A, A)
-
-    # Insert counts: (n_dom, A), sum over i∈[0,Lx] then project via y
-    mask_I = state_dom * is_I_j[:, None]
-    post_I = post_fixed[0:Lx+1, 1:Ly+1, :]                 # (Lx+1, Ly, ns)
-    I_per_j = jnp.einsum('ijs,sd->dj', post_I, mask_I)     # (n_dom, Ly)
-    insert_counts = jnp.einsum('dj,ja->da', I_per_j, Y_oh)
-
-    # Delete counts: (n_dom, A), sum over j∈[0,Ly] then project via x
-    mask_D = state_dom * is_D_j[:, None]
-    post_D = post_fixed[1:Lx+1, 0:Ly+1, :]                 # (Lx, Ly+1, ns)
-    D_per_i = jnp.einsum('ijs,sd->di', post_D, mask_D)     # (n_dom, Lx)
-    delete_counts = jnp.einsum('di,ia->da', D_per_i, X_oh)
-
-    # Detach all counts
-    match_counts = jax.lax.stop_gradient(match_counts)
-    insert_counts = jax.lax.stop_gradient(insert_counts)
-    delete_counts = jax.lax.stop_gradient(delete_counts)
-
-    # Step 3: NR via module-level JIT-cached grad/hess (same trick as
-    # the TKF92 path: explicit args, no per-pair closures).
-    # Tile S_exch to ndim==3 for a uniform cache key.
-    if S_exch_arr.ndim == 2:
-        S_exch_arr_3d = jnp.tile(S_exch_arr[None], (n_dom, 1, 1))
-    else:
-        S_exch_arr_3d = S_exch_arr
-
-    log_tau = jnp.log(jnp.float64(tau_init))
-    for _ in range(n_newton):
-        g = _mixdom_tau_grad(
-            log_tau, n_trans_fixed, match_counts, insert_counts, delete_counts,
-            main_ins, main_del, dom_ins, dom_del, dom_weights,
-            frag_weights, ext_rates, S_exch_arr_3d, pis_arr)
-        h = _mixdom_tau_hess(
-            log_tau, n_trans_fixed, match_counts, insert_counts, delete_counts,
-            main_ins, main_del, dom_ins, dom_del, dom_weights,
-            frag_weights, ext_rates, S_exch_arr_3d, pis_arr)
-        # Always run full n_newton steps. Guard against degenerate Hessians
-        # via where() (no Python branch — vmap-safe).
-        safe_neg_h = jnp.where(jnp.abs(h) > 1e-10, -h, 1.0)
-        step = jnp.clip(g / safe_neg_h, -1.0, 1.0)
-        log_tau = log_tau + step
-
-    # Return a jnp scalar (no float() host sync) — vmap-safe.
-    return jnp.exp(jnp.clip(log_tau, jnp.log(1e-4), jnp.log(10.0)))
+    params = _mixdom_arrays(params)
+    pis = params['pi']
+    if pis.ndim == 1:
+        pis = jnp.tile(pis[None], (n_dom, 1))
+    S_exch = params['S_exch']
+    if S_exch.ndim == 2:
+        S_exch = jnp.tile(S_exch[None], (n_dom, 1, 1))
+    tau = jnp.asarray(tau_init, jnp.float64)
+    _, _, counts = _mixdom_fb_at_tau(x_seq, y_seq, real_Lx, real_Ly, tau,
+                                     params, n_dom, n_frag, False)
+    return _mixdom_newton(
+        tau, n_newton, *counts, params['main_ins'], params['main_del'],
+        params['dom_ins'], params['dom_del'], params['dom_weights'],
+        params['frag_weights'], params['ext_rates'], S_exch, pis)
 
 
 # ============================================================
@@ -1520,6 +1196,13 @@ def select_pairs_erdos_renyi(n_seqs, rng=None, c=2.0):
 # Compute all pairwise posteriors
 # ============================================================
 
+# A batch holds at most this many pairs, and this many values in one
+# (batch, Lx, Ly, n_states) table (128 MB in double precision; Forward-Backward
+# keeps a few of them).
+MAX_PAIR_BATCH = 64
+MAX_BATCH_VALUES = 2 ** 24
+
+
 def compute_pairwise_posteriors(sequences, pairs, model='tkf92',
                                  ins_rate=0.02, del_rate=0.05, ext=0.5,
                                  Q=None, pi=None, mixdom_params=None,
@@ -1562,9 +1245,32 @@ def compute_pairwise_posteriors(sequences, pairs, model='tkf92',
         from ..distill.maraschino import precompute_mixdom
         maraschino_precomp = precompute_mixdom(maraschino_params, n_classes)
 
-    # Note: each unique (Lx_pad, Ly_pad) pair triggers JIT compilation.
-    # For proteins of similar length (~80aa), the geometric binning
-    # groups most pairs into the same bin, limiting recompilations.
+    if model in ('tkf92', 'mixdom'):
+        if model == 'tkf92':
+            n_states = 5
+            batched = pairwise_posteriors_tkf92_batched
+            model_args = (ins_rate, del_rate, ext, Q, pi)
+        else:
+            n_states = 2 + 5 * n_dom * n_frag
+            batched = pairwise_posteriors_mixdom_batched
+            model_args = (mixdom_params, n_dom, n_frag)
+        seqs = [(np.asarray(sequences[names[i]]), np.asarray(sequences[names[j]]))
+                for i, j in pairs]
+        done = 0
+        for members, batch in batch_pairs(
+                seqs, MAX_PAIR_BATCH, max_cells=MAX_BATCH_VALUES // n_states):
+            match, taus, _ = jax.device_get(batched(
+                *batch, *model_args, n_newton=n_newton, tau_init=tau_init))
+            for b, n in enumerate(members):
+                x, y = seqs[n]
+                pair_posteriors[pairs[n]] = match[b, :len(x), :len(y)].copy()
+                pair_taus[pairs[n]] = float(taus[b])
+            done += len(members)
+            if verbose:
+                print(f"  {done}/{len(pairs)} pairs")
+        # In the caller's order, whatever order the batches ran in.
+        return ({p: pair_posteriors[p] for p in pairs},
+                {p: pair_taus[p] for p in pairs})
 
     for idx, (i, j) in enumerate(pairs):
         x_seq = jnp.asarray(sequences[names[i]])
@@ -1573,15 +1279,7 @@ def compute_pairwise_posteriors(sequences, pairs, model='tkf92',
         if verbose and (idx + 1) % 10 == 0:
             print(f"  Pair {idx+1}/{len(pairs)}: {names[i]} vs {names[j]}")
 
-        if model == 'tkf92':
-            mp, tau, lp = pairwise_posteriors_tkf92(
-                x_seq, y_seq, ins_rate, del_rate, ext,
-                Q, pi, n_newton=n_newton, tau_init=tau_init)
-        elif model == 'mixdom':
-            mp, tau, lp = pairwise_posteriors_mixdom(
-                x_seq, y_seq, mixdom_params, n_dom, n_frag,
-                n_newton=n_newton, tau_init=tau_init)
-        elif model == 'distilled':
+        if model == 'distilled':
             mp, tau, lp = pairwise_posteriors_distilled(
                 x_seq, y_seq, maraschino_params, n_classes,
                 precomp=maraschino_precomp,

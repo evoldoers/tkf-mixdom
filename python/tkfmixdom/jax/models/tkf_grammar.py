@@ -24,7 +24,7 @@ from ..core.params import (
     tkf91_trans, tkf92_trans, S, M, I, D, E,
 )
 from ..core.ctmc import transition_matrix
-from ..dp.hmm import forward_2d, viterbi_2d, safe_log
+from ..dp.hmm import forward_2d, forward_log_prob_2d, viterbi_2d, safe_log
 
 
 def build_tkf91_singlet_grammar(ins_rate, del_rate, n_chars):
@@ -163,7 +163,16 @@ def encode_pair_sequence(x, y, alignment, n_chars):
 
     Returns:
         pair_seq: integer array of encoded pair terminals
+
+    Raises:
+        ValueError: for a wildcard, which the grammar has no terminal for.
     """
+    for name, seq in (('x', x), ('y', y)):
+        seq = np.asarray(seq)
+        if ((seq < 0) | (seq >= n_chars)).any():
+            raise ValueError(
+                f"{name} has a residue outside 0..{n_chars - 1}; a pair grammar "
+                "has no terminal for a wildcard")
     pair_seq = []
     for anc_idx, desc_idx in alignment:
         if anc_idx is not None and desc_idx is not None:
@@ -248,7 +257,7 @@ def tkf91_forward_logprob(x, y, ins_rate, del_rate, t, Q, pi):
     tau = tkf91_trans(ins_rate, del_rate, t)
     log_trans = safe_log(tau)
     state_types = jnp.array([S, M, I, D, E])
-    log_prob, _ = forward_2d(log_trans, state_types, jnp.array(x), jnp.array(y), sub_matrix, pi)
+    log_prob = forward_log_prob_2d(log_trans, state_types, jnp.array(x), jnp.array(y), sub_matrix, pi)
     return float(log_prob)
 
 
@@ -259,7 +268,7 @@ def tkf92_forward_logprob(x, y, ins_rate, del_rate, t, ext, Q, pi):
     tau = tkf92_trans(ins_rate, del_rate, t, ext)
     log_trans = safe_log(tau)
     state_types = jnp.array([S, M, I, D, E])
-    log_prob, _ = forward_2d(log_trans, state_types, jnp.array(x), jnp.array(y), sub_matrix, pi)
+    log_prob = forward_log_prob_2d(log_trans, state_types, jnp.array(x), jnp.array(y), sub_matrix, pi)
     return float(log_prob)
 
 

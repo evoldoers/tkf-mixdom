@@ -15,22 +15,12 @@ import numpy as np
 from functools import partial
 
 from ..core.params import S, M, I, D, E
-from ..dp.hmm import _pad_to_bin
+from ..util.padding import pad_to_bin
 
 # Force float64
 jax.config.update("jax_enable_x64", True)
 
 NEG_INF = -1e30
-
-
-# ============================================================
-# Geometric bin sizes (same as hmm.py)
-# ============================================================
-
-_GEOM_BINS = np.unique(np.concatenate([
-    np.array([0, 1, 2, 3, 4]),
-    np.geomspace(4, 4096, num=40, dtype=int),
-])).tolist()
 
 
 # ============================================================
@@ -465,7 +455,7 @@ def composite_beam_reconstruct_jax(
         log_pis_k = jnp.log(jnp.maximum(jnp.asarray(pis_k, dtype=jnp.float64), 1e-300))
 
         L_desc = desc_lens[k]
-        L_pad = _pad_to_bin(L_desc)
+        L_pad = pad_to_bin(L_desc)
 
         # State type masks
         is_M = jnp.asarray(st == M)
@@ -735,7 +725,7 @@ if __name__ == "__main__":
     row1_np = _advance_ancestor_row(row0_np, emit_np[1], log_chi1, state_types, len(desc1))
 
     # Advance row (JAX)
-    L_pad = _pad_to_bin(len(desc1))
+    L_pad = pad_to_bin(len(desc1))
     is_M_j = jnp.asarray(state_types == M)
     is_I_j = jnp.asarray(state_types == I)
 

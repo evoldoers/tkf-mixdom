@@ -15,6 +15,7 @@ The transition matrix chi has entries combining:
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.nn import logsumexp
 from ..core.params import (
     S, M, I, D, E,
@@ -63,7 +64,9 @@ def n_states(n_dom, n_frag):
 
 
 # Emission type for each compound state UV: MM→M, MI→I, MD→D, II→I, DD→D
-_UV_EMIT_TYPE = jnp.array([M, I, D, I, D])
+# numpy, not jnp: a jax array made at import leaks a tracer when this module is
+# first imported inside a jit.
+_UV_EMIT_TYPE = np.array([M, I, D, I, D])
 
 
 def state_types(n_dom, n_frag):
@@ -240,13 +243,13 @@ def _build_state_map(n_dom, n_frag):
 
 
 # Compound state UV → top-level state U
-_UV_U = jnp.array([M, M, M, I, D])    # MM→M, MI→M, MD→M, II→I, DD→D
+_UV_U = np.array([M, M, M, I, D])    # MM→M, MI→M, MD→M, II→I, DD→D
 # Compound state UV → fragment-level state X (second component)
-_UV_X = jnp.array([M, I, D, I, D])    # MM→M, MI→I, MD→D, II→I, DD→D
+_UV_X = np.array([M, I, D, I, D])    # MM→M, MI→I, MD→D, II→I, DD→D
 # Which compound states are M-type (top-level U = M)?
-_IS_M_TYPE = jnp.array([True, True, True, False, False])
+_IS_M_TYPE = np.array([True, True, True, False, False])
 # Indices of M, I, D within the 5-state space
-_MID = jnp.array([M, I, D])
+_MID = np.array([M, I, D])
 
 
 def build_nested_trans(main_ins_rate, main_del_rate, t,

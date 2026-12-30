@@ -48,7 +48,7 @@ from typing import Dict, Optional, Tuple
 from ..core.params import S, M, I, D, E
 from ..core.ctmc import transition_matrix
 from ..core.params import tkf92_trans
-from ..dp.hmm import _pad_to_bin, NEG_INF as _DP_NEG_INF
+from ..util.padding import NEG_INF as _DP_NEG_INF, pad_to_bin
 from ..util.io import TreeNode
 from .tree_varanc import infer_internal_presence, name_internal_nodes
 
@@ -875,7 +875,7 @@ def partition_recon_forward_backward_jax(inputs: PartitionReconInputs,
     Args:
         inputs: PartitionReconInputs.
         model: PartitionReconModel.
-        padded_L: optional override. If None, uses `dp.hmm._pad_to_bin(L)`.
+        padded_L: optional override. If None, uses `util.padding.pad_to_bin(L)`.
         compute_frag_posteriors: run the intra-block backward that yields
             `frag_posterior` and `site_class_posterior`. This step is
             O(L^3 F^2 N) and is pure Python, so it dominates the runtime
@@ -888,7 +888,7 @@ def partition_recon_forward_backward_jax(inputs: PartitionReconInputs,
     """
     L = inputs.L
     if padded_L is None:
-        padded_L = int(_pad_to_bin(L))
+        padded_L = pad_to_bin(L)
     padded_L = max(padded_L, L, 1)
 
     edges = _enumerate_edges(inputs.tree)

@@ -9,7 +9,7 @@ import numpy as np
 
 from ..core.params import tkf91_trans, S, M, I, D, E
 from ..core.ctmc import transition_matrix
-from ..dp.hmm import forward_2d, viterbi_2d, safe_log
+from ..dp.hmm import forward_log_prob_2d, viterbi_2d, safe_log
 from .em import em_single_pair
 from ..models.compiled import TKF91Model
 
@@ -72,7 +72,7 @@ def score_pairwise(x, y, ins_rate, del_rate, t, Q, pi):
     tau = tkf91_trans(ins_rate, del_rate, t)
     log_trans = safe_log(tau)
     state_types = jnp.array([S, M, I, D, E])
-    log_prob, _ = forward_2d(log_trans, state_types, x, y, sub_matrix, pi)
+    log_prob = forward_log_prob_2d(log_trans, state_types, x, y, sub_matrix, pi)
     return float(log_prob)
 
 

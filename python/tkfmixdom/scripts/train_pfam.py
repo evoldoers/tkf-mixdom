@@ -360,6 +360,23 @@ def _build_pairs_for_file(fi, msa_file, sto_index=None):
     return pairs
 
 
+def _round_robin_pairs(family_order, get_pairs):
+    """Yield (round, family, pair), one pair from each family per round, until
+    every pair is used. ``get_pairs`` is called when a family's turn comes, so
+    stopping early leaves the rest of the families unread."""
+    round_num = 0
+    while family_order:
+        round_num += 1
+        unfinished = []
+        for fi in family_order:
+            pairs = get_pairs(fi) or []
+            if len(pairs) >= round_num:
+                yield round_num, fi, pairs[round_num - 1]
+            if len(pairs) > round_num:
+                unfinished.append(fi)
+        family_order = unfinished
+
+
 def build_pair_manifest(msa_files):
     """First pass: scan all MSAs, select cherries, return manifest array.
 
@@ -759,6 +776,29 @@ def _save_params_as_maraschino(path, params, n_dom, n_frag):
 # ============================================================
 # Suff stats
 # ============================================================
+def _resumed_suff_stats(saved, n_states, n_dom=1):
+    """A checkpoint's statistics, with zeros for any it was written without.
+
+    The E-step adds to the keys it finds here, so a missing one would be lost.
+    """
+    return {**_zero_suff_stats(n_states, n_dom), **(saved or {})}
+
+
+def _pi_draws(stats, level):
+    """(K, A) expected draws of each residue from pi, for level 'dom' or 'class'.
+
+    This is V of the joint pair HMM (tkf.tex L755): the ancestors of matches,
+    at time 0, with the deleted and the inserted residues. An ancestor matched
+    to an unknown descendant is such a draw too, though it is evidence of no
+    substitution, so it has its own count. The descendants of matches are not:
+    they are endpoints of the CTMC bridge and enter through U.
+    """
+    return (np.sum(stats[f'{level}_match_counts'], axis=2)
+            + stats[f'{level}_match_wild_counts']
+            + stats[f'{level}_insert_counts']
+            + stats[f'{level}_delete_counts'])
+
+
 def _zero_suff_stats(n_states, n_dom=1):
     return {
         'agg_n_chi': np.zeros((n_states, n_states)),
@@ -768,6 +808,7 @@ def _zero_suff_stats(n_states, n_dom=1):
         'match_counts': np.zeros((AA, AA)),
         # Per-domain substitution stats (for Holmes-Rubin M-step)
         'dom_match_counts': np.zeros((n_dom, AA, AA)),  # weighted (a,b) pairs
+        'dom_match_wild_counts': np.zeros((n_dom, AA)),  # a, if b is unknown
         'dom_insert_counts': np.zeros((n_dom, AA)),     # insert character counts
         'dom_delete_counts': np.zeros((n_dom, AA)),     # delete character counts
     }
@@ -1073,7 +1114,7 @@ class PrecompiledPairSource(PairSource):
 # ============================================================
 # Process pairs from one file using manifest
 # ============================================================
-from tkfmixdom.jax.util.padding import pad_to_bin as _pad_to_bin, GEOM_BINS as _GEOM_BINS
+from tkfmixdom.jax.util.padding import pad_to_training_bin as _pad_to_bin
 
 
 def _get_classdist_params(params):
@@ -1085,6 +1126,18 @@ def _get_classdist_params(params):
             'class_S_exch': params['class_S_exch'],
         }
     return None
+
+
+def _count(delta, key, group, a, b, w):
+    """Add ``w`` to a match count, whose residues may be wildcards.
+
+    A pair with one is not a count of any substitution. If the ancestor is
+    known, though, it is still a draw from pi, and is kept apart as such.
+    """
+    if a < AA and b < AA:
+        delta[key][group + (a, b)] += w
+    elif a < AA and group:
+        delta[key.replace('match', 'match_wild')][group + (a,)] += w
 
 
 def _process_file_pairs(msa_file, pairs_for_file, chi_params, st, Q_lg, pi_lg,
@@ -1143,6 +1196,7 @@ def _process_file_pairs(msa_file, pairs_for_file, chi_params, st, Q_lg, pi_lg,
         'n_files': 1,
         'match_counts': np.zeros((AA, AA)),
         'dom_match_counts': np.zeros((n_dom, AA, AA)),
+        'dom_match_wild_counts': np.zeros((n_dom, AA)),
         'dom_insert_counts': np.zeros((n_dom, AA)),
         'dom_delete_counts': np.zeros((n_dom, AA)),
     }
@@ -1154,6 +1208,7 @@ def _process_file_pairs(msa_file, pairs_for_file, chi_params, st, Q_lg, pi_lg,
             and 'classdist' in classdist_params):
         n_cls_init = int(np.asarray(classdist_params['classdist']).shape[2])
         delta['class_match_counts'] = np.zeros((n_cls_init, AA, AA))
+        delta['class_match_wild_counts'] = np.zeros((n_cls_init, AA))
         delta['class_insert_counts'] = np.zeros((n_cls_init, AA))
         delta['class_delete_counts'] = np.zeros((n_cls_init, AA))
         delta['classdist_counts'] = np.zeros((n_dom, n_frag, n_cls_init))
@@ -1355,10 +1410,15 @@ def _process_file_pairs(msa_file, pairs_for_file, chi_params, st, Q_lg, pi_lg,
                 np.fill_diagonal(Q_c, 0.0)
                 Q_c[np.diag_indices(AA)] = -Q_c.sum(axis=1)
                 class_P_t[cc] = np.array(transition_matrix(jnp.array(Q_c), t_est))
+            # Every class gives a wildcard, index AA, probability 1.
+            class_P_t = np.pad(class_P_t, ((0, 0), (0, 1), (0, 1)),
+                               constant_values=1.0)
+            class_pi = np.pad(class_pi, ((0, 0), (0, 1)), constant_values=1.0)
             cd = np.array(cdp['classdist'])  # (N, F, C)
             # Initialize per-class count arrays in delta
             if 'class_match_counts' not in delta:
                 delta['class_match_counts'] = np.zeros((n_cls, AA, AA))
+                delta['class_match_wild_counts'] = np.zeros((n_cls, AA))
                 delta['class_insert_counts'] = np.zeros((n_cls, AA))
                 delta['class_delete_counts'] = np.zeros((n_cls, AA))
                 delta['classdist_counts'] = np.zeros((n_dom, n_frag, n_cls))
@@ -1380,11 +1440,11 @@ def _process_file_pairs(msa_file, pairs_for_file, chi_params, st, Q_lg, pi_lg,
             if state == M:
                 a, d_char = int(anc_chars[ai]), int(desc_chars[di])
                 m_post = float(posteriors_np[s_idx, m_mask].sum())
-                delta['match_counts'][a, d_char] += m_post
+                _count(delta, 'match_counts', (), a, d_char, m_post)
                 # Per-domain match counts (weighted by domain posterior)
                 for dd in range(n_dom):
                     w = float(posteriors_np[s_idx, dom_m_masks[dd]].sum())
-                    delta['dom_match_counts'][dd, a, d_char] += w
+                    _count(delta, 'dom_match_counts', (dd,), a, d_char, w)
 
                 # Per-class accumulation via class posterior
                 if has_classdist:
@@ -1401,7 +1461,8 @@ def _process_file_pairs(msa_file, pairs_for_file, chi_params, st, Q_lg, pi_lg,
                             class_post = class_liks / E  # (C,)
                             for cc in range(n_cls):
                                 w_c = frag_post * class_post[cc]
-                                delta['class_match_counts'][cc, a, d_char] += w_c
+                                _count(delta, 'class_match_counts', (cc,),
+                                       a, d_char, w_c)
                                 delta['classdist_counts'][dd, ff, cc] += w_c
 
                 ai += 1
@@ -1410,7 +1471,8 @@ def _process_file_pairs(msa_file, pairs_for_file, chi_params, st, Q_lg, pi_lg,
                 d_char = int(desc_chars[di])
                 for dd in range(n_dom):
                     w = float(posteriors_np[s_idx, dom_i_masks[dd]].sum())
-                    delta['dom_insert_counts'][dd, d_char] += w
+                    if d_char < AA:
+                        delta['dom_insert_counts'][dd, d_char] += w
 
                 if has_classdist:
                     for dd in range(n_dom):
@@ -1432,7 +1494,8 @@ def _process_file_pairs(msa_file, pairs_for_file, chi_params, st, Q_lg, pi_lg,
                             class_post = class_liks / E
                             for cc in range(n_cls):
                                 w_c = frag_post * class_post[cc]
-                                delta['class_insert_counts'][cc, d_char] += w_c
+                                if d_char < AA:
+                                    delta['class_insert_counts'][cc, d_char] += w_c
                                 delta['classdist_counts'][dd, ff, cc] += w_c
 
                 di += 1
@@ -1440,7 +1503,8 @@ def _process_file_pairs(msa_file, pairs_for_file, chi_params, st, Q_lg, pi_lg,
                 a = int(anc_chars[ai])
                 for dd in range(n_dom):
                     w = float(posteriors_np[s_idx, dom_d_masks[dd]].sum())
-                    delta['dom_delete_counts'][dd, a] += w
+                    if a < AA:
+                        delta['dom_delete_counts'][dd, a] += w
 
                 if has_classdist:
                     for dd in range(n_dom):
@@ -1463,7 +1527,8 @@ def _process_file_pairs(msa_file, pairs_for_file, chi_params, st, Q_lg, pi_lg,
                             class_post = class_liks / E
                             for cc in range(n_cls):
                                 w_c = frag_post * class_post[cc]
-                                delta['class_delete_counts'][cc, a] += w_c
+                                if a < AA:
+                                    delta['class_delete_counts'][cc, a] += w_c
                                 delta['classdist_counts'][dd, ff, cc] += w_c
                 ai += 1
 
@@ -1789,6 +1854,9 @@ def _get_batched_fb_2d_per_chi_jit():
                 W_M = jnp.einsum('ijs,sd->dij', post_MM, dom_m_mask)
                 tmp_M = jnp.einsum('dij,ia->daj', W_M, X_oh)
                 dom_match = jnp.einsum('daj,jb->dab', tmp_M, Y_oh)
+                # Y_oh is zero at a wildcard, so its ancestor needs its own count.
+                dom_wild = jnp.einsum('daj,j->da', tmp_M,
+                                      (y >= A).astype(tmp_M.dtype))
 
                 post_I = posteriors[0:Lx_pad+1, 1:Ly_pad+1, :]
                 I_per_j = jnp.einsum('ijs,sd->dj', post_I, dom_i_mask)
@@ -1800,7 +1868,8 @@ def _get_batched_fb_2d_per_chi_jit():
 
                 agg_match = dom_match.sum(axis=0)
 
-                return log_prob, expected_trans, dom_match, dom_insert, dom_delete, agg_match
+                return (log_prob, expected_trans, dom_match, dom_wild,
+                        dom_insert, dom_delete, agg_match)
 
             return jax.vmap(_single, in_axes=(0, 0, 0, 0, 0, 0))(
                 log_chis, xs, ys, real_Lxs, real_Lys, sub_matrices_stack)
@@ -1833,8 +1902,8 @@ def _get_batched_fb_2d_match_aligned_per_chi_jit():
                 A = sub_matrices.shape[-1]
                 log_emit = pair_hmm_emissions_per_domain(
                     st, x, y, sub_matrices, pis, n_dom, n_frag)
-                mi_real = jnp.where(jnp.arange(mi.shape[0]) < mlen, mi, 0)
-                mj_real = jnp.where(jnp.arange(mj.shape[0]) < mlen, mj, 0)
+                mi_real = jnp.where(jnp.arange(mi.shape[0]) < mlen, mi, -1)
+                mj_real = jnp.where(jnp.arange(mj.shape[0]) < mlen, mj, -1)
                 log_emit = mask_emissions_match_aligned(
                     log_emit, st, mi_real, mj_real)
 
@@ -1852,6 +1921,9 @@ def _get_batched_fb_2d_match_aligned_per_chi_jit():
                 W_M = jnp.einsum('ijs,sd->dij', post_MM, dom_m_mask)
                 tmp_M = jnp.einsum('dij,ia->daj', W_M, X_oh)
                 dom_match = jnp.einsum('daj,jb->dab', tmp_M, Y_oh)
+                # Y_oh is zero at a wildcard, so its ancestor needs its own count.
+                dom_wild = jnp.einsum('daj,j->da', tmp_M,
+                                      (y >= A).astype(tmp_M.dtype))
 
                 post_I = posteriors[0:Lx_pad+1, 1:Ly_pad+1, :]
                 I_per_j = jnp.einsum('ijs,sd->dj', post_I, dom_i_mask)
@@ -1863,7 +1935,8 @@ def _get_batched_fb_2d_match_aligned_per_chi_jit():
 
                 agg_match = dom_match.sum(axis=0)
 
-                return log_prob, expected_trans, dom_match, dom_insert, dom_delete, agg_match
+                return (log_prob, expected_trans, dom_match, dom_wild,
+                        dom_insert, dom_delete, agg_match)
 
             return jax.vmap(
                 _single, in_axes=(0, 0, 0, 0, 0, 0, 0, 0, 0))(
@@ -1921,8 +1994,8 @@ def _get_fwd_ma_per_chi_jit():
             def _single(log_chi, x, y, lx, ly, mi, mj, mlen, sub_matrices):
                 log_emit = pair_hmm_emissions_per_domain(
                     st_j, x, y, sub_matrices, pis, n_dom, n_frag)
-                mi_real = jnp.where(jnp.arange(mi.shape[0]) < mlen, mi, 0)
-                mj_real = jnp.where(jnp.arange(mj.shape[0]) < mlen, mj, 0)
+                mi_real = jnp.where(jnp.arange(mi.shape[0]) < mlen, mi, -1)
+                mj_real = jnp.where(jnp.arange(mj.shape[0]) < mlen, mj, -1)
                 log_emit = mask_emissions_match_aligned(
                     log_emit, st_j, mi_real, mj_real)
                 return forward_backward_2d(
@@ -2250,8 +2323,12 @@ def _process_pairs_batched(batch_pairs, chi_params, st, Q_lg, pi_lg, N,
                             'dom_pis': class_pis_outer}
         class_sub_stack_all, _ = _build_per_pair_sub_matrices(
             t_array_all, class_sub_params, Q_lg, pi_lg, n_cls_outer)
-        cd_log_subs_stack_all = np.log(np.maximum(class_sub_stack_all, 1e-300))
-        cd_log_pis_shared = np.log(np.maximum(class_pis_outer, 1e-300))
+        # Padded so that every class gives a wildcard probability 1.
+        cd_log_subs_stack_all = np.pad(
+            np.log(np.maximum(class_sub_stack_all, 1e-300)),
+            ((0, 0), (0, 0), (0, 1), (0, 1)))
+        cd_log_pis_shared = np.pad(
+            np.log(np.maximum(class_pis_outer, 1e-300)), ((0, 0), (0, 1)))
     else:
         cdp_outer = None
         n_cls_outer = 0
@@ -2424,6 +2501,7 @@ def _process_pairs_batched(batch_pairs, chi_params, st, Q_lg, pi_lg, N,
         'n_files': 1,
         'match_counts': np.zeros((AA, AA)),
         'dom_match_counts': np.zeros((n_dom, AA, AA)),
+        'dom_match_wild_counts': np.zeros((n_dom, AA)),
         'dom_insert_counts': np.zeros((n_dom, AA)),
         'dom_delete_counts': np.zeros((n_dom, AA)),
         # Per-pair-t Holmes-Rubin sufficient stats: dom_W[d, A] and
@@ -2439,6 +2517,7 @@ def _process_pairs_batched(batch_pairs, chi_params, st, Q_lg, pi_lg, N,
             and 'classdist' in classdist_params):
         n_cls_init = int(np.asarray(classdist_params['classdist']).shape[2])
         delta['class_match_counts'] = np.zeros((n_cls_init, AA, AA))
+        delta['class_match_wild_counts'] = np.zeros((n_cls_init, AA))
         delta['class_insert_counts'] = np.zeros((n_cls_init, AA))
         delta['class_delete_counts'] = np.zeros((n_cls_init, AA))
         delta['classdist_counts'] = np.zeros((n_dom, n_frag, n_cls_init))
@@ -2475,7 +2554,8 @@ def _process_pairs_batched(batch_pairs, chi_params, st, Q_lg, pi_lg, N,
         _hr_pis = np.tile(np.asarray(pi_lg)[None], (n_dom, 1))
 
     batched_fb_per_chi = _get_batched_fb_per_chi_jit(scan_mode=fb_scan_mode)
-    eye_AA = np.eye(AA)
+    # A wildcard, index AA, has a zero row: it is a residue of no known kind.
+    eye_AA = np.eye(AA + 1, AA)
 
     # Step 2: For each bucket, build per-pair log_chi at each pair's t_est
     # (so chi and emissions live at the same t — coherent joint pair HMM)
@@ -2549,6 +2629,8 @@ def _process_pairs_batched(batch_pairs, chi_params, st, Q_lg, pi_lg, N,
                 # Per-pair per-domain match counts mc_p[d, a, b].
                 mc_p_d = np.einsum('md,ma,mb->dab', dom_m_post, anc_oh, desc_oh)
                 delta['dom_match_counts'] += mc_p_d
+                delta['dom_match_wild_counts'] += np.einsum(
+                    'md,ma,m->da', dom_m_post, anc_oh, desc_m == AA)
 
             # Stash per-pair (mc_p_d, t_p) for the batched HR call. Pairs
             # with n_match=0 still get pushed (zero mc); HR(0)=0 so they
@@ -2638,6 +2720,8 @@ def _process_pairs_batched(batch_pairs, chi_params, st, Q_lg, pi_lg, N,
                 class_match_contrib = np.einsum(
                     'tc,ta,tb->cab', w_dom_frag, anc_oh_m, desc_oh_m)
                 delta['class_match_counts'] += class_match_contrib
+                delta['class_match_wild_counts'] += np.einsum(
+                    'tc,ta,t->ca', w_dom_frag, anc_oh_m, desc_m == AA)
                 # delta['classdist_counts'][d, f, c] += Σ_t w[t, d, f, c]
                 delta['classdist_counts'] += w.sum(axis=0)
                 # cm_p (this pair) = same tensor as class_match_contrib —
@@ -2774,68 +2858,6 @@ def _process_pairs_batched(batch_pairs, chi_params, st, Q_lg, pi_lg, N,
 # Batched 2D E-step: unaligned (full pair HMM) via vmap
 # ============================================================
 
-# Module-level cache for JIT'd vmapped 2D FB
-_batched_fb_2d_jit_cache = None
-
-
-def _get_batched_fb_2d_jit():
-    """Lazily create and cache a JIT'd vmapped 2D E-step kernel."""
-    global _batched_fb_2d_jit_cache
-    if _batched_fb_2d_jit_cache is None:
-        import jax
-        import jax.numpy as _jnp
-        from tkfmixdom.jax.dp.hmm import forward_backward_2d, pair_hmm_emissions_per_domain
-
-        def _fb_2d_core(log_chi, st, xs, ys, real_Lxs, real_Lys,
-                        sub_matrices, pis, n_dom, n_frag,
-                        dom_m_mask, dom_i_mask, dom_d_mask, m_mask_f):
-            """Single-pair 2D FB + suff stat reduction (vmapped over batch)."""
-            jnp = _jnp  # capture in closure for vmap'd function
-
-            def _single(x, y, real_Lx, real_Ly):
-                A = sub_matrices.shape[-1]
-                log_emit = pair_hmm_emissions_per_domain(
-                    st, x, y, sub_matrices, pis, n_dom, n_frag)
-                log_prob, posteriors, expected_trans = forward_backward_2d(
-                    log_chi, st, x, y, None, None,
-                    log_emit_table=log_emit, real_Lx=real_Lx, real_Ly=real_Ly)
-
-                Lx_pad = x.shape[0]
-                Ly_pad = y.shape[0]
-
-                # One-hot encode sequences
-                X_oh = jax.nn.one_hot(x, A)  # (Lx_pad, A)
-                Y_oh = jax.nn.one_hot(y, A)  # (Ly_pad, A)
-
-                # Match counts: (n_dom, A, A)
-                # Three-step einsum to avoid cuBLAS autotuner issues under vmap
-                post_MM = posteriors[1:Lx_pad+1, 1:Ly_pad+1, :]  # (Lx_pad, Ly_pad, ns)
-                W_M = jnp.einsum('ijs,sd->dij', post_MM, dom_m_mask)  # (n_dom, Lx_pad, Ly_pad)
-                tmp_M = jnp.einsum('dij,ia->daj', W_M, X_oh)  # (n_dom, A, Ly_pad)
-                dom_match = jnp.einsum('daj,jb->dab', tmp_M, Y_oh)  # (n_dom, A, A)
-
-                # Insert counts: (n_dom, A)
-                post_I = posteriors[0:Lx_pad+1, 1:Ly_pad+1, :]  # (Lx_pad+1, Ly_pad, ns)
-                I_per_j = jnp.einsum('ijs,sd->dj', post_I, dom_i_mask)  # (n_dom, Ly_pad)
-                dom_insert = jnp.einsum('dj,ja->da', I_per_j, Y_oh)  # (n_dom, A)
-
-                # Delete counts: (n_dom, A)
-                post_D = posteriors[1:Lx_pad+1, 0:Ly_pad+1, :]  # (Lx_pad, Ly_pad+1, ns)
-                D_per_i = jnp.einsum('ijs,sd->di', post_D, dom_d_mask)  # (n_dom, Lx_pad)
-                dom_delete = jnp.einsum('di,ia->da', D_per_i, X_oh)  # (n_dom, A)
-
-                # Aggregate match counts: sum over domains
-                agg_match = dom_match.sum(axis=0)  # (A, A)
-
-                return log_prob, expected_trans, dom_match, dom_insert, dom_delete, agg_match
-
-            return jax.vmap(_single, in_axes=(0, 0, 0, 0))(xs, ys, real_Lxs, real_Lys)
-
-        _batched_fb_2d_jit_cache = jax.jit(_fb_2d_core,
-                                            static_argnames=('n_dom', 'n_frag'))
-    return _batched_fb_2d_jit_cache
-
-
 def _process_pairs_batched_2d(batch_pairs, chi_params, st, Q_lg, pi_lg, N,
                                dom_Qs=None, dom_pis=None, n_dom=1, n_frag=1,
                                params=None):
@@ -2945,6 +2967,7 @@ def _process_pairs_batched_2d(batch_pairs, chi_params, st, Q_lg, pi_lg, N,
         'n_files': 1,
         'match_counts': np.zeros((AA, AA)),
         'dom_match_counts': np.zeros((n_dom, AA, AA)),
+        'dom_match_wild_counts': np.zeros((n_dom, AA)),
         'dom_insert_counts': np.zeros((n_dom, AA)),
         'dom_delete_counts': np.zeros((n_dom, AA)),
         # Per-pair-t Holmes-Rubin sufficient stats (see 1D path comment).
@@ -3012,12 +3035,14 @@ def _process_pairs_batched_2d(batch_pairs, chi_params, st, Q_lg, pi_lg, N,
             n_dom, n_frag,
             dom_m_mask_j, dom_i_mask_j, dom_d_mask_j, m_mask_f_j)
 
-        log_probs, n_chis, dom_matches, dom_inserts, dom_deletes, agg_matches = results
+        (log_probs, n_chis, dom_matches, dom_wilds, dom_inserts, dom_deletes,
+         agg_matches) = results
 
         # Accumulate per-pair in float64 (skip NaN pairs from numerical issues)
         log_probs_np = np.asarray(log_probs)
         n_chis_np = np.asarray(n_chis)
         dom_matches_np = np.asarray(dom_matches)
+        dom_wilds_np = np.asarray(dom_wilds)
         dom_inserts_np = np.asarray(dom_inserts)
         dom_deletes_np = np.asarray(dom_deletes)
         agg_matches_np = np.asarray(agg_matches)
@@ -3032,6 +3057,7 @@ def _process_pairs_batched_2d(batch_pairs, chi_params, st, Q_lg, pi_lg, N,
             delta['n_pairs'] += 1
             delta['match_counts'] += agg_matches_np[i]
             delta['dom_match_counts'] += dom_matches_np[i]
+            delta['dom_match_wild_counts'] += dom_wilds_np[i]
             delta['dom_insert_counts'] += dom_inserts_np[i]
             delta['dom_delete_counts'] += dom_deletes_np[i]
             # Stash per-pair (mc_p_d, t_p) for the batched HR call. Each
@@ -3097,81 +3123,6 @@ def _extract_match_positions(states):
         elif s == 3:  # D
             i += 1
     return np.array(match_i, dtype=np.int32), np.array(match_j, dtype=np.int32)
-
-
-# Module-level cache for JIT'd vmapped match-aligned 2D FB
-_batched_fb_2d_match_aligned_cache = None
-
-
-def _get_batched_fb_2d_match_aligned_jit():
-    """Lazily create and cache a JIT'd vmapped match-aligned 2D E-step kernel."""
-    global _batched_fb_2d_match_aligned_cache
-    if _batched_fb_2d_match_aligned_cache is not None:
-        return _batched_fb_2d_match_aligned_cache
-
-    import jax
-    import jax.numpy as _jnp
-    from tkfmixdom.jax.dp.hmm import (
-        forward_backward_2d, pair_hmm_emissions_per_domain,
-        mask_emissions_match_aligned,
-    )
-
-    def _fb_2d_match_core(log_chi, st, xs, ys, real_Lxs, real_Lys,
-                          match_is, match_js, match_lens,
-                          sub_matrices, pis, n_dom, n_frag,
-                          dom_m_mask, dom_i_mask, dom_d_mask, m_mask_f):
-        """Single-pair match-aligned 2D FB + suff stat reduction (vmapped)."""
-        jnp = _jnp
-
-        def _single(x, y, real_Lx, real_Ly, mi, mj, mlen):
-            A = sub_matrices.shape[-1]
-            log_emit = pair_hmm_emissions_per_domain(
-                st, x, y, sub_matrices, pis, n_dom, n_frag)
-
-            # Apply match-aligned mask: constrain match states to alignment positions
-            # mi/mj are padded arrays; only use first mlen entries
-            mi_real = jnp.where(jnp.arange(mi.shape[0]) < mlen, mi, 0)
-            mj_real = jnp.where(jnp.arange(mj.shape[0]) < mlen, mj, 0)
-            log_emit = mask_emissions_match_aligned(log_emit, st, mi_real, mj_real)
-
-            log_prob, posteriors, expected_trans = forward_backward_2d(
-                log_chi, st, x, y, None, None,
-                log_emit_table=log_emit, real_Lx=real_Lx, real_Ly=real_Ly)
-
-            Lx_pad = x.shape[0]
-            Ly_pad = y.shape[0]
-
-            # One-hot encode sequences
-            X_oh = jax.nn.one_hot(x, A)  # (Lx_pad, A)
-            Y_oh = jax.nn.one_hot(y, A)  # (Ly_pad, A)
-
-            # Match counts: (n_dom, A, A)
-            post_MM = posteriors[1:Lx_pad+1, 1:Ly_pad+1, :]
-            W_M = jnp.einsum('ijs,sd->dij', post_MM, dom_m_mask)
-            tmp_M = jnp.einsum('dij,ia->daj', W_M, X_oh)
-            dom_match = jnp.einsum('daj,jb->dab', tmp_M, Y_oh)
-
-            # Insert counts: (n_dom, A)
-            post_I = posteriors[0:Lx_pad+1, 1:Ly_pad+1, :]
-            I_per_j = jnp.einsum('ijs,sd->dj', post_I, dom_i_mask)
-            dom_insert = jnp.einsum('dj,ja->da', I_per_j, Y_oh)
-
-            # Delete counts: (n_dom, A)
-            post_D = posteriors[1:Lx_pad+1, 0:Ly_pad+1, :]
-            D_per_i = jnp.einsum('ijs,sd->di', post_D, dom_d_mask)
-            dom_delete = jnp.einsum('di,ia->da', D_per_i, X_oh)
-
-            # Aggregate match counts
-            agg_match = dom_match.sum(axis=0)
-
-            return log_prob, expected_trans, dom_match, dom_insert, dom_delete, agg_match
-
-        return jax.vmap(_single, in_axes=(0, 0, 0, 0, 0, 0, 0))(
-            xs, ys, real_Lxs, real_Lys, match_is, match_js, match_lens)
-
-    _batched_fb_2d_match_aligned_cache = jax.jit(
-        _fb_2d_match_core, static_argnames=('n_dom', 'n_frag'))
-    return _batched_fb_2d_match_aligned_cache
 
 
 def _process_pairs_batched_match_aligned(batch_pairs, chi_params, st, Q_lg, pi_lg, N,
@@ -3262,6 +3213,7 @@ def _process_pairs_batched_match_aligned(batch_pairs, chi_params, st, Q_lg, pi_l
         'n_files': 1,
         'match_counts': np.zeros((AA, AA)),
         'dom_match_counts': np.zeros((n_dom, AA, AA)),
+        'dom_match_wild_counts': np.zeros((n_dom, AA)),
         'dom_insert_counts': np.zeros((n_dom, AA)),
         'dom_delete_counts': np.zeros((n_dom, AA)),
         'dom_W': np.zeros((n_dom, AA)),
@@ -3336,12 +3288,14 @@ def _process_pairs_batched_match_aligned(batch_pairs, chi_params, st, Q_lg, pi_l
             n_dom, n_frag,
             dom_m_mask_j, dom_i_mask_j, dom_d_mask_j, m_mask_f_j)
 
-        log_probs, n_chis, dom_matches, dom_inserts, dom_deletes, agg_matches = results
+        (log_probs, n_chis, dom_matches, dom_wilds, dom_inserts, dom_deletes,
+         agg_matches) = results
 
         # Accumulate per-pair in float64 (skip NaN pairs)
         log_probs_np = np.asarray(log_probs)
         n_chis_np = np.asarray(n_chis)
         dom_matches_np = np.asarray(dom_matches)
+        dom_wilds_np = np.asarray(dom_wilds)
         dom_inserts_np = np.asarray(dom_inserts)
         dom_deletes_np = np.asarray(dom_deletes)
         agg_matches_np = np.asarray(agg_matches)
@@ -3356,6 +3310,7 @@ def _process_pairs_batched_match_aligned(batch_pairs, chi_params, st, Q_lg, pi_l
             delta['n_pairs'] += 1
             delta['match_counts'] += agg_matches_np[i]
             delta['dom_match_counts'] += dom_matches_np[i]
+            delta['dom_match_wild_counts'] += dom_wilds_np[i]
             delta['dom_insert_counts'] += dom_inserts_np[i]
             delta['dom_delete_counts'] += dom_deletes_np[i]
             # Stash per-pair (mc_p_d, t_p) for the batched HR call.
@@ -3549,8 +3504,7 @@ def train(args):
         if saved_config.get('n_dom') != n_dom or saved_config.get('n_frag') != n_frag:
             _log(f"ERROR: checkpoint n_dom/n_frag mismatch. Use --fresh.")
             sys.exit(1)
-        if not suff_stats:
-            suff_stats = _zero_suff_stats(N, n_dom)
+        suff_stats = _resumed_suff_stats(suff_stats, N, n_dom)
         if getattr(args, 'rebuild_manifest', False):
             _log("  --rebuild-manifest: discarding cached manifest and budget files")
             _log("  Parameters and iteration count preserved")
@@ -3859,7 +3813,8 @@ def train(args):
             # Visit families round-robin, build cherry pairs on-the-fly,
             # take one pair per family per round. Freeze exact pair list.
             frozen_pairs = []
-            pair_cursors = {}  # fi -> next pair index to use
+            families_seen = set()
+            round_num = 0
 
             def _process_one_pair(fi, pair):
                 """Process a single pair from one file using cached StoIndex."""
@@ -3880,45 +3835,30 @@ def train(args):
                         else:
                             suff_stats[k] = suff_stats[k] + result[k]
 
-            # Iterate through shuffled family list, lazily building pairs.
-            # Take one pair from each family, then cycle back for seconds.
-            # Each family's cherry selection happens only when first visited.
-            budget_hit = False
-            family_idx = 0  # position in family_order
+            # One pair from each family per round, in the shuffled order, until the
+            # budget is spent or every pair is used. A family's cherries are
+            # selected when it is first visited, not up front.
             _log(f"  Starting lazy sampling over {len(family_order)} families...")
-
-            while not budget_hit and family_idx < len(family_order):
-                fi = family_order[family_idx]
-                family_idx += 1
-
-                # Lazily build pairs for this family
-                pairs = _get_pairs(fi)
-                if not pairs:
-                    continue
-
-                cursor = pair_cursors.get(fi, 0)
-                if cursor >= len(pairs):
-                    continue  # exhausted this family
-                pair = pairs[cursor]
-                pair_cursors[fi] = cursor + 1
-
+            budget_hit = False
+            for round_num, fi, pair in _round_robin_pairs(family_order, _get_pairs):
                 _process_one_pair(fi, pair)
                 frozen_pairs.append((fi, pair))
+                families_seen.add(fi)
 
                 # Progress
                 if len(frozen_pairs) <= 3 or len(frozen_pairs) % 20 == 0:
                     elapsed = time.monotonic() - e_step_start
-                    n_fams = len(pair_cursors)
                     _log(f"  E-step: {len(frozen_pairs)} pairs, "
-                         f"{n_fams} families, "
+                         f"{len(families_seen)} families, round {round_num}, "
                          f"LL={suff_stats['total_ll']:.1f} "
                          f"| budget: {elapsed:.1f}/{budget_limit_s:.0f}s")
 
                 # Budget cutoff
                 if time.monotonic() - e_step_start >= budget_limit_s:
                     budget_hit = True
+                    break
 
-            n_fams = len(set(fp[0] for fp in frozen_pairs))
+            n_fams = len(families_seen)
             if budget_hit:
                 _log(f"\n  *** Budget limit reached: "
                      f"{time.monotonic()-e_step_start:.1f}s >= {budget_limit_s:.0f}s")
@@ -4303,8 +4243,6 @@ def train(args):
             dom_S_new = np.zeros((n_dom, AA, AA))
             for dd in range(n_dom):
                 mc = suff_stats['dom_match_counts'][dd]
-                ic = suff_stats['dom_insert_counts'][dd]
-                dc = suff_stats['dom_delete_counts'][dd]
                 total_mc = mc.sum()
 
                 if total_mc < 1.0:
@@ -4314,12 +4252,7 @@ def train(args):
                     dom_S_new[dd] = params.get('dom_S_exch', np.tile(S_lg[None], (n_dom,1,1)))[dd]
                     continue
 
-                # V_i = match-anc + insert + delete character counts under
-                # the joint pair HMM (tkf.tex L755): every observable
-                # equilibrium-pi draw of character i. Match-position
-                # descendants enter via U column-sum inside
-                # m_step_subst_option1, NOT raw V.
-                V_d = mc.sum(axis=1) + ic + dc
+                V_d = _pi_draws(suff_stats, 'dom')[dd]
 
                 # W, U from Holmes-Rubin expected stats weighted by match counts
                 Q_old = params.get('dom_Qs', np.tile(Q_lg, (n_dom,1,1)))[dd]
@@ -5937,9 +5870,11 @@ def train_svi_bw(args):
             # single representative time t_rep (the per-pair-t
             # regression documented in
             # docs/per-pair-t-recidivism.md).
-            for key in ['dom_match_counts', 'dom_insert_counts', 'dom_delete_counts',
+            for key in ['dom_match_counts', 'dom_match_wild_counts',
+                        'dom_insert_counts', 'dom_delete_counts',
                         'dom_W', 'dom_U',
-                        'class_match_counts', 'class_insert_counts',
+                        'class_match_counts', 'class_match_wild_counts',
+                        'class_insert_counts',
                         'class_delete_counts', 'classdist_counts',
                         'class_W', 'class_U']:
                 if key in batch_suff:
@@ -6217,25 +6152,13 @@ def train_svi_bw(args):
             # paths see numerically identical sufficient statistics.
             for dd in range(n_dom):
                 mc = ss['dom_match_counts'][dd]
-                ic = ss['dom_insert_counts'][dd]
-                dc = ss['dom_delete_counts'][dd]
                 total_mc = mc.sum()
                 if total_mc < 1.0:
                     dom_Qs_new[dd] = params.get('dom_Qs', np.tile(Q_lg, (n_dom,1,1)))[dd]
                     dom_pis_new[dd] = params.get('dom_pis', np.tile(pi_lg, (n_dom,1)))[dd]
                     dom_S_new[dd] = params.get('dom_S_exch', np.tile(S_lg[None], (n_dom,1,1)))[dd]
                     continue
-                # V_d is the equilibrium-character composition count under
-                # the joint pair HMM P(x, y | t): every position where a
-                # residue is an i.i.d. pi-draw contributes. The ancestral
-                # residues at match positions (mc.sum(axis=1)[a]) AND at
-                # delete positions (dc[a]) are pi-draws at time 0; the
-                # descendant residues at insert positions (ic[b]) are
-                # pi-draws at the time of insertion. See tkf.tex L755.
-                # (Match-position descendants are CTMC bridge endpoints,
-                # contributing via U_col_sum inside m_step_subst_option1's
-                # V_prime construction, NOT raw V.)
-                V_d = mc.sum(axis=1) + ic + dc
+                V_d = _pi_draws(ss, 'dom')[dd]
                 Q_old = params.get('dom_Qs', np.tile(Q_lg, (n_dom,1,1)))[dd]
                 pi_old = params.get('dom_pis', np.tile(pi_lg, (n_dom,1)))[dd]
                 # Prefer per-pair-t-aggregated W/U from the batched E-step
@@ -6349,15 +6272,6 @@ def train_svi_bw(args):
                 if 'class_match_counts' in ss:
                     from tkfmixdom.jax.core.ctmc import holmes_rubin_expected_stats
                     cm = np.array(ss['class_match_counts'])    # (C, A, A)
-                    ci = np.array(ss['class_insert_counts'])   # (C, A)
-                    # class_delete_counts mirrors dom_delete_counts in the
-                    # MixDom1 path: V = insert + delete counts is the
-                    # equilibrium-character count for the per-class pi
-                    # M-step. Older checkpoints may not have it; fall back
-                    # to zeros (degrades gracefully to the previous, biased
-                    # behavior, but new training accumulates it correctly).
-                    cd_del = np.array(ss.get(
-                        'class_delete_counts', np.zeros_like(ci)))  # (C, A)
                     S_old = np.array(params['class_S_exch'])   # (C, A, A)
                     pi_old = np.array(params['class_pis'])     # (C, A)
 
@@ -6394,10 +6308,7 @@ def train_svi_bw(args):
                     from tkfmixdom.jax.core.ctmc import m_step_subst_option1
                     from tkfmixdom.jax.train.restricted_mstep import (
                         class_mixture_mstep)
-                    cm_anc = cm.sum(axis=2)  # (C, A): match-pos ancestor count per class
-                    V_per_class = np.stack(
-                        [cm_anc[cc] + ci[cc] + cd_del[cc]
-                         for cc in range(n_cls)], axis=0)
+                    V_per_class = _pi_draws(ss, 'class')
                     S_lg = (np.array(Q_lg / np.maximum(
                                 np.array(pi_lg)[None, :], 1e-30))
                             * (1.0 - np.eye(AA)))

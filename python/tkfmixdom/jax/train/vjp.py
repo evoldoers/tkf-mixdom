@@ -20,8 +20,9 @@ import jax.numpy as jnp
 from ..core.params import S, M, I, D, E, tkf91_trans, tkf92_trans
 from ..core.bdi import score_derivatives, transition_count_groups
 from ..core.ctmc import transition_matrix, ctmc_log_prior
-from ..dp.hmm import forward_2d, forward_backward_2d, safe_log
+from ..dp.hmm import forward_backward_2d, forward_log_prob_2d, safe_log
 from ..models.mixdom import build_nested_trans, state_types as mixdom_state_types
+from ..util.padding import pad_pair
 
 
 def _emission_gradient(posteriors, state_types, sub_matrix, pi, x_seq, y_seq):
@@ -45,14 +46,23 @@ def _emission_gradient(posteriors, state_types, sub_matrix, pi, x_seq, y_seq):
 
     # Scatter match weights into A×A matrix using sequence indices
     # match_counts[a,b] = Σ_{i,j: x[i]=a, y[j]=b} match_weights[i,j]
+    # A wildcard (index A) is emitted with probability 1, so it has a row and a
+    # column of its own that are dropped: it says nothing about sub_matrix.
     x_idx = x_seq[:, None].astype(jnp.int32)  # (Lx, 1)
     y_idx = y_seq[None, :].astype(jnp.int32)  # (1, Ly)
-    flat_idx = x_idx * A + y_idx  # (Lx, Ly)
-    match_counts = jnp.zeros(A * A).at[flat_idx.ravel()].add(
-        match_weights.ravel()).reshape(A, A)
+    match_counts = jnp.zeros((A + 1, A + 1)).at[x_idx, y_idx].add(
+        match_weights)[:A, :A]
 
     # d(log P)/d(sub[a,b]) = match_counts[a,b] / sub[a,b]
     return match_counts / jnp.maximum(sub_matrix, 1e-30)
+
+
+def _with_wildcard(class_subs, class_pis):
+    """Per-class probabilities with a wildcard symbol (index A) emitted with
+    probability 1, as every Forward has it. Indexing the bare arrays with a
+    wildcard is clamped inside a jit, which scores it as the last residue."""
+    return (jnp.pad(class_subs, ((0, 0), (0, 1), (0, 1)), constant_values=1.0),
+            jnp.pad(class_pis, ((0, 0), (0, 1)), constant_values=1.0))
 
 
 def _pi_emission_gradient(posteriors, state_types, pi, x_seq, y_seq):
@@ -88,25 +98,25 @@ def _pi_emission_gradient(posteriors, state_types, pi, x_seq, y_seq):
     m_post_ij = jnp.sum(posteriors[1:Lx+1, 1:Ly+1, :] * is_M[None, None, :],
                          axis=2)  # (Lx, Ly)
     m_per_i = jnp.sum(m_post_ij, axis=1)  # (Lx,) — posterior summed over j
-    match_count_per_a = jnp.zeros(A).at[x_seq.astype(jnp.int32)].add(m_per_i)
+    # The last slot collects wildcards, coded A or -1, and is dropped.
+    match_count_per_a = jnp.zeros(A + 1).at[x_seq.astype(jnp.int32)].add(m_per_i)
 
     # Insert: pi[y[j-1]] factor at (i ∈ [0,Lx], j ∈ [1,Ly])
     ins_post_ij = jnp.sum(posteriors[0:Lx+1, 1:Ly+1, :] * is_I[None, None, :],
                            axis=2)  # (Lx+1, Ly)
     ins_per_j = jnp.sum(ins_post_ij, axis=0)  # (Ly,) — summed over i
-    ins_count_per_a = jnp.zeros(A).at[y_seq.astype(jnp.int32)].add(ins_per_j)
+    ins_count_per_a = jnp.zeros(A + 1).at[y_seq.astype(jnp.int32)].add(ins_per_j)
 
     # Delete: pi[x[i-1]] factor at (i ∈ [1,Lx], j ∈ [0,Ly])
     del_post_ij = jnp.sum(posteriors[1:Lx+1, 0:Ly+1, :] * is_D[None, None, :],
                            axis=2)  # (Lx, Ly+1)
     del_per_i = jnp.sum(del_post_ij, axis=1)  # (Lx,) — summed over j
-    del_count_per_a = jnp.zeros(A).at[x_seq.astype(jnp.int32)].add(del_per_i)
+    del_count_per_a = jnp.zeros(A + 1).at[x_seq.astype(jnp.int32)].add(del_per_i)
 
-    return (match_count_per_a + ins_count_per_a + del_count_per_a) / \
+    return (match_count_per_a + ins_count_per_a + del_count_per_a)[:A] / \
            jnp.maximum(pi, 1e-30)
 
 
-@jax.checkpoint
 def tkf91_log_prob(ins_rate, del_rate, t, Q, pi, x_seq, y_seq):
     """Compute log P(x, y | lambda, mu, t, Q, pi) under TKF91.
 
@@ -123,12 +133,20 @@ def tkf91_log_prob(ins_rate, del_rate, t, Q, pi, x_seq, y_seq):
     is what was blowing up Adam d3f2 / d3f3 on 11 GB GPUs (per
     project_gradient_checkpointing.md, 2026-04).
     """
+    return _tkf91_log_prob(
+        ins_rate, del_rate, t, Q, pi, *pad_pair(x_seq, y_seq))
+
+
+@jax.jit
+@jax.checkpoint
+def _tkf91_log_prob(ins_rate, del_rate, t, Q, pi, x_seq, y_seq, Lx, Ly):
+    """On sequences already padded to a bin, with real lengths Lx, Ly."""
     sub_matrix = transition_matrix(Q, t)
-    return _tkf91_dp(ins_rate, del_rate, t, sub_matrix, pi, x_seq, y_seq)
+    return _tkf91_dp(ins_rate, del_rate, t, sub_matrix, pi, x_seq, y_seq, Lx, Ly)
 
 
 @jax.custom_vjp
-def _tkf91_dp(ins_rate, del_rate, t, sub_matrix, pi, x_seq, y_seq):
+def _tkf91_dp(ins_rate, del_rate, t, sub_matrix, pi, x_seq, y_seq, Lx, Ly):
     """Inner DP with custom VJP for structural params only.
 
     sub_matrix is treated as a leaf (no custom gradient) — its gradient
@@ -136,15 +154,18 @@ def _tkf91_dp(ins_rate, del_rate, t, sub_matrix, pi, x_seq, y_seq):
     """
     log_trans = safe_log(tkf91_trans(ins_rate, del_rate, t))
     state_types = jnp.array([S, M, I, D, E])
-    log_prob, _ = forward_2d(log_trans, state_types, x_seq, y_seq, sub_matrix, pi)
+    log_prob = forward_log_prob_2d(
+        log_trans, state_types, x_seq, y_seq, sub_matrix, pi,
+        real_Lx=Lx, real_Ly=Ly)
     return log_prob
 
 
-def _tkf91_dp_fwd(ins_rate, del_rate, t, sub_matrix, pi, x_seq, y_seq):
+def _tkf91_dp_fwd(ins_rate, del_rate, t, sub_matrix, pi, x_seq, y_seq, Lx, Ly):
     log_trans = safe_log(tkf91_trans(ins_rate, del_rate, t))
     state_types = jnp.array([S, M, I, D, E])
     log_prob, posteriors, n_trans = forward_backward_2d(
-        log_trans, state_types, x_seq, y_seq, sub_matrix, pi)
+        log_trans, state_types, x_seq, y_seq, sub_matrix, pi,
+        real_Lx=Lx, real_Ly=Ly)
     # Compute d(log P)/d(sub_matrix) and d(log P)/d(pi) from FB posteriors.
     # The sub_matrix gradient covers the chain through P(t) emissions; the
     # pi gradient covers the per-character pi[a] factor in M / I / D states.
@@ -187,39 +208,49 @@ def _tkf91_dp_bwd(res, g):
         return jnp.sum(n_trans * safe_log(tkf91_trans(ins_rate, del_rate, t_)))
     d_t = jax.grad(_chi_q_at_t)(t)
 
-    # 7 args: ins_rate, del_rate, t, sub_matrix, pi, x_seq, y_seq
-    return (g * d_lambda, g * d_mu, g * d_t, g * d_sub, g * d_pi, None, None)
+    # 9 args: ins_rate, del_rate, t, sub_matrix, pi, x_seq, y_seq, Lx, Ly
+    return (g * d_lambda, g * d_mu, g * d_t, g * d_sub, g * d_pi, None, None, None, None)
 
 
 _tkf91_dp.defvjp(_tkf91_dp_fwd, _tkf91_dp_bwd)
 
 
-@jax.checkpoint
 def tkf91_log_prob_cond(ins_rate, del_rate, t, Q, pi, x_seq, y_seq):
     """Compute log P(x, y | |ancestor|, params) under TKF91.
 
     Conditioned on ancestor length. Differentiable w.r.t. all params.
     @jax.checkpoint: see tkf91_log_prob docstring for memory rationale.
     """
+    return _tkf91_log_prob_cond(
+        ins_rate, del_rate, t, Q, pi, *pad_pair(x_seq, y_seq))
+
+
+@jax.jit
+@jax.checkpoint
+def _tkf91_log_prob_cond(ins_rate, del_rate, t, Q, pi, x_seq, y_seq, Lx, Ly):
+    """On sequences already padded to a bin, with real lengths Lx, Ly."""
     sub_matrix = transition_matrix(Q, t)
-    return _tkf91_cond_dp(ins_rate, del_rate, t, sub_matrix, pi, x_seq, y_seq)
+    return _tkf91_cond_dp(ins_rate, del_rate, t, sub_matrix, pi, x_seq, y_seq, Lx, Ly)
 
 
 @jax.custom_vjp
-def _tkf91_cond_dp(ins_rate, del_rate, t, sub_matrix, pi, x_seq, y_seq):
+def _tkf91_cond_dp(ins_rate, del_rate, t, sub_matrix, pi, x_seq, y_seq, Lx, Ly):
     from ..core.params import tkf91_trans_cond
     log_trans = safe_log(tkf91_trans_cond(ins_rate, del_rate, t))
     state_types = jnp.array([S, M, I, D, E])
-    log_prob, _ = forward_2d(log_trans, state_types, x_seq, y_seq, sub_matrix, pi)
+    log_prob = forward_log_prob_2d(
+        log_trans, state_types, x_seq, y_seq, sub_matrix, pi,
+        real_Lx=Lx, real_Ly=Ly)
     return log_prob
 
 
-def _tkf91_cond_dp_fwd(ins_rate, del_rate, t, sub_matrix, pi, x_seq, y_seq):
+def _tkf91_cond_dp_fwd(ins_rate, del_rate, t, sub_matrix, pi, x_seq, y_seq, Lx, Ly):
     from ..core.params import tkf91_trans_cond
     log_trans = safe_log(tkf91_trans_cond(ins_rate, del_rate, t))
     state_types = jnp.array([S, M, I, D, E])
     log_prob, posteriors, n_trans = forward_backward_2d(
-        log_trans, state_types, x_seq, y_seq, sub_matrix, pi)
+        log_trans, state_types, x_seq, y_seq, sub_matrix, pi,
+        real_Lx=Lx, real_Ly=Ly)
     d_sub = _emission_gradient(posteriors, state_types, sub_matrix, pi, x_seq, y_seq)
     d_pi = _pi_emission_gradient(posteriors, state_types, pi, x_seq, y_seq)
     return log_prob, (n_trans, d_sub, d_pi, ins_rate, del_rate, t)
@@ -243,13 +274,12 @@ def _tkf91_cond_dp_bwd(res, g):
         return jnp.sum(n_trans * safe_log(
             tkf91_trans_cond(ins_rate, del_rate, t_)))
     d_t = jax.grad(_chi_q_at_t)(t)
-    return (g * d_lambda, g * d_mu, g * d_t, g * d_sub, g * d_pi, None, None)
+    return (g * d_lambda, g * d_mu, g * d_t, g * d_sub, g * d_pi, None, None, None, None)
 
 
 _tkf91_cond_dp.defvjp(_tkf91_cond_dp_fwd, _tkf91_cond_dp_bwd)
 
 
-@jax.checkpoint
 def tkf92_log_prob(ins_rate, del_rate, t, ext, Q, pi, x_seq, y_seq):
     """Compute log P(x, y | lambda, mu, t, ext, Q, pi) under TKF92.
 
@@ -257,23 +287,34 @@ def tkf92_log_prob(ins_rate, del_rate, t, ext, Q, pi, x_seq, y_seq):
     Q, pi (autograd through expm).
     @jax.checkpoint: see tkf91_log_prob docstring for memory rationale.
     """
+    return _tkf92_log_prob(
+        ins_rate, del_rate, t, ext, Q, pi, *pad_pair(x_seq, y_seq))
+
+
+@jax.jit
+@jax.checkpoint
+def _tkf92_log_prob(ins_rate, del_rate, t, ext, Q, pi, x_seq, y_seq, Lx, Ly):
+    """On sequences already padded to a bin, with real lengths Lx, Ly."""
     sub_matrix = transition_matrix(Q, t)
-    return _tkf92_dp(ins_rate, del_rate, t, ext, sub_matrix, pi, x_seq, y_seq)
+    return _tkf92_dp(ins_rate, del_rate, t, ext, sub_matrix, pi, x_seq, y_seq, Lx, Ly)
 
 
 @jax.custom_vjp
-def _tkf92_dp(ins_rate, del_rate, t, ext, sub_matrix, pi, x_seq, y_seq):
+def _tkf92_dp(ins_rate, del_rate, t, ext, sub_matrix, pi, x_seq, y_seq, Lx, Ly):
     log_trans = safe_log(tkf92_trans(ins_rate, del_rate, t, ext))
     state_types = jnp.array([S, M, I, D, E])
-    log_prob, _ = forward_2d(log_trans, state_types, x_seq, y_seq, sub_matrix, pi)
+    log_prob = forward_log_prob_2d(
+        log_trans, state_types, x_seq, y_seq, sub_matrix, pi,
+        real_Lx=Lx, real_Ly=Ly)
     return log_prob
 
 
-def _tkf92_dp_fwd(ins_rate, del_rate, t, ext, sub_matrix, pi, x_seq, y_seq):
+def _tkf92_dp_fwd(ins_rate, del_rate, t, ext, sub_matrix, pi, x_seq, y_seq, Lx, Ly):
     log_trans = safe_log(tkf92_trans(ins_rate, del_rate, t, ext))
     state_types = jnp.array([S, M, I, D, E])
     log_prob, posteriors, n_trans = forward_backward_2d(
-        log_trans, state_types, x_seq, y_seq, sub_matrix, pi)
+        log_trans, state_types, x_seq, y_seq, sub_matrix, pi,
+        real_Lx=Lx, real_Ly=Ly)
     d_sub = _emission_gradient(posteriors, state_types, sub_matrix, pi, x_seq, y_seq)
     d_pi = _pi_emission_gradient(posteriors, state_types, pi, x_seq, y_seq)
     return log_prob, (n_trans, d_sub, d_pi, ins_rate, del_rate, t, ext)
@@ -323,7 +364,7 @@ def _tkf92_dp_bwd(res, g):
     d_t = jax.grad(_chi_q_at_t)(t)
 
     # 8 args: ins, del, t, ext, sub_matrix, pi, x, y
-    return (g * d_lambda, g * d_mu, g * d_t, g * d_ext, g * d_sub, g * d_pi, None, None)
+    return (g * d_lambda, g * d_mu, g * d_t, g * d_ext, g * d_sub, g * d_pi, None, None, None, None)
 
 
 _tkf92_dp.defvjp(_tkf92_dp_fwd, _tkf92_dp_bwd)
@@ -347,7 +388,6 @@ def _chi_weighted_loglik(main_ins_rate, main_del_rate, t,
     return jnp.sum(n_chi * log_chi)
 
 
-@jax.checkpoint
 def mixdom_log_prob(main_ins_rate, main_del_rate, t,
                     dom_ins_rates, dom_del_rates, dom_weights,
                     frag_weights, ext_rates,
@@ -378,18 +418,29 @@ def mixdom_log_prob(main_ins_rate, main_del_rate, t,
     Returns:
         log_prob: scalar log-likelihood
     """
+    return _mixdom_log_prob(
+        main_ins_rate, main_del_rate, t, dom_ins_rates, dom_del_rates,
+        dom_weights, frag_weights, ext_rates, Q, pi, *pad_pair(x_seq, y_seq))
+
+
+@jax.jit
+@jax.checkpoint
+def _mixdom_log_prob(main_ins_rate, main_del_rate, t, dom_ins_rates,
+                     dom_del_rates, dom_weights, frag_weights, ext_rates, Q,
+                     pi, x_seq, y_seq, Lx, Ly):
+    """On sequences already padded to a bin, with real lengths Lx, Ly."""
     sub_matrix = transition_matrix(Q, t)
     return _mixdom_dp(main_ins_rate, main_del_rate, t,
                       dom_ins_rates, dom_del_rates, dom_weights,
                       frag_weights, ext_rates,
-                      sub_matrix, pi, x_seq, y_seq)
+                      sub_matrix, pi, x_seq, y_seq, Lx, Ly)
 
 
 @jax.custom_vjp
 def _mixdom_dp(main_ins_rate, main_del_rate, t,
                dom_ins_rates, dom_del_rates, dom_weights,
                frag_weights, ext_rates,
-               sub_matrix, pi, x_seq, y_seq):
+               sub_matrix, pi, x_seq, y_seq, Lx, Ly):
     """Inner MixDom1 DP with custom VJP. sub_matrix is treated as a leaf."""
     chi, _ = build_nested_trans(main_ins_rate, main_del_rate, t,
                                 dom_ins_rates, dom_del_rates, dom_weights,
@@ -398,14 +449,16 @@ def _mixdom_dp(main_ins_rate, main_del_rate, t,
     n_frag = frag_weights.shape[1]
     st = mixdom_state_types(n_dom, n_frag)
     log_chi = safe_log(chi)
-    log_prob, _ = forward_2d(log_chi, st, x_seq, y_seq, sub_matrix, pi)
+    log_prob = forward_log_prob_2d(
+        log_chi, st, x_seq, y_seq, sub_matrix, pi,
+        real_Lx=Lx, real_Ly=Ly)
     return log_prob
 
 
 def _mixdom_dp_fwd(main_ins_rate, main_del_rate, t,
                    dom_ins_rates, dom_del_rates, dom_weights,
                    frag_weights, ext_rates,
-                   sub_matrix, pi, x_seq, y_seq):
+                   sub_matrix, pi, x_seq, y_seq, Lx, Ly):
     """Forward: build chi, run FB, save n_chi + emission gradient inputs."""
     chi, _ = build_nested_trans(main_ins_rate, main_del_rate, t,
                                 dom_ins_rates, dom_del_rates, dom_weights,
@@ -415,7 +468,8 @@ def _mixdom_dp_fwd(main_ins_rate, main_del_rate, t,
     st = mixdom_state_types(n_dom, n_frag)
     log_chi = safe_log(chi)
     log_prob, posteriors, n_chi = forward_backward_2d(
-        log_chi, st, x_seq, y_seq, sub_matrix, pi)
+        log_chi, st, x_seq, y_seq, sub_matrix, pi,
+        real_Lx=Lx, real_Ly=Ly)
     d_sub = _emission_gradient(posteriors, st, sub_matrix, pi, x_seq, y_seq)
     d_pi = _pi_emission_gradient(posteriors, st, pi, x_seq, y_seq)
     res = (n_chi, d_sub, d_pi,
@@ -452,7 +506,7 @@ def _mixdom_dp_bwd(res, g):
     #          sub_matrix, pi, x_seq, y_seq
     return (g * g0, g * g1, g * g2,
             g * g3, g * g4, g * g5, g * g6, g * g7,
-            g * d_sub, g * d_pi, None, None)
+            g * d_sub, g * d_pi, None, None, None, None)
 
 
 _mixdom_dp.defvjp(_mixdom_dp_fwd, _mixdom_dp_bwd)
@@ -583,11 +637,12 @@ def _mixdom2_emission_counts(class_subs, class_pis, class_dist,
     x_at_i = jnp.concatenate([jnp.array([0], dtype=x_pad.dtype), x_pad])
     y_at_j = jnp.concatenate([jnp.array([0], dtype=y_pad.dtype), y_pad])
 
-    pi_x = class_pis[:, x_at_i]                         # (C, Lx+1)
-    P_xy = class_subs[:, x_at_i, :][:, :, y_at_j]       # (C, Lx+1, Ly+1)
+    subs, pis = _with_wildcard(class_subs, class_pis)
+    pi_x = pis[:, x_at_i]                               # (C, Lx+1)
+    P_xy = subs[:, x_at_i, :][:, :, y_at_j]             # (C, Lx+1, Ly+1)
     f_M = pi_x[:, :, None] * P_xy                       # (C, Lx+1, Ly+1)
-    f_I = class_pis[:, y_at_j][:, None, :]              # (C, 1, Ly+1)
-    f_D = class_pis[:, x_at_i][:, :, None]              # (C, Lx+1, 1)
+    f_I = pis[:, y_at_j][:, None, :]                    # (C, 1, Ly+1)
+    f_D = pi_x[:, :, None]                              # (C, Lx+1, 1)
 
     # Per-class per-(i, j) post-weighted contribution per type.
     cdc_M = jnp.einsum('ijdf,dfc->ijc', ratio_df_M, cd)
@@ -624,7 +679,6 @@ def _mixdom2_emission_counts(class_subs, class_pis, class_dist,
     return mc_c, V_c_linear, classdist_counts
 
 
-@jax.checkpoint
 def mixdom2_log_prob(main_ins_rate, main_del_rate, t,
                      dom_ins_rates, dom_del_rates, dom_weights,
                      frag_weights, ext_rates,
@@ -666,6 +720,19 @@ def mixdom2_log_prob(main_ins_rate, main_del_rate, t,
         class_dist: (D, F, C) per-(d, f) class mixing distribution.
         x_seq, y_seq: integer sequences (no padding required).
     """
+    return _mixdom2_log_prob(
+        main_ins_rate, main_del_rate, t, dom_ins_rates, dom_del_rates,
+        dom_weights, frag_weights, ext_rates, class_pis, class_S_exch,
+        class_dist, *pad_pair(x_seq, y_seq))
+
+
+@jax.jit
+@jax.checkpoint
+def _mixdom2_log_prob(main_ins_rate, main_del_rate, t, dom_ins_rates,
+                      dom_del_rates, dom_weights, frag_weights, ext_rates,
+                      class_pis, class_S_exch, class_dist, x_seq, y_seq, Lx,
+                      Ly):
+    """On sequences already padded to a bin, with real lengths Lx, Ly."""
     # Outer wrapper: build per-class subs OUTSIDE the custom VJP. Autograd
     # through this builder handles d/d class_S_exch and the expm-mediated
     # part of d/d class_pis (i.e. the chain class_pis → Q_c → P_c). The
@@ -676,7 +743,7 @@ def mixdom2_log_prob(main_ins_rate, main_del_rate, t,
                         dom_ins_rates, dom_del_rates, dom_weights,
                         frag_weights, ext_rates,
                         class_subs, class_pis, class_dist,
-                        x_seq, y_seq)
+                        x_seq, y_seq, Lx, Ly)
 
 
 @jax.custom_vjp
@@ -684,7 +751,7 @@ def _mixdom2_dp(main_ins_rate, main_del_rate, t,
                  dom_ins_rates, dom_del_rates, dom_weights,
                  frag_weights, ext_rates,
                  class_subs, class_pis, class_dist,
-                 x_seq, y_seq):
+                 x_seq, y_seq, Lx, Ly):
     """Inner DP with custom VJP. class_subs is a LEAF (no custom grad);
     its gradient flows through autograd in the outer wrapper via
     _build_class_subs → expm. class_pis is also an input to this inner
@@ -694,9 +761,7 @@ def _mixdom2_dp(main_ins_rate, main_del_rate, t,
     outer wrapper's autograd through _build_class_subs adds the
     expm-chain contribution.
     """
-    from ..dp.hmm import (NEG_INF, _emit_mask, _find_e_idx,
-                           _forward_2d_core_diag, _pad_seq, _pad_to_bin,
-                           pair_hmm_emissions_per_class)
+    from ..dp.hmm import pair_hmm_emissions_per_class
 
     chi, _ = build_nested_trans(main_ins_rate, main_del_rate, t,
                                 dom_ins_rates, dom_del_rates, dom_weights,
@@ -706,34 +771,23 @@ def _mixdom2_dp(main_ins_rate, main_del_rate, t,
     st = mixdom_state_types(n_dom, n_frag)
     log_chi = safe_log(chi)
 
-    Lx = x_seq.shape[0]
-    Ly = y_seq.shape[0]
-    Lx_pad = _pad_to_bin(Lx)
-    Ly_pad = _pad_to_bin(Ly)
-    x_pad = _pad_seq(x_seq, Lx_pad)
-    y_pad = _pad_seq(y_seq, Ly_pad)
-
     emit = pair_hmm_emissions_per_class(
-        st, x_pad, y_pad, class_subs, class_pis, class_dist, n_dom, n_frag)
-    mask = _emit_mask(Lx, Ly, Lx_pad, Ly_pad, st.shape[0])
-    emit = jnp.where(mask, emit, NEG_INF)
+        st, x_seq, y_seq, class_subs, class_pis, class_dist, n_dom, n_frag)
 
-    log_prob_pad, F_pad = _forward_2d_core_diag(log_chi, st, emit, Lx_pad, Ly_pad)
-    e_idx = _find_e_idx(st)
-    log_prob = jax.nn.logsumexp(F_pad[Lx, Ly, :] + log_chi[:, e_idx])
-    return log_prob
+    return forward_log_prob_2d(
+        log_chi, st, x_seq, y_seq, None, None, log_emit_table=emit,
+        real_Lx=Lx, real_Ly=Ly)
 
 
 def _mixdom2_dp_fwd(main_ins_rate, main_del_rate, t,
                       dom_ins_rates, dom_del_rates, dom_weights,
                       frag_weights, ext_rates,
                       class_subs, class_pis, class_dist,
-                      x_seq, y_seq):
+                      x_seq, y_seq, Lx, Ly):
     """Forward: build chi, emit (using class_subs leaf), run FB for
     n_chi + posteriors. Save residuals for bwd.
     """
-    from ..dp.hmm import (NEG_INF, _emit_mask, _pad_seq, _pad_to_bin,
-                           forward_backward_2d, pair_hmm_emissions_per_class)
+    from ..dp.hmm import pair_hmm_emissions_per_class
 
     chi, _ = build_nested_trans(main_ins_rate, main_del_rate, t,
                                 dom_ins_rates, dom_del_rates, dom_weights,
@@ -743,23 +797,14 @@ def _mixdom2_dp_fwd(main_ins_rate, main_del_rate, t,
     st = mixdom_state_types(n_dom, n_frag)
     log_chi = safe_log(chi)
 
-    Lx = x_seq.shape[0]
-    Ly = y_seq.shape[0]
-    Lx_pad = _pad_to_bin(Lx)
-    Ly_pad = _pad_to_bin(Ly)
-    x_pad = _pad_seq(x_seq, Lx_pad)
-    y_pad = _pad_seq(y_seq, Ly_pad)
-
     emit = pair_hmm_emissions_per_class(
-        st, x_pad, y_pad, class_subs, class_pis, class_dist, n_dom, n_frag)
-    mask = _emit_mask(Lx, Ly, Lx_pad, Ly_pad, st.shape[0])
-    emit = jnp.where(mask, emit, NEG_INF)
+        st, x_seq, y_seq, class_subs, class_pis, class_dist, n_dom, n_frag)
 
     log_prob, posteriors, n_chi = forward_backward_2d(
-        log_chi, st, x_pad, y_pad, sub_matrix=jnp.eye(1), pi=jnp.ones(1),
-        log_emit_table=emit, real_Lx=Lx, real_Ly=Ly)
+        log_chi, st, x_seq, y_seq, None, None, log_emit_table=emit,
+        real_Lx=Lx, real_Ly=Ly)
 
-    res = (n_chi, posteriors, emit, x_pad, y_pad, Lx, Ly,
+    res = (n_chi, posteriors, emit, x_seq, y_seq, Lx, Ly,
            main_ins_rate, main_del_rate, t,
            dom_ins_rates, dom_del_rates, dom_weights,
            frag_weights, ext_rates,
@@ -809,12 +854,12 @@ def _mixdom2_dp_bwd(res, g):
     g_class_pis_linear = V_c_linear / jnp.maximum(class_pis, 1e-30)
     g_class_dist = cd_count / jnp.maximum(class_dist, 1e-30)
 
-    # 13 args: main_ins, main_del, t, dom_ins, dom_del, dom_w, frag_w,
-    # ext, class_subs, class_pis, class_dist, x_seq, y_seq
+    # 15 args: main_ins, main_del, t, dom_ins, dom_del, dom_w, frag_w,
+    # ext, class_subs, class_pis, class_dist, x_seq, y_seq, Lx, Ly
     return (g * g0, g * g1, g * g2,
             g * g3, g * g4, g * g5, g * g6, g * g7,
             g * g_class_subs, g * g_class_pis_linear, g * g_class_dist,
-            None, None)
+            None, None, None, None)
 
 
 _mixdom2_dp.defvjp(_mixdom2_dp_fwd, _mixdom2_dp_bwd)
@@ -1278,9 +1323,10 @@ def _mixdom2_emission_counts_constrained(class_subs, class_pis, class_dist,
 
     cd = class_dist  # (D, F, C)
 
-    pi_x = class_pis[:, anc_chars]                          # (C, L)
-    pi_y = class_pis[:, desc_chars]                         # (C, L)
-    P_xy = class_subs[:, anc_chars, desc_chars]             # (C, L)
+    subs, pis = _with_wildcard(class_subs, class_pis)
+    pi_x = pis[:, anc_chars]                                # (C, L)
+    pi_y = pis[:, desc_chars]                               # (C, L)
+    P_xy = subs[:, anc_chars, desc_chars]                   # (C, L)
     f_M = pi_x * P_xy                                       # (C, L)
     f_I = pi_y                                              # (C, L)
     f_D = pi_x                                              # (C, L)

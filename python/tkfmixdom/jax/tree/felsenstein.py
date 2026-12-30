@@ -9,8 +9,18 @@ import numpy as np
 
 from ..util.io import TreeNode, parse_newick, tree_to_adjacency
 from ..core.ctmc import transition_matrix
-from ..dp.hmm import forward_2d, safe_log
+from ..dp.hmm import forward_log_prob_2d, safe_log
 from ..core.params import tkf91_trans, S, M, I, D, E
+
+
+def leaf_table(alphabet_size):
+    """The likelihood of each true residue given what a leaf shows.
+
+    Row ``c`` is one-hot at residue ``c``. The last row, which both a wildcard
+    (``alphabet_size``) and a gap (-1) index, is all ones: neither says
+    anything about the residue.
+    """
+    return np.vstack([np.eye(alphabet_size), np.ones(alphabet_size)])
 
 
 def felsenstein_pruning(tree_root, leaf_seqs, Q, pi):
@@ -36,11 +46,9 @@ def felsenstein_pruning(tree_root, leaf_seqs, Q, pi):
         """Returns (cond_likelihood, log_scale) pair."""
         if node.is_leaf:
             char = leaf_seqs.get(node.name)
-            if char is None or char < 0:
-                return jnp.ones(n), 0.0  # missing data: uniform
-            cond = jnp.zeros(n)
-            cond = cond.at[char].set(1.0)
-            return cond, 0.0
+            if char is None:
+                char = -1  # missing data
+            return jnp.asarray(leaf_table(n)[char]), 0.0
 
         partial = jnp.ones(n)
         log_scale = 0.0
@@ -104,13 +112,13 @@ def felsenstein_msa(tree_root, alignment, Q, pi, alphabet="protein"):
 def tree_pairwise_logprob(x, y, ins_rate, del_rate, t, Q, pi):
     """Compute log P(x, y | TKF91 params) for a single edge.
 
-    Wrapper around forward_2d for tree likelihood computation.
+    Wrapper around forward_log_prob_2d for tree likelihood computation.
     """
     sub_matrix = transition_matrix(Q, t)
     tau = tkf91_trans(ins_rate, del_rate, t)
     log_trans = safe_log(tau)
     state_types = jnp.array([S, M, I, D, E])
-    log_prob, _ = forward_2d(log_trans, state_types, x, y, sub_matrix, pi)
+    log_prob = forward_log_prob_2d(log_trans, state_types, x, y, sub_matrix, pi)
     return float(log_prob)
 
 

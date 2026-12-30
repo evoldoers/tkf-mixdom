@@ -123,11 +123,11 @@ def e_step(model, params, x, y):
     # padded x/y for indexing; the boundary mask in FB zeroes posterior
     # mass beyond real lengths, so padded cells contribute 0 to V.
     A = int(np.asarray(pi).shape[0])
-    from ..dp.hmm import _pad_to_bin, _pad_seq
-    Lx_pad = _pad_to_bin(Lx)
-    Ly_pad = _pad_to_bin(Ly)
-    x_pad = _pad_seq(x_jnp, Lx_pad)
-    y_pad = _pad_seq(y_jnp, Ly_pad)
+    from ..util.padding import pad_seq, pad_to_bin
+    Lx_pad = pad_to_bin(Lx)
+    Ly_pad = pad_to_bin(Ly)
+    x_pad = pad_seq(x_jnp, Lx_pad)
+    y_pad = pad_seq(y_jnp, Ly_pad)
     pi_obs_counts_jnp = observation_counts_2d(
         posteriors, st, x_pad, y_pad, A)
     pi_obs_counts = {k: np.asarray(v) for k, v in pi_obs_counts_jnp.items()}
@@ -150,6 +150,7 @@ def e_step_mixdom2(params, x, y):
           'class_W':              (C, A),
           'class_U':              (C, A, A),
           'class_match_counts':   (C, A, A),
+          'class_match_wild_counts': (C, A), ancestors matched to a wildcard,
           'class_insert_counts':  (C, A),
           'class_delete_counts':  (C, A),
           'classdist_counts':     (D, F, C),
@@ -242,12 +243,12 @@ def e_step_mixdom2(params, x, y):
     # contributions from those cells are 0 — but we must use the
     # padded character vectors x_pad, y_pad for indexing to keep all
     # einsum dims consistent.
-    from ..dp.hmm import _pad_to_bin, _pad_seq
+    from ..util.padding import pad_seq, pad_to_bin
     Lx, Ly = x_jnp.shape[0], y_jnp.shape[0]
-    Lx_pad = _pad_to_bin(int(Lx))
-    Ly_pad = _pad_to_bin(int(Ly))
-    x_pad_full = _pad_seq(x_jnp, Lx_pad)
-    y_pad_full = _pad_seq(y_jnp, Ly_pad)
+    Lx_pad = pad_to_bin(int(Lx))
+    Ly_pad = pad_to_bin(int(Ly))
+    x_pad_full = pad_seq(x_jnp, Lx_pad)
+    y_pad_full = pad_seq(y_jnp, Ly_pad)
     x_at_i = jnp.concatenate([jnp.array([0], dtype=x_pad_full.dtype),
                                 x_pad_full])                            # (Lx_pad+1,)
     y_at_j = jnp.concatenate([jnp.array([0], dtype=y_pad_full.dtype),
@@ -259,6 +260,10 @@ def e_step_mixdom2(params, x, y):
     #   match: π_c[x[i]] · P_c[x[i], y[j]]            shape (C, Lx+1, Ly+1)
     #   ins:   π_c[y[j]]                                shape (C, Ly+1)
     #   del:   π_c[x[i]]                                shape (C, Lx+1)
+    # Every class gives a wildcard, one past the alphabet, probability 1.
+    class_pis = jnp.pad(class_pis, ((0, 0), (0, 1)), constant_values=1.0)
+    class_subs = jnp.pad(class_subs, ((0, 0), (0, 1), (0, 1)),
+                         constant_values=1.0)
     pi_x = class_pis[:, x_at_i]                                           # (C, Lx+1)
     pi_y = class_pis[:, y_at_j]                                           # (C, Ly+1)
     P_xy = class_subs[:, x_at_i, :][:, :, y_at_j]                         # (C, Lx+1, Ly+1)
@@ -330,6 +335,10 @@ def e_step_mixdom2(params, x, y):
     class_match_counts = jnp.einsum(
         'dfcij,ia,jb->cab',
         joint_M, one_hot_x, one_hot_y)                                     # (C, A, A)
+    # one_hot_y is zero at a wildcard, so its ancestor needs its own count.
+    class_match_wild_counts = jnp.einsum(
+        'dfcij,ia,j->ca',
+        joint_M, one_hot_x, (y_at_j >= A).astype(posteriors.dtype))        # (C, A)
     class_insert_counts = jnp.einsum(
         'dfcij,jb->cb',
         joint_I, one_hot_y)                                                # (C, A)
@@ -362,6 +371,7 @@ def e_step_mixdom2(params, x, y):
         'class_W': np.asarray(class_W),
         'class_U': np.asarray(class_U),
         'class_match_counts': np.asarray(class_match_counts),
+        'class_match_wild_counts': np.asarray(class_match_wild_counts),
         'class_insert_counts': np.asarray(class_insert_counts),
         'class_delete_counts': np.asarray(class_delete_counts),
         'classdist_counts': np.asarray(classdist_counts),
@@ -396,6 +406,8 @@ def substitution_suffstats(Q, pi, t, match_pairs):
     # vectorised scatter-add — it handles repeated (a, b) keys
     # correctly via index-grouped accumulation.
     mp_arr = np.asarray(match_pairs)                                  # (n_match, 3)
+    # A pair with a wildcard is evidence of no particular substitution.
+    mp_arr = mp_arr[((mp_arr[:, :2] >= 0) & (mp_arr[:, :2] < n)).all(axis=1)]
     anc = mp_arr[:, 0].astype(np.int32)
     desc = mp_arr[:, 1].astype(np.int32)
     weights = mp_arr[:, 2].astype(np.float64)
@@ -551,7 +563,8 @@ def expected_ll(model, params, n_trans, subst_suffstats=None,
             jnp.asarray(params['class_pis']),
             jnp.asarray(ss['class_match_counts']),
             jnp.asarray(ss['class_insert_counts']),
-            jnp.asarray(ss['class_delete_counts']))
+            jnp.asarray(ss['class_delete_counts']),
+            jnp.asarray(ss.get('class_match_wild_counts', 0.0)))
         q_classdist = _classdist_q_term(
             jnp.asarray(params['classdist']),
             jnp.asarray(ss['classdist_counts']))
@@ -698,10 +711,12 @@ def _subst_q_from_class_suffstats(class_S_exch, class_pis,
 def _class_pis_linear_q_term(class_pis,
                                class_match_counts,
                                class_insert_counts,
-                               class_delete_counts):
+                               class_delete_counts,
+                               class_match_wild_counts=0.0):
     """Linear-π factor term: Σ_c Σ_a V_c[c, a] · log π_c[a].
 
     V_c[c, a] = class_match_counts[c, a, :].sum(-1)   (M, anc factor)
+              + class_match_wild_counts[c, a]         (M, desc a wildcard)
               + class_insert_counts[c, a]             (I, desc factor)
               + class_delete_counts[c, a]             (D, anc factor)
 
@@ -713,6 +728,7 @@ def _class_pis_linear_q_term(class_pis,
     See memory: project_q_function_v_c_linear_trap.md.
     """
     V_c = (class_match_counts.sum(axis=-1)                           # (C, A)
+           + class_match_wild_counts
            + class_insert_counts
            + class_delete_counts)
     log_pi_safe = jnp.log(jnp.maximum(class_pis, 1e-30))
@@ -784,10 +800,12 @@ def _subst_q_from_dom_suffstats(dom_Qs, dom_W, dom_U):
 def _dom_pis_linear_q_term(dom_pis,
                             dom_match_counts,
                             dom_insert_counts,
-                            dom_delete_counts):
+                            dom_delete_counts,
+                            dom_match_wild_counts=0.0):
     """Per-domain linear-π factor: Σ_d Σ_a V_d[a] · log π_d[a].
 
     V_d[a] = dom_match_counts[d, a, :].sum(-1)   (M, anc factor)
+           + dom_match_wild_counts[d, a]         (M, desc a wildcard)
            + dom_insert_counts[d, a]             (I, desc factor)
            + dom_delete_counts[d, a]             (D, anc factor)
 
@@ -801,10 +819,12 @@ def _dom_pis_linear_q_term(dom_pis,
         dom_match_counts: (D, A, A) per-domain match emission counts.
         dom_insert_counts: (D, A) per-domain insert emission counts.
         dom_delete_counts: (D, A) per-domain delete emission counts.
+        dom_match_wild_counts: (D, A) ancestors matched to a wildcard.
 
     Returns: scalar Σ_d Σ_a V_d[a] log π_d[a].
     """
     V_d = (dom_match_counts.sum(axis=-1)                              # (D, A)
+           + dom_match_wild_counts
            + dom_insert_counts
            + dom_delete_counts)
     log_pi_safe = jnp.log(jnp.maximum(dom_pis, 1e-30))

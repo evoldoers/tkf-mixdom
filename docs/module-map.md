@@ -11,11 +11,11 @@ meant to match one.
 
 | | |
 |---|---|
-| Python modules | 139 |
-| Python test files | 140 |
-| Python test definitions | 1867 |
-| Rust crates | 4 |
-| Rust test definitions | 176 |
+| Python modules | 141 |
+| Python test files | 148 |
+| Python test definitions | 1935 |
+| Rust crates | 5 |
+| Rust test definitions | 190 |
 
 ## The package
 
@@ -94,11 +94,13 @@ The dynamic programs: 2D forward-backward, beams.
 | Module | What it is |
 |---|---|
 | `__init__.py` |  |
-| `hmm.py` | Dynamic programming algorithms for Pair HMMs. |
+| `hmm.py` | Dynamic programming for Pair HMMs, in log space. |
 | `hmm_beam.py` | Beam-pruned forward/backward algorithms for Pair HMMs. |
+| `pair_kernels.py` | The pair-HMM recursion, once per traversal order. |
 | `scfg_beam.py` | Beam-pruned phylogenetic Inside for SCFGs via WPTT state pushing. |
 | `scfg_factored.py` | Factored DP for SCFG × WPTT composition. |
 | `singlet_forward.py` | Singlet HMM forward algorithm for scoring single sequences. |
+| `wfst.py` | Pair DP for the order-1 WFST, whose states remember a pair of residues. |
 
 ### `tkfmixdom/jax/evaluate/`
 
@@ -128,7 +130,6 @@ Model definitions: TKF91/92, MixDom, TKFST, compiled.
 | Module | What it is |
 |---|---|
 | `__init__.py` |  |
-| `annabel_mixdom.py` | Annabel-format MixDom pair HMM constructor. |
 | `annabel_to_mixdom2.py` | Convert Annabel's hierarchical-mixture parameters to MixDom2 flat-class format. |
 | `chi_free.py` | Build collapsed MixDom transition matrix chi (transnest) from free parameters. |
 | `compiled.py` | Concrete CompiledModel implementations for TKF91, TKF92, MixDom, and TKFST. |
@@ -230,9 +231,10 @@ Timing, shared helpers.
 | `bio_datasets.py` | Integration with ~/bio-datasets for reproducible data fetching. |
 | `data.py` | Data download and preparation utilities for experiments. |
 | `io.py` | Data I/O: FASTA, Stockholm, Newick parsers. |
-| `padding.py` | Geometric bin padding for JIT cache reuse. |
+| `padding.py` | Geometric-bin padding, and indexing of padded arrays, for every DP. |
 | `pair_format.py` | Compact X/A/Y encoding for pre-compiled MixDom training pairs. |
 | `pair_loader.py` | Streaming data loader for pre-compiled MixDom training pairs. |
+| `precision.py` | Double precision for functions that promise it. |
 | `sto_index.py` | Fast random-access to Stockholm alignment sequences via byte-offset index. |
 | `timing.py` | Timing and benchmarking infrastructure. |
 
@@ -290,7 +292,7 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 
 ### `tests/level1_smoke/`
 
-27 files, 209 test definitions.
+29 files, 224 test definitions.
 
 | File | Tests |
 |---|---|
@@ -315,8 +317,10 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 | `test_maraschino_freeze.py` | 5 |
 | `test_mixdom2_checkpoint_migration.py` | 2 |
 | `test_mixdom_init_refactor.py` | 5 |
+| `test_padding.py` | 11 |
 | `test_pair_format.py` | 19 |
 | `test_partition_recon_felsenstein_pt_cache.py` | 10 |
+| `test_round_robin_pairs.py` | 4 |
 | `test_t_grad_phase5b.py` | 10 |
 | `test_train_pfam_loads_mixdom2_warm_init.py` | 2 |
 | `test_unit_normalized_warning.py` | 4 |
@@ -324,14 +328,16 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 
 ### `tests/level2_structural/`
 
-37 files, 453 test definitions.
+41 files, 490 test definitions.
 
 | File | Tests |
 |---|---|
 | `test_banded_mixture.py` | 11 |
+| `test_batched_matches_single.py` | 5 |
 | `test_beam.py` | 16 |
 | `test_bionj.py` | 9 |
-| `test_dp.py` | 18 |
+| `test_dp.py` | 23 |
+| `test_dp_kernels.py` | 7 |
 | `test_dp_sampling.py` | 5 |
 | `test_em.py` | 4 |
 | `test_evolve.py` | 10 |
@@ -365,6 +371,8 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 | `test_svi_ema_prior_equivalence.py` | 4 |
 | `test_tree.py` | 8 |
 | `test_vectorized_felsenstein.py` | 7 |
+| `test_wildcard_leaves.py` | 12 |
+| `test_wildcards_and_precision.py` | 8 |
 
 ### `tests/level3_thorough/`
 
@@ -424,11 +432,11 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 
 ### `tests/level4_rigorous/`
 
-11 files, 136 test definitions.
+13 files, 152 test definitions.
 
 | File | Tests |
 |---|---|
-| `test_bdi_lhopital.py` | 32 |
+| `test_bdi_lhopital.py` | 35 |
 | `test_bdi_new.py` | 23 |
 | `test_conformance_vectors.py` | 12 |
 | `test_constrained_vjp.py` | 3 |
@@ -437,6 +445,8 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 | `test_mixdom2_struct_count_autodiff.py` | 7 |
 | `test_subst_count_autodiff.py` | 7 |
 | `test_vjp.py` | 18 |
+| `test_wildcard_counts.py` | 9 |
+| `test_wildcard_gradients.py` | 4 |
 | `test_wrapper_grad_vs_fd.py` | 9 |
 | `test_wrapper_vs_expected_ll.py` | 4 |
 
@@ -474,6 +484,7 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 |---|---|---|
 | `tkf-align` | 75 | 9 |
 | `tkf-core` | 46 | 3 |
-| `tkf-train` | 41 | 5 |
+| `tkf-gpu` | 11 | 2 |
+| `tkf-train` | 44 | 5 |
 | `tkf-wasm` | 14 | 1 |
 

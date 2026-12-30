@@ -17,18 +17,21 @@ import numpy as np
 
 def _make_fb_inputs(L=24, n_states=12, seed=11):
     rng = np.random.RandomState(seed)
-    log_trans = rng.normal(size=(n_states, n_states)).astype(np.float32)
+    log_trans = rng.normal(size=(n_states, n_states)).astype(np.float64)
     # Ensure init_state=0 only emits to states ≥ 1 (not S/E loops); E is
     # final, so no outgoing.
     log_trans[1, 0] = -1e30
-    log_emit = rng.normal(size=(L, n_states)).astype(np.float32)
+    log_emit = rng.normal(size=(L, n_states)).astype(np.float64)
     return jnp.asarray(log_trans), jnp.asarray(log_emit)
 
 
-def _all_close(a, b, rtol=1e-5, atol=1e-6):
+def _all_close(a, b, rtol=1e-11, atol=1e-12):
     """Tight tolerance: the two scan modes are algebraically equivalent;
-    only fp32 reorder noise should distinguish them. If this assertion
+    only fp64 reorder noise should distinguish them. If this assertion
     fails, do NOT loosen — it indicates a bug in one of the paths.
+
+    The inputs are fp64 because fp32 cannot support a tolerance tight enough to
+    be worth testing: exp(alpha + beta - log_prob) loses about 1e-5 at L=24.
     """
     a = np.asarray(a)
     b = np.asarray(b)
