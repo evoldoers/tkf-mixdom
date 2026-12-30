@@ -974,6 +974,22 @@ def _score_derivatives_general(ins_rate, del_rate, t):
     # series' domain is exactly where it is selected: e^u <= e and no term can
     # overflow. Above the seam the divided difference would subtract, so the
     # sum is kept there, where it is accurate.
+    # **The branch is chosen on u as well as m, and not on m alone.** The
+    # Bernoulli series converges only for |x| < 2*pi, and `0 <= u <= m` holds
+    # just when lambda <= mu. Past that u goes negative without bound while m
+    # stays under the seam, so a condition on m alone would send kappa > 1 into
+    # the series. The model forbids kappa > 1, but `tkf91_stats_from_counts`
+    # accepts it and returns ordinary-looking values, and no vector covers it:
+    # lambda > mu appears in none of the 332 cases of the three statistics
+    # suites. Selecting on m alone was wrong by **82%** at lambda=5, mu=0.5,
+    # t=1 (0.0801 against a true 0.4506) and by 2% at u = -0.1, with the clamp
+    # below turning what would have been a visible 1e13 into a plausible wrong
+    # number. The sum is accurate to 6.57e-16 over those same settings, so
+    # kappa > 1 keeps it. The lambda session found this.
+    #
+    # The clamps stay for the gradient's sake: `jnp.where` evaluates the series
+    # even where the sum is selected, so u is held in [0, m] and m in [0, 1] to
+    # keep the discarded side's 39 terms in range.
     m_clamped = jnp.clip(m_mu, 0.0, 1.0)
     u_clamped = jnp.clip(u_raw, 0.0, m_clamped)
     gamma_dm_series = ins_rate * t * t * (
@@ -981,7 +997,8 @@ def _score_derivatives_general(ins_rate, del_rate, t):
         + jnp.exp(u_clamped)
         * _bernoulli_T_divided_difference(u_clamped, m_clamped)
     ) / one_plus_mtr
-    dlog_1mgamma_dm = jnp.where(m_mu <= 1.0, gamma_dm_series,
+    dlog_1mgamma_dm = jnp.where((m_mu <= 1.0) & (u_raw >= 0.0),
+                                gamma_dm_series,
                                 mu_pair + dlog_beta_dm)
 
     # log γ = -(1-γ)/γ * d log(1-γ).

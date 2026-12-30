@@ -1053,3 +1053,51 @@ def test_the_gamma_mu_pair_is_finite_in_value_and_gradient():
                     bad.append((float(mu), float(t), key, v, g))
     assert not bad, (
         f'{len(bad)} of 578 cells non-finite, first five: {bad[:5]}')
+
+
+def test_the_gamma_mu_derivative_survives_kappa_above_one():
+    """kappa > 1 must not reach the Bernoulli series.
+
+    The series converges only for |x| < 2*pi, and 0 <= u <= m holds exactly
+    when lambda <= mu. Past that u goes negative without bound while m stays
+    under the seam, so a branch chosen on m alone sends kappa > 1 into a series
+    outside its radius. With u clamped into range the result is not a visible
+    divergence but a plausible wrong number: at lambda=5, mu=0.5, t=1 it
+    returned 0.0801 against a true 0.4506, 82% wrong, and
+    tkf91_stats_from_counts turned that into ordinary-looking B, D and S.
+
+    The model forbids kappa > 1 and no conformance vector covers it: lambda > mu
+    appears in none of the 332 cases of the three statistics suites. The public
+    entry point accepts it anyway, so it is tested here. The lambda session
+    found this.
+    """
+    from mpmath import mp, mpf, expm1, log
+    from tkfmixdom.jax.core.bdi import score_derivatives
+
+    mp.dps = 200
+
+    def truth(lam, mu, t):
+        L, T = mpf(lam), mpf(t)
+
+        def f(m):
+            Phi = -expm1(-m * T)
+            u = (m - L) * T
+            r = expm1(u) / u if u != 0 else mpf(1)
+            mr = m * T * r
+            return log(mr / ((1 + mr) * Phi))
+
+        h = mpf(mu) * mpf('1e-60')
+        M = mpf(mu)
+        return (f(M + h) - f(M - h)) / (2 * h)
+
+    # u = (mu - lam)*t ranges from -1e-6 to -99 here, spanning the series'
+    # radius of convergence at |u| = 2*pi and well past it.
+    for lam, mu, t in ((5.0, 0.5, 1.0), (1.0, 0.5, 1.0), (10.0, 0.5, 1.0),
+                       (2.0, 1.0, 0.5), (0.5, 0.4, 1.0), (100.0, 1.0, 1.0),
+                       (0.5, 0.499999, 1.0), (7.0, 1.0, 1.0)):
+        want = truth(lam, mu, t)
+        got = mpf(float(score_derivatives(lam, mu, t)['log_1mgamma'][1]))
+        rel = float(abs(got - want) / abs(want))
+        assert rel < 1e-13, (
+            f'kappa = {lam / mu:g} at lam={lam}, mu={mu}, t={t}: '
+            f'{float(got)!r} against {float(want)!r}, {rel:.3e} relative')

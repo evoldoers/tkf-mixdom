@@ -371,8 +371,21 @@ homogeneous polynomial, accumulated by `h_k = m·h_(k-1) + u^k` in 34
 multiply-adds rather than 324. **0 ≤ u ≤ m holds whenever λ ≤ μ**, so the
 series' domain is exactly where it is selected and nothing can overflow.
 
-Worst over the same 72-setting grid is now **3.88e-16**, and the conformance
-case goes from 8.73e-13 to **1.65e-16**. Above the seam the sum is kept: the
+**The branch is chosen on u as well as m, and choosing it on m alone was a
+defect.** The Bernoulli series converges only for |x| < 2π, and 0 ≤ u ≤ m holds
+exactly when λ ≤ μ; past that u goes negative without bound while m stays under
+the seam, so κ > 1 entered a series outside its radius. With u clipped into
+range the result was not a visible divergence but a plausible wrong number:
+**82% wrong** at λ=5, μ=0.5, t=1, returning 0.0801 against a true 0.4506, and
+`tkf91_stats_from_counts` turned that into ordinary-looking B, D and S. The
+model forbids κ > 1 and **no vector covers it**, λ > μ appearing in none of the
+332 cases of the three statistics suites, but the public entry point accepts it.
+The sum branch is accurate to 6.57e-16 there, so κ > 1 keeps the sum. The
+lambda session found this, by asking what the series does outside its radius
+rather than by testing a value.
+
+Worst over the same 72-setting grid is now **3.45e-16**, 6.57e-16 for κ > 1,
+and the conformance case goes from 8.73e-13 to **1.65e-16**. Above the seam the sum is kept: the
 quantity is exponentially small there (at m = 100, κ = 1e-8 the truth is
 3.68e-48) and both forms sit at the ulp level in absolute terms, so the
 relative figures in that corner are noise and should not be quoted as errors.

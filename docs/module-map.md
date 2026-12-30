@@ -13,7 +13,7 @@ meant to match one.
 |---|---|
 | Python modules | 141 |
 | Python test files | 148 |
-| Python test definitions | 1937 |
+| Python test definitions | 1938 |
 | Rust crates | 5 |
 | Rust test definitions | 190 |
 
@@ -432,11 +432,11 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 
 ### `tests/level4_rigorous/`
 
-13 files, 154 test definitions.
+13 files, 155 test definitions.
 
 | File | Tests |
 |---|---|
-| `test_bdi_lhopital.py` | 37 |
+| `test_bdi_lhopital.py` | 38 |
 | `test_bdi_new.py` | 23 |
 | `test_conformance_vectors.py` | 12 |
 | `test_constrained_vjp.py` | 3 |

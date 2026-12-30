@@ -295,7 +295,14 @@ pub fn score_derivatives(ins_rate: f64, del_rate: f64, t: f64) -> ScoreDerivs {
     let m_mu = del_rate * t;
     let dlog_1mgamma = Deriv {
         dl: beta_dl_regular,
-        dm: if m_mu <= 1.0 {
+        // Chosen on u as well as m, not on m alone. The Bernoulli series
+        // converges only for |x| < 2*pi, and 0 <= u <= m holds just when
+        // lambda <= mu; past that u goes negative without bound while m stays
+        // under the seam. Selecting on m alone was wrong by 82% at lambda=5,
+        // mu=0.5, t=1, and the sum is accurate to 6.57e-16 there, so kappa > 1
+        // keeps the sum. No vector covers lambda > mu, in any of the three
+        // statistics suites.
+        dm: if m_mu <= 1.0 && u_raw >= 0.0 {
             let u_c = u_raw.clamp(0.0, m_mu);
             ins_rate * t * t
                 * (r_u * bernoulli_t(m_mu)
