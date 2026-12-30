@@ -1,9 +1,32 @@
-"""Dynamic programming algorithms for Pair HMMs.
+"""Dynamic programming for Pair HMMs, in log space.
 
-1D (alignment-conditioned): uses jax.lax.associative_scan for O(log L) parallel prefix.
-2D (full Pair HMM): uses anti-diagonal wavefront scan.
+Every public DP here pads to geometric bins and calls one jitted kernel, so a
+new sequence length inside a bin already seen compiles nothing. Padding, masks
+and cropping are in ``util.padding``; the pair-HMM recursion is in
+``dp.pair_kernels``.
 
-All algorithms work in log-space for numerical stability.
+====================  ==============================  =========================
+                      1D (alignment given)            2D (full Pair HMM)
+====================  ==============================  =========================
+Forward               forward_1d,                     forward_2d,
+                      forward_1d_associative          forward_log_prob_2d,
+                                                      forward_2d_banded
+Backward              backward_1d,                    backward_2d,
+                      backward_1d_associative         backward_2d_banded
+Forward-Backward      forward_backward_1d,            forward_backward_2d,
+                      forward_backward_1d_associative forward_backward_2d_banded
+Viterbi               viterbi_1d                      viterbi_2d,
+                                                      viterbi_2d_banded
+Sampling                                              sample_traceback_2d
+====================  ==============================  =========================
+
+The 1D functions scan along the alignment ('sequential') or use
+``associative_scan`` ('associative': O(log L) depth, O(L n^2) memory). The 2D
+functions take ``traversal=``: 'diagonal', 'associative', 'nested' or 'auto'.
+
+All of them may also be called inside ``jit``, ``vmap`` or ``grad``. A caller
+that batches should pad the sequences itself (``util.padding.batch_pairs``) and
+pass the real lengths.
 """
 
 import jax
@@ -12,6 +35,21 @@ import numpy as np
 from functools import partial
 
 from ..core.params import S, M, I, D, E
+from ..util.padding import (
+    NEG_INF, crop, grid_mask, is_traced, length_mask, mask_grid, pad_array,
+    pad_grid, pad_pair, pad_rows, pad_to_bin)
+from ..util.padding import GEOM_BINS as _GEOM_BINS  # noqa: F401
+from ..util.padding import pad_seq as _pad_seq  # noqa: F401
+from . import pair_kernels as pk
+
+# The names this module had for these before util.padding owned them.
+_pad_to_bin = pad_to_bin
+
+
+def _emit_mask(Lx, Ly, Lx_pad, Ly_pad, ns):
+    """(Lx_pad+1, Ly_pad+1, ns) bools, True for real positions."""
+    return jnp.broadcast_to(grid_mask(Lx, Ly, Lx_pad, Ly_pad)[:, :, None],
+                            (Lx_pad + 1, Ly_pad + 1, ns))
 
 
 def _find_e_idx(state_types):
@@ -23,89 +61,11 @@ def _find_e_idx(state_types):
     return jnp.argmax(state_types == E)
 
 
-# --- Geometric binning for JIT cache reuse ---
-#
-# Bins are a nearest-int-rounded pure geomspace b_k = round(BIN_BASE *
-# BIN_MULTIPLIER^k), strictly increasing, terminating at BIN_MAX. The
-# only hyperparameter is BIN_MULTIPLIER:
-#   smaller (e.g. 1.2)  -> denser bins, less padding waste per pair,
-#                          more JIT compile events across the run
-#   larger (e.g. 1.5)   -> fewer bins, more padding waste (worst case
-#                          factor BIN_MULTIPLIER per axis), fewer JIT
-#                          compiles
-#
-# At BIN_MULTIPLIER=1.2 (default, matches the historical 40-point
-# np.geomspace(4, 4096) spec to within int-rounding noise) we get
-# ~40 bins in [4, 4096] and worst-case 2D padding factor BIN_MULTIPLIER^2
-# ~= 1.44; for the structurally O(L^4) M_obs gather the worst-case
-# factor is BIN_MULTIPLIER^4 ~= 2.07. Pre-pended [0,1,2,3] for tiny
-# inputs (forward_backward_1d_padded handles them via seq_length=0).
-BIN_BASE = 4
-BIN_MAX = 4096
-BIN_MULTIPLIER = 1.2
-
-
-def _make_geom_bins(base: int = BIN_BASE, max_bin: int = BIN_MAX,
-                     multiplier: float = BIN_MULTIPLIER) -> list:
-    """Strictly-increasing nearest-int-rounded geomspaced bins."""
-    bins = [int(base)]
-    val = float(base)
-    while val < max_bin:
-        val *= multiplier
-        b = int(round(val))
-        if b > bins[-1]:
-            bins.append(b)
-    if bins[-1] < max_bin:
-        bins.append(int(max_bin))
-    return bins
-
-
-_GEOM_BINS = [0, 1, 2, 3] + _make_geom_bins()
-
-
-def _pad_to_bin(n):
-    """Round n up to next geometric bin size for JIT cache reuse.
-
-    Returns at least 1 (0-length sequences are padded to 1 so that
-    forward_backward_1d_padded can handle them via seq_length=0).
-
-    Hack: TKFMIXDOM_MAX_PAD env var (if set) caps the result so that
-    pad-bin can fall below the next geometric bin. Useful to fit OOM-
-    prone families on small GPUs. NOTE: setting this disables JIT cache
-    reuse between calls with different n (each lands on its own bin).
-    """
-    import os
-    n = max(n, 1)
-    cap = os.environ.get('TKFMIXDOM_MAX_PAD')
-    if cap is not None:
-        cap = int(cap)
-        if n > cap:
-            raise ValueError(f"_pad_to_bin: n={n} exceeds TKFMIXDOM_MAX_PAD={cap}")
-        # Round n up to nearest multiple of 32 (or cap), whichever smaller
-        rounded = min(((n + 31) // 32) * 32, cap)
-        return max(rounded, 1)
-    for b in _GEOM_BINS:
-        if b >= n:
-            return b
-    # Beyond precomputed bins: round up to next power of 2
-    return int(2 ** np.ceil(np.log2(max(n, 1))))
-
-
-def _pad_seq(seq, target_len):
-    """Pad a sequence with zeros to target_len."""
-    if seq.shape[0] >= target_len:
-        return seq
-    return jnp.concatenate([seq, jnp.zeros(target_len - seq.shape[0], dtype=seq.dtype)])
-
-
 # --- Log-space utilities ---
 
 def logsumexp_pair(a, b):
     """Stable log(exp(a) + exp(b))."""
     return jnp.logaddexp(a, b)
-
-
-NEG_INF = -1e30
 
 
 def safe_log(x):
@@ -122,18 +82,110 @@ def safe_log(x):
     return jnp.where(x > 0, jnp.log(jnp.maximum(x, 1e-300)), NEG_INF)
 
 
-# --- 1D alignment-conditioned Forward ---
+# --- 1D: Pair HMM along a fixed alignment ---
+#
+# init_state and final_state do not emit: init_state leads into the first
+# position, and final_state is reached after the last.
+#
+#   alpha_t[k] = log P(o_0, ..., o_t, s_t = k)
+#   beta_t[k]  = log P(o_{t+1}, ..., o_{L-1}, end | s_t = k)
+#   beta_{L-1}[k] = log_trans[k, final_state]
+#
+# The cores take emissions of shape (L_pad, n) with a traced real length L.
+
+def _matmul(A, B, semiring):
+    return semiring.reduce(A[..., :, :, None] + B[..., None, :, :], axis=-2)
+
+
+def _start_1d(log_trans, log_emissions, init_state):
+    dtype = jnp.result_type(log_trans, log_emissions)
+    return jnp.full(log_trans.shape[0], NEG_INF, dtype).at[init_state].set(0.0)
+
+
+def _forward_1d_core(log_trans, log_emissions, L, init_state, final_state,
+                     scan_mode, semiring=pk.SUM):
+    start = _start_1d(log_trans, log_emissions, init_state)
+    if scan_mode == 'associative':
+        transfers = log_trans[None, :, :] + log_emissions[:, None, :]
+        prefix = jax.lax.associative_scan(
+            lambda a, b: _matmul(a, b, semiring), transfers, axis=0)
+        alphas = semiring.reduce(prefix + start[None, :, None], axis=1)
+    elif scan_mode == 'sequential':
+        def step(alpha, log_emit):
+            alpha = semiring.reduce(alpha[:, None] + log_trans, axis=0) + log_emit
+            return alpha, alpha
+        _, alphas = jax.lax.scan(step, start, log_emissions)
+    else:
+        raise ValueError(f"unknown scan_mode {scan_mode!r}")
+    log_prob = semiring.reduce(alphas[L - 1] + log_trans[:, final_state], axis=0)
+    # An empty path goes straight from init_state to final_state.
+    log_prob = jnp.where(L == 0, log_trans[init_state, final_state], log_prob)
+    return log_prob, alphas
+
+
+def _backward_1d_core(log_trans, log_emissions, L, final_state, scan_mode):
+    n_states = log_trans.shape[0]
+    to_end = log_trans[:, final_state].astype(
+        jnp.result_type(log_trans, log_emissions))
+    padded = ~length_mask(log_emissions.shape[0], L)
+    if log_emissions.shape[0] == 1:
+        return to_end[None, :]
+    if scan_mode == 'associative':
+        # Padded positions carry the identity, so a suffix product runs through
+        # them unchanged.
+        transfers = log_trans[None, :, :] + log_emissions[:, None, :]
+        identity = jnp.where(jnp.eye(n_states, dtype=bool), 0.0, NEG_INF)
+        transfers = jnp.where(padded[:, None, None], identity, transfers)
+        suffix = jax.lax.associative_scan(
+            lambda a, b: _matmul(b, a, pk.SUM), transfers[1:][::-1], axis=0)[::-1]
+        betas = jax.nn.logsumexp(suffix + to_end[None, None, :], axis=2)
+        return jnp.concatenate([betas, to_end[None, :]], axis=0)
+    if scan_mode != 'sequential':
+        raise ValueError(f"unknown scan_mode {scan_mode!r}")
+
+    def step(beta, inputs):
+        # log_emit and is_padded belong to position t + 1.
+        log_emit, is_padded = inputs
+        new = jax.nn.logsumexp(
+            log_trans + log_emit[None, :] + beta[None, :], axis=1)
+        new = jnp.where(is_padded, to_end, new)
+        return new, new
+
+    _, betas = jax.lax.scan(step, to_end, (log_emissions[1:], padded[1:]),
+                            reverse=True)
+    return jnp.concatenate([betas, to_end[None, :]], axis=0)
+
+
+@partial(jax.jit, static_argnames=('scan_mode',))
+def _forward_1d_kernel(log_trans, log_emissions, L, init_state, final_state,
+                       scan_mode):
+    return _forward_1d_core(log_trans, log_emissions, L, init_state,
+                            final_state, scan_mode)
+
+
+@partial(jax.jit, static_argnames=('scan_mode',))
+def _backward_1d_kernel(log_trans, log_emissions, L, final_state, scan_mode):
+    return _backward_1d_core(log_trans, log_emissions, L, final_state, scan_mode)
+
+
+def _forward_1d(log_trans, log_emissions, init_state, final_state, scan_mode,
+                seq_length=None):
+    padded, L = pad_rows(log_emissions)
+    if seq_length is not None:
+        L = seq_length
+    log_prob, alphas = _forward_1d_kernel(
+        log_trans, padded, L, init_state, final_state, scan_mode)
+    return log_prob, crop(alphas, log_emissions.shape[0])
+
+
+def _backward_1d(log_trans, log_emissions, final_state, scan_mode):
+    padded, L = pad_rows(log_emissions)
+    betas = _backward_1d_kernel(log_trans, padded, L, final_state, scan_mode)
+    return crop(betas, log_emissions.shape[0])
+
 
 def forward_1d(log_trans, log_emissions, init_state=S, final_state=E):
     """Forward algorithm along a fixed alignment path.
-
-    Handles non-emitting start/end states: init_state transitions into the
-    first emitting position, and final_state is reached by a terminal
-    transition (no emission) after the last position.
-
-    Convention:
-        alpha_t[k] = log P(o_0, ..., o_t, s_t = k)
-        log_prob = logsumexp_k(alpha_{L-1}[k] + log_trans[k, final_state])
 
     Args:
         log_trans: (n_states, n_states) log transition matrix
@@ -145,466 +197,178 @@ def forward_1d(log_trans, log_emissions, init_state=S, final_state=E):
         log_prob: total log probability
         alphas: (L, n_states) forward log probabilities
     """
-    n_states = log_trans.shape[0]
+    return _forward_1d(log_trans, log_emissions, init_state, final_state,
+                       'sequential')
 
-    def scan_fn(alpha_prev, log_emit):
-        alpha_new = jax.nn.logsumexp(alpha_prev[:, None] + log_trans, axis=0) + log_emit
-        return alpha_new, alpha_new
 
-    alpha_init = jnp.full(n_states, NEG_INF).at[init_state].set(0.0)
-    alpha_first = jax.nn.logsumexp(alpha_init[:, None] + log_trans, axis=0) + log_emissions[0]
+def forward_1d_associative(log_trans, log_emissions, init_state=S, final_state=E,
+                           seq_length=None):
+    """``forward_1d`` in O(log L) parallel depth and O(L n^2) memory.
 
-    _, alphas = jax.lax.scan(scan_fn, alpha_first, log_emissions[1:])
-    alphas = jnp.concatenate([alpha_first[None, :], alphas], axis=0)
+    Args:
+        seq_length: the real length, for emissions the caller has already
+            padded. ``alphas`` then keeps the padded length.
+    """
+    return _forward_1d(log_trans, log_emissions, init_state, final_state,
+                       'associative', seq_length)
 
-    # Terminal transition to final_state (no emission)
-    log_prob = jax.nn.logsumexp(alphas[-1] + log_trans[:, final_state])
-    return log_prob, alphas
+
+def forward_1d_scan(log_trans, log_emissions, init_state=S, final_state=E,
+                    seq_length=None):
+    """``forward_1d_associative``, scanning: O(L) depth, O(L n + n^2) memory.
+
+    For large state spaces the associative path's (L, n, n) products dominate
+    memory under vmap (d3f3, n=47, L=1024).
+    """
+    return _forward_1d(log_trans, log_emissions, init_state, final_state,
+                       'sequential', seq_length)
 
 
 def backward_1d(log_trans, log_emissions, final_state=E):
     """Backward algorithm along a fixed alignment path.
 
-    Convention:
-        beta_t[k] = log P(o_{t+1}, ..., o_{L-1}, end | s_t = k)
-        beta_{L-1}[k] = log_trans[k, final_state]  (terminal transition)
-
-    Args:
-        log_trans: (n_states, n_states) log transition matrix
-        log_emissions: (L, n_states) log emission probabilities at each position
-        final_state: end state index (non-emitting)
-
     Returns:
         betas: (L, n_states) backward log probabilities
     """
-    n_states = log_trans.shape[0]
-    L = log_emissions.shape[0]
-
-    def scan_fn(beta_next, log_emit):
-        # beta_t[i] = logsumexp_j(trans[i,j] + emit[t+1,j] + beta_{t+1}[j])
-        beta_new = jax.nn.logsumexp(log_trans + log_emit[None, :] + beta_next[None, :], axis=1)
-        return beta_new, beta_new
-
-    # Base case: terminal transition to final_state (no emission)
-    beta_last = log_trans[:, final_state]
-
-    if L == 1:
-        return beta_last[None, :]
-
-    # Scan backward: beta_t uses emit[t+1], so process emit[L-1]..emit[1]
-    _, betas_rev = jax.lax.scan(scan_fn, beta_last, log_emissions[1:][::-1])
-    betas = jnp.concatenate([betas_rev[::-1], beta_last[None, :]], axis=0)
-
-    return betas
-
-
-def forward_backward_1d(log_trans, log_emissions, init_state=S, final_state=E):
-    """Forward-Backward algorithm for 1D alignment-conditioned DP.
-
-    WARNING: This is a plain Python reference implementation (~0.3s per call).
-    Not JIT-compiled. For production use, prefer forward_backward_1d_associative
-    (O(log L) via jax.lax.associative_scan). For alignment-constrained BW where
-    the state path is known, FB is unnecessary — direct counting of transition
-    and emission events from the known path is sufficient and instantaneous.
-
-    Convention:
-        alpha_t[k] = log P(o_0..o_t, s_t=k)
-        beta_t[k] = log P(o_{t+1}..o_{L-1}, end | s_t=k)
-        P(s_t=k | data) = exp(alpha_t[k] + beta_t[k] - log_prob)
-
-    Returns:
-        log_prob: total log probability
-        posteriors: (L, n_states) posterior state probabilities
-        expected_trans: (n_states, n_states) expected transition counts
-    """
-    log_prob, alphas = forward_1d(log_trans, log_emissions, init_state, final_state)
-    betas = backward_1d(log_trans, log_emissions, final_state)
-
-    posteriors = jnp.exp(alphas + betas - log_prob)
-
-    L = log_emissions.shape[0]
-    n_states = log_trans.shape[0]
-
-    # Interior transition counts: P(s_t=i, s_{t+1}=j | data) for t=0..L-2
-    def trans_count(t):
-        log_counts = (alphas[t][:, None] + log_trans +
-                      log_emissions[t + 1][None, :] + betas[t + 1][None, :] - log_prob)
-        return jnp.exp(log_counts)
-
-    expected_trans = jnp.zeros((n_states, n_states))
-    if L > 1:
-        expected_trans = jnp.sum(jax.vmap(trans_count)(jnp.arange(L - 1)), axis=0)
-
-    # Terminal: P(s_{L-1}=i, end | data)
-    log_term = alphas[-1] + log_trans[:, final_state] - log_prob
-    expected_trans = expected_trans.at[:, final_state].add(jnp.exp(log_term))
-
-    # Initial: P(start, s_0=j | data)
-    alpha_init = jnp.full(n_states, NEG_INF).at[init_state].set(0.0)
-    log_init = (alpha_init[:, None] + log_trans +
-                log_emissions[0][None, :] + betas[0][None, :] - log_prob)
-    expected_trans = expected_trans + jnp.exp(log_init)
-
-    return log_prob, posteriors, expected_trans
-
-
-# --- 1D associative-scan Forward-Backward (O(log L) depth) ---
-
-def _logsemiring_matmul(A, B):
-    """Matrix multiply in log-semiring: C[...,i,j] = logsumexp_k(A[...,i,k] + B[...,k,j]).
-
-    Supports batched inputs (extra leading dimensions) from associative_scan.
-    """
-    return jax.nn.logsumexp(A[..., :, :, None] + B[..., None, :, :], axis=-2)
-
-
-def _logsemiring_combine(a, b):
-    """Associative combine: compose transfer matrices in log-semiring."""
-    return _logsemiring_matmul(a, b)
-
-
-def _logsemiring_combine_rev(a, b):
-    """Reversed associative combine: b @ a (for suffix products)."""
-    return _logsemiring_matmul(b, a)
-
-
-def forward_1d_associative(log_trans, log_emissions, init_state=S, final_state=E,
-                           seq_length=None):
-    """Forward algorithm using associative scan for O(log L) parallel depth.
-
-    Transfer matrix: T_t[i,j] = log_trans[i,j] + log_emit[t,j]
-    Prefix product: P_t = T_0 @ T_1 @ ... @ T_t
-    alpha_t[j] = logsumexp_i(P_t[i,j] + alpha_init[i])
-    log_prob = logsumexp_k(alpha_{L-1}[k] + log_trans[k, final_state])
-
-    Args:
-        log_trans: (n_states, n_states) log transition matrix
-        log_emissions: (L, n_states) log emission probs per position
-        init_state: start state index (non-emitting)
-        final_state: end state index (non-emitting)
-        seq_length: real sequence length (for padded emissions). If None,
-            uses full emission array length.
-
-    Returns:
-        log_prob: total log probability
-        alphas: (L, n_states) forward log probabilities
-    """
-    n_states = log_trans.shape[0]
-
-    # T_t[i,j] = log_trans[i,j] + log_emit[t,j], shape: (L, n, n)
-    transfers = log_trans[None, :, :] + log_emissions[:, None, :]
-
-    # Prefix product: P_t = T_0 @ T_1 @ ... @ T_t
-    prefix_products = jax.lax.associative_scan(_logsemiring_combine, transfers, axis=0)
-
-    alpha_init = jnp.full(n_states, NEG_INF).at[init_state].set(0.0)
-
-    # alpha_t[j] = logsumexp_i(P_t[i,j] + alpha_init[i])
-    alphas = jax.nn.logsumexp(prefix_products + alpha_init[None, :, None], axis=1)
-
-    # Terminal transition (no emission) — use real length when padded
-    last_alpha = alphas[seq_length - 1] if seq_length is not None else alphas[-1]
-    log_prob = jax.nn.logsumexp(last_alpha + log_trans[:, final_state])
-    return log_prob, alphas
+    return _backward_1d(log_trans, log_emissions, final_state, 'sequential')
 
 
 def backward_1d_associative(log_trans, log_emissions, final_state=E):
-    """Backward algorithm using associative scan for O(log L) parallel depth.
+    """``backward_1d`` in O(log L) parallel depth and O(L n^2) memory."""
+    return _backward_1d(log_trans, log_emissions, final_state, 'associative')
 
-    Transfer matrix: T_t[i,j] = log_trans[i,j] + log_emit[t,j]
-    Suffix product: S_t = T_{t+1} @ T_{t+2} @ ... @ T_{L-1}
-    beta_t[i] = logsumexp_j(S_t[i,j] + beta_term[j])
-    beta_{L-1}[i] = beta_term[i] = log_trans[i, final_state]
 
-    Uses reversed associative combine to get correct matrix ordering.
+backward_1d_scan = backward_1d
+
+
+@partial(jax.jit, static_argnames=('forward_only', 'scan_mode'))
+def forward_backward_1d_padded(log_trans, log_emissions, seq_length,
+                               init_state=S, final_state=E,
+                               forward_only=False,
+                               scan_mode='associative'):
+    """Forward-Backward on emissions the caller has already padded.
+
+    This is the kernel behind the other 1D Forward-Backward functions, and the
+    one to vmap over a batch of pairs.
+
+    Args:
+        log_emissions: (L_pad, n_states), with NEG_INF at padded positions
+        seq_length: the real length, which may be traced and may be 0
+        forward_only: return log_prob alone
+        scan_mode: 'associative' has O(log L) depth but holds (L, n, n)
+            products per pair; 'sequential' has O(L) depth and O(L n + n^2)
+            memory. Use 'sequential' when n is large: d3f3 (n=47, L=1024) over
+            a batch of 200 spends about 1.8 GiB on the products alone.
 
     Returns:
-        betas: (L, n_states) backward log probabilities
+        log_prob: total log probability
+        posteriors: (L_pad, n_states) state probabilities, 0 where padded
+        expected_trans: (n_states, n_states) expected transition counts
     """
-    n_states = log_trans.shape[0]
-    L = log_emissions.shape[0]
+    L_pad, n_states = log_emissions.shape
+    L = seq_length
+    log_prob, alphas = _forward_1d_core(
+        log_trans, log_emissions, L, init_state, final_state, scan_mode)
+    if forward_only:
+        return log_prob
+    betas = _backward_1d_core(log_trans, log_emissions, L, final_state, scan_mode)
+    real = length_mask(L_pad, L)
+    posteriors = jnp.where(real[:, None],
+                           jnp.exp(alphas + betas - log_prob), 0.0)
 
-    beta_term = log_trans[:, final_state]
+    def uses_between(t):
+        """P(s_t = i, s_{t+1} = j | data)."""
+        log_n = (alphas[t][:, None] + log_trans + log_emissions[t + 1][None, :]
+                 + betas[t + 1][None, :] - log_prob)
+        return jnp.where(t + 1 < L, jnp.exp(log_n), 0.0)
 
-    if L == 1:
-        return beta_term[None, :]
+    steps = jnp.arange(L_pad - 1)
+    if scan_mode == 'sequential':
+        # Accumulate, so as not to hold (L, n, n) here either.
+        counts, _ = jax.lax.scan(
+            lambda total, t: (total + uses_between(t), None),
+            jnp.zeros((n_states, n_states), alphas.dtype), steps)
+    else:
+        counts = jnp.sum(jax.vmap(uses_between)(steps), axis=0)
 
-    # T_t[i,j] = log_trans[i,j] + log_emit[t,j]
-    transfers = log_trans[None, :, :] + log_emissions[:, None, :]  # (L, n, n)
+    start = _start_1d(log_trans, log_emissions, init_state)
+    counts = counts + jnp.exp(start[:, None] + log_trans + log_emissions[0][None, :]
+                              + betas[0][None, :] - log_prob)
+    counts = counts.at[:, final_state].add(
+        jnp.exp(alphas[L - 1] + log_trans[:, final_state] - log_prob))
 
-    # We need suffix products S_t = T_{t+1} @ ... @ T_{L-1} for t=0..L-2
-    # Use transfers[1:] (positions 1..L-1), reverse, scan with reversed combine, reverse back.
-    # suffix_transfers has positions 1..L-1 (L-1 elements)
-    suffix_transfers = transfers[1:]  # (L-1, n, n)
-    reversed_t = suffix_transfers[::-1]  # [T_{L-1}, T_{L-2}, ..., T_1]
-
-    # With _logsemiring_combine_rev(a, b) = b @ a:
-    # prefix_rev[0] = T_{L-1}
-    # prefix_rev[1] = T_{L-2} @ T_{L-1}
-    # prefix_rev[k] = T_{L-1-k} @ ... @ T_{L-1}
-    prefix_rev = jax.lax.associative_scan(_logsemiring_combine_rev, reversed_t, axis=0)
-
-    # After reversing: suffix_arr[s] = T_{s+1} @ ... @ T_{L-1} for s=0..L-2
-    suffix_arr = prefix_rev[::-1]  # (L-1, n, n)
-
-    # beta_t[i] = logsumexp_j(S_t[i,j] + beta_term[j]) for t=0..L-2
-    betas_prefix = jax.nn.logsumexp(suffix_arr + beta_term[None, None, :], axis=2)
-
-    # Concatenate with beta_{L-1} = beta_term
-    betas = jnp.concatenate([betas_prefix, beta_term[None, :]], axis=0)
-
-    return betas
+    empty = jnp.zeros_like(counts).at[init_state, final_state].set(1.0)
+    counts = jnp.where(L == 0, empty, counts)
+    return (log_prob, *pk.zero_if_no_mass(log_prob, posteriors, counts))
 
 
-def forward_backward_1d_associative(log_trans, log_emissions,
-                                     init_state=S, final_state=E):
-    """Forward-Backward using associative scan for O(log L) parallel depth.
+def _forward_backward_1d(log_trans, log_emissions, init_state, final_state,
+                         scan_mode):
+    padded, L = pad_rows(log_emissions)
+    log_prob, posteriors, counts = forward_backward_1d_padded(
+        log_trans, padded, L, init_state, final_state, scan_mode=scan_mode)
+    return log_prob, crop(posteriors, log_emissions.shape[0]), counts
 
-    Same conventions as forward_backward_1d (sequential) but O(log L) depth.
+
+def forward_backward_1d(log_trans, log_emissions, init_state=S, final_state=E):
+    """Forward-Backward along a fixed alignment path.
+
+    When the state path itself is known, count its transitions directly instead.
 
     Returns:
         log_prob: total log probability
         posteriors: (L, n_states) posterior state probabilities
         expected_trans: (n_states, n_states) expected transition counts
     """
-    log_prob, alphas = forward_1d_associative(log_trans, log_emissions,
-                                               init_state, final_state)
-    betas = backward_1d_associative(log_trans, log_emissions, final_state)
-
-    posteriors = jnp.exp(alphas + betas - log_prob)
-
-    L = log_emissions.shape[0]
-    n_states = log_trans.shape[0]
-
-    # Interior transitions: P(s_t=i, s_{t+1}=j | data)
-    def trans_count(t):
-        log_counts = (alphas[t][:, None] + log_trans +
-                      log_emissions[t + 1][None, :] + betas[t + 1][None, :] - log_prob)
-        return jnp.exp(log_counts)
-
-    expected_trans = jnp.zeros((n_states, n_states))
-    if L > 1:
-        expected_trans = jnp.sum(jax.vmap(trans_count)(jnp.arange(L - 1)), axis=0)
-
-    # Terminal: P(s_{L-1}=i, end | data)
-    log_term = alphas[-1] + log_trans[:, final_state] - log_prob
-    expected_trans = expected_trans.at[:, final_state].add(jnp.exp(log_term))
-
-    # Initial: P(start, s_0=j | data)
-    alpha_init = jnp.full(n_states, NEG_INF).at[init_state].set(0.0)
-    log_init = (alpha_init[:, None] + log_trans +
-                log_emissions[0][None, :] + betas[0][None, :] - log_prob)
-    expected_trans = expected_trans + jnp.exp(log_init)
-
-    return log_prob, posteriors, expected_trans
+    return _forward_backward_1d(log_trans, log_emissions, init_state,
+                                final_state, 'sequential')
 
 
-def forward_1d_scan(log_trans, log_emissions, init_state=S, final_state=E,
-                     seq_length=None):
-    """Forward via jax.lax.scan (sequential, O(L) depth, O(L·n + n²) memory).
+def forward_backward_1d_associative(log_trans, log_emissions,
+                                    init_state=S, final_state=E):
+    """``forward_backward_1d`` in O(log L) parallel depth and O(L n^2) memory."""
+    return _forward_backward_1d(log_trans, log_emissions, init_state,
+                                final_state, 'associative')
 
-    Counterpart to forward_1d_associative which uses associative_scan
-    (O(log L) depth, O(L·n²) memory). For long sequences and large
-    state spaces (e.g. d3f3 with ns=47, L=1024) the associative path's
-    (L, n, n) prefix-product tensor is the dominant memory consumer
-    when vmapped over a batch — this scan variant trades parallel
-    depth for memory and lets larger configurations fit.
 
-    Same I/O as forward_1d_associative.
+@partial(jax.jit, static_argnames=('scan_mode',))
+def viterbi_1d_padded(log_trans, log_emissions, seq_length, init_state=S,
+                      final_state=E, scan_mode='sequential'):
+    """Viterbi on emissions the caller has already padded.
 
     Returns:
-        (log_prob, alphas) — log_prob is the total log probability;
-        alphas has shape (L, n_states).
+        log_prob: log probability of the best path
+        states: (L_pad,) its states, -1 where padded
     """
-    n_states = log_trans.shape[0]
-    L = log_emissions.shape[0]
+    L_pad, L = log_emissions.shape[0], seq_length
+    log_prob, scores = _forward_1d_core(
+        log_trans, log_emissions, L, init_state, final_state, scan_mode, pk.MAX)
+    last = jnp.argmax(scores[L - 1] + log_trans[:, final_state])
 
-    alpha_init = jnp.full(n_states, NEG_INF).at[init_state].set(0.0)
-    alpha0 = jax.nn.logsumexp(
-        alpha_init[:, None] + log_trans, axis=0) + log_emissions[0]
+    def step(state, t):
+        # state is the one at position t + 1, or None yet if t + 1 >= L.
+        state = jnp.where(t == L - 1, last,
+                          jnp.argmax(scores[t] + log_trans[:, state]))
+        return state, jnp.where(t < L, state, -1)
 
-    def _step(alpha_prev, log_emit_t):
-        # alpha_t[j] = logsumexp_i(alpha_{t-1}[i] + log_trans[i, j]) + log_emit[t, j]
-        alpha_t = jax.nn.logsumexp(
-            alpha_prev[:, None] + log_trans, axis=0) + log_emit_t
-        return alpha_t, alpha_t
-
-    _, alphas_rest = jax.lax.scan(_step, alpha0, log_emissions[1:])
-    alphas = jnp.concatenate([alpha0[None, :], alphas_rest], axis=0)
-
-    last_alpha = alphas[seq_length - 1] if seq_length is not None else alphas[-1]
-    log_prob = jax.nn.logsumexp(last_alpha + log_trans[:, final_state])
-    return log_prob, alphas
+    _, states = jax.lax.scan(step, last, jnp.arange(L_pad), reverse=True)
+    return log_prob, states
 
 
-def backward_1d_scan(log_trans, log_emissions, final_state=E):
-    """Backward via jax.lax.scan (O(L) depth, O(L·n + n²) memory).
+def viterbi_1d(log_trans, log_emissions, init_state=S, final_state=E,
+               scan_mode='sequential'):
+    """Best state path along a fixed alignment.
 
-    Counterpart to backward_1d_associative. Same I/O.
+    Ties go to the lowest state index.
 
     Returns:
-        betas: (L, n_states).
+        log_prob: log probability of the best path
+        states: (L,) its states
     """
-    n_states = log_trans.shape[0]
-    L = log_emissions.shape[0]
-
-    beta_term = log_trans[:, final_state]                       # (n,)
-    if L == 1:
-        return beta_term[None, :]
-
-    def _step(beta_next, log_emit_next):
-        # beta_t[i] = logsumexp_j(log_trans[i, j] + log_emit_{t+1}[j] + beta_{t+1}[j])
-        beta_t = jax.nn.logsumexp(
-            log_trans + log_emit_next[None, :] + beta_next[None, :], axis=1)
-        return beta_t, beta_t
-
-    # Reverse scan: process positions L-1..0. The "log_emit_next"
-    # consumed at iteration k corresponds to position L-1-k.
-    log_emit_rev = log_emissions[::-1]                          # (L, n)
-    _, betas_rev = jax.lax.scan(
-        _step, beta_term, log_emit_rev[:L - 1])                  # (L-1, n)
-    betas_prefix = betas_rev[::-1]                              # positions 0..L-2
-    betas = jnp.concatenate([betas_prefix, beta_term[None, :]], axis=0)
-    return betas
-
-
-def forward_backward_1d_padded(log_trans, log_emissions, seq_length,
-                                init_state=S, final_state=E,
-                                forward_only=False,
-                                scan_mode='associative'):
-    """Padded Forward-Backward for vmap batching over variable-length sequences.
-
-    Same as forward_backward_1d_associative but supports padding:
-    - log_emissions has shape (padded_L, n_states) where padded_L >= seq_length
-    - Positions 0..seq_length-1 are real; seq_length..padded_L-1 are padding
-    - Padding positions must have NEG_INF emissions (standard convention)
-    - seq_length is a dynamic (traced) integer for vmap compatibility
-
-    The forward pass uses seq_length to pick the terminal alpha.
-    The backward pass uses neutral (zero) emissions at padded positions
-    so the terminal condition propagates cleanly through padding.
-
-    Args:
-        scan_mode: 'associative' (default) uses jax.lax.associative_scan
-            for O(log L) parallel depth at the cost of O(L·n²) memory
-            per pair (the materialised prefix/suffix product tensors).
-            'sequential' uses jax.lax.scan: O(L) depth but O(L·n + n²)
-            memory. Pick 'sequential' when n is large enough that the
-            associative tensor dominates the GPU budget — e.g. MixDom's
-            d3f3 with ns=47 and L=1024 vmapped over B=200 spent ~1.8 GiB
-            on the prefix-product tensor alone, and on a 11 GiB GPU
-            that combined with class-aware accumulators caused d3f3c27
-            to OOM at JIT-compile time.
-
-    Returns:
-        log_prob: total log probability
-        posteriors: (padded_L, n_states) posterior probs (zero at padded positions)
-        expected_trans: (n_states, n_states) expected transition counts
-    """
-    if forward_only:
-        # Fast path: only compute log_prob, skip backward pass
-        if scan_mode == 'sequential':
-            return forward_1d_scan(log_trans, log_emissions,
-                                    init_state, final_state,
-                                    seq_length=seq_length)[0]
-        return forward_1d_associative(log_trans, log_emissions,
-                                       init_state, final_state,
-                                       seq_length=seq_length)[0]
-
-    padded_L = log_emissions.shape[0]
-    n_states = log_trans.shape[0]
-
-    if scan_mode == 'sequential':
-        # Sequential lax.scan: O(L) depth, O(L·n + n²) memory per pair.
-        # Avoids the (L, n, n) prefix/suffix tensors that dominate the
-        # vmapped associative path's footprint at large n (e.g. d3f3
-        # ns=47 with B=200, L=1024: ~1.8 GiB → ~8 MiB).
-        log_prob, alphas = forward_1d_scan(log_trans, log_emissions,
-                                            init_state, final_state,
-                                            seq_length=seq_length)
-    else:
-        # Forward: O(log L) associative scan with seq_length terminal support
-        log_prob, alphas = forward_1d_associative(log_trans, log_emissions,
-                                                   init_state, final_state,
-                                                   seq_length=seq_length)
-
-    # Backward: same self-loop padding trick across both modes.
-    log_trans_bwd = log_trans.at[final_state, final_state].set(0.0)
-
-    pos_idx = jnp.arange(padded_L)
-    state_idx = jnp.arange(n_states)
-    is_padded = pos_idx[:, None] >= seq_length
-    is_final = state_idx[None, :] == final_state
-    bwd_emissions = jnp.where(is_padded & is_final, 0.0,
-                     jnp.where(is_padded, NEG_INF, log_emissions))
-
-    if scan_mode == 'sequential':
-        betas = backward_1d_scan(log_trans_bwd, bwd_emissions, final_state)
-    else:
-        betas = backward_1d_associative(log_trans_bwd, bwd_emissions, final_state)
-
-    # Posteriors (zero at padded positions via forward NEG_INF → exp gives 0)
-    posteriors = jnp.exp(alphas + betas - log_prob)
-
-    if scan_mode == 'sequential':
-        # Sequential accumulation of expected transition counts: avoids
-        # the (L-1, n, n) materialised tensor of the vmap path. Memory
-        # collapses from O(L·n²) to O(n²) for the count accumulator.
-        def _step_trans(carry, t):
-            valid = (t < seq_length - 1).astype(jnp.float32)
-            log_counts = (alphas[t][:, None] + log_trans
-                          + log_emissions[t + 1][None, :]
-                          + betas[t + 1][None, :] - log_prob)
-            return carry + jnp.exp(log_counts) * valid, None
-
-        if padded_L > 1:
-            expected_trans, _ = jax.lax.scan(
-                _step_trans, jnp.zeros((n_states, n_states)),
-                jnp.arange(padded_L - 1))
-        else:
-            expected_trans = jnp.zeros((n_states, n_states))
-    else:
-        # Interior transitions: only count real positions (0..seq_length-2)
-        def trans_count(t):
-            # Zero out contribution if t >= seq_length - 1 (past real sequence)
-            valid = (t < seq_length - 1).astype(jnp.float32)
-            log_counts = (alphas[t][:, None] + log_trans +
-                          log_emissions[t + 1][None, :] + betas[t + 1][None, :] - log_prob)
-            return jnp.exp(log_counts) * valid
-
-        expected_trans = jnp.zeros((n_states, n_states))
-        if padded_L > 1:
-            expected_trans = jnp.sum(jax.vmap(trans_count)(jnp.arange(padded_L - 1)), axis=0)
-
-    # Terminal at real end: P(s_{seq_length-1}=i, end | data).
-    # Pin the start-index dtype to seq_length's so dynamic_slice doesn't
-    # mix int32 and int64 — that mismatch fires lax.concatenate when
-    # seq_length is int32 (from a vmapped int32 lengths array) and the
-    # literal 0 promotes to int64.
-    seq_idx_dtype = jnp.asarray(seq_length).dtype
-    last_alpha = jax.lax.dynamic_slice(
-        alphas,
-        (seq_length - 1, jnp.zeros((), dtype=seq_idx_dtype)),
-        (1, n_states))[0]
-    log_term = last_alpha + log_trans[:, final_state] - log_prob
-    expected_trans = expected_trans.at[:, final_state].add(jnp.exp(log_term))
-
-    # Initial: P(start, s_0=j | data)
-    alpha_init = jnp.full(n_states, NEG_INF).at[init_state].set(0.0)
-    log_init = (alpha_init[:, None] + log_trans +
-                log_emissions[0][None, :] + betas[0][None, :] - log_prob)
-    expected_trans = expected_trans + jnp.exp(log_init)
-
-    # Handle 0-length sequences: log_prob = log_trans[init, final],
-    # expected_trans has only the init→final count.
-    is_empty = (seq_length == 0)
-    empty_lp = log_trans[init_state, final_state]
-    empty_trans = jnp.zeros((n_states, n_states)).at[init_state, final_state].set(1.0)
-    log_prob = jnp.where(is_empty, empty_lp, log_prob)
-    expected_trans = jnp.where(is_empty, empty_trans, expected_trans)
-    posteriors = jnp.where(is_empty, jnp.zeros_like(posteriors), posteriors)
-
-    return log_prob, posteriors, expected_trans
+    padded, L = pad_rows(log_emissions)
+    log_prob, states = viterbi_1d_padded(log_trans, padded, L, init_state,
+                                         final_state, scan_mode)
+    return log_prob, crop(states, log_emissions.shape[0])
 
 
 # --- 2D Pair HMM Forward-Backward ---
@@ -1132,6 +896,7 @@ def mask_emissions_match_aligned(emit, state_types, match_positions_i, match_pos
         state_types: (ns,) state type array (S=0, M=1, I=2, D=3, E=4)
         match_positions_i: (n_matches,) int array of x-sequence positions (0-indexed)
         match_positions_j: (n_matches,) int array of y-sequence positions (0-indexed)
+            Pad both with -1, which allows nothing: no match ends at (0, 0).
 
     Returns:
         masked_emit: (Lx+1, Ly+1, ns) with match emissions at non-match positions set to NEG_INF
@@ -1198,791 +963,77 @@ def mask_emissions_match_pinned(emit, state_types, match_positions_i, match_posi
     return emit + penalty
 
 
-def _forward_2d_core(log_trans, state_types, emit, Lx, Ly):
-    """Core forward algorithm for a Pair HMM.
-
-    Generic over state types. States are classified by state_types:
-      M-type (state_types==1): predecessor at (i-1, j-1)
-      I-type (state_types==2): predecessor at (i, j-1)
-      D-type (state_types==3): predecessor at (i-1, j)
-
-    Args:
-        log_trans: (ns, ns) log transition matrix
-        state_types: (ns,) state type codes
-        emit: (Lx+1, Ly+1, ns) log emission probabilities
-        Lx, Ly: sequence lengths
-
-    Returns:
-        log_prob: total log probability
-        F: (Lx+1, Ly+1, ns) forward table
-    """
-    ns = log_trans.shape[0]
-    is_M = (state_types == M)
-    is_I = (state_types == I)
-    is_D = (state_types == D)
-
-    # Row 0: only I-type transitions from (0,0)
-    row0 = jnp.full((Ly + 1, ns), NEG_INF)
-    row0 = row0.at[0, S].set(0.0)
-
-    def row0_step(prev_cell, j):
-        # For each I-type state k: F[0,j,k] = logsumexp(F[0,j-1,:] + trans[:,k]) + emit[0,j,k]
-        raw = jax.nn.logsumexp(prev_cell[:, None] + log_trans, axis=0) + emit[0, j]
-        cell = jnp.where(is_I, raw, NEG_INF)
-        return cell, cell
-
-    _, row0_rest = jax.lax.scan(row0_step, row0[0], jnp.arange(1, Ly + 1))
-    row0 = jnp.concatenate([row0[0:1], row0_rest], axis=0)
-
-    # Rows 1..Lx
-    def row_step(prev_row, i):
-        # Column 0: only D-type states
-        raw0 = jax.nn.logsumexp(prev_row[0][:, None] + log_trans, axis=0) + emit[i, 0]
-        cell0 = jnp.where(is_D, raw0, NEG_INF)
-
-        def col_step(prev_cell, j):
-            # M-type: from prev_row[j-1]  (i-1, j-1)
-            m_val = jax.nn.logsumexp(prev_row[j - 1][:, None] + log_trans, axis=0) + emit[i, j]
-            # I-type: from prev_cell      (i, j-1)
-            i_val = jax.nn.logsumexp(prev_cell[:, None] + log_trans, axis=0) + emit[i, j]
-            # D-type: from prev_row[j]    (i-1, j)
-            d_val = jax.nn.logsumexp(prev_row[j][:, None] + log_trans, axis=0) + emit[i, j]
-
-            cell = jnp.where(is_M, m_val, jnp.where(is_I, i_val, jnp.where(is_D, d_val, NEG_INF)))
-            return cell, cell
-
-        _, row_rest = jax.lax.scan(col_step, cell0, jnp.arange(1, Ly + 1))
-        curr_row = jnp.concatenate([cell0[None], row_rest], axis=0)
-        return curr_row, curr_row
-
-    _, all_rows = jax.lax.scan(row_step, row0, jnp.arange(1, Lx + 1))
-
-    F = jnp.concatenate([row0[None], all_rows], axis=0)
-    e_idx = _find_e_idx(state_types)
-    log_prob = jax.nn.logsumexp(F[Lx, Ly, :] + log_trans[:, e_idx])
-
-    return log_prob, F
-
-
-def _forward_2d_core_diag(log_trans, state_types, emit, Lx, Ly,
-                          return_chart=True, real_Lx=None, real_Ly=None):
-    """Anti-diagonal wavefront forward for 2D pair HMM.
-
-    Same recursion as _forward_2d_core but parallelizes over each
-    anti-diagonal d = i + j: cells on diagonal d depend only on cells on
-    diagonals d-1 (I, D) and d-2 (M), so the cells on a single diagonal
-    are independent and can be processed by jax.vmap. Sequential depth
-    drops from O(Lx*Ly) to O(Lx+Ly).
-
-    Carry is only two diagonals (d-1 and d-2), not the full grid.
-    Diagonal cells are emitted as scan output and scattered into the
-    full grid after the scan.
-
-    Lx and Ly must be Python ints (typically the geometric-bin padded
-    sizes used by forward_backward_2d).
-
-    return_chart=True (default): materializes and returns the full
-    (Lx+1, Ly+1, ns) forward chart F, returning (log_prob, F). This is
-    the original behavior, unchanged.
-
-    return_chart=False: forward-only, linear-space. The diagonal scan is
-    run with output None (nothing O(L^2) is stacked; carry stays the two
-    O(D_max*ns) diagonals) and the full-grid scatter is skipped. The
-    endpoint cell at (real_Lx, real_Ly) — defaulting to (Lx, Ly) when
-    real_* is None — is captured during the scan, and only the terminal
-    log-probability is returned as (log_prob, None). real_Lx/real_Ly may
-    be traced jnp scalars (safe under vmap).
-    """
-    ns = log_trans.shape[0]
-    is_M = (state_types == M)
-    is_I = (state_types == I)
-    is_D = (state_types == D)
-
-    # Max width of any anti-diagonal is min(Lx, Ly) + 1.
-    D_max = min(Lx, Ly) + 1
-    n_diags = Lx + Ly  # diagonals 1..Lx+Ly
-
-    # Diagonal d=0 has one cell: (0, 0) with F[0,0,S]=0.
-    diag0 = jnp.full((D_max, ns), NEG_INF)
-    diag0 = diag0.at[0, S].set(0.0)
-
-    def _i_min(d):
-        return jnp.maximum(0, d - Ly)
-
-    def compute_cell(prev, prev_prev, d, k):
-        """Compute cell k on diagonal d from prev (d-1) and prev_prev (d-2)."""
-        i = _i_min(d) + k
-        j = d - i
-        # Predecessor local indices on their diagonals
-        # M: (i-1, j-1) on d-2, local idx = (i-1) - i_min(d-2)
-        m_k = (i - 1) - _i_min(d - 2)
-        m_k = jnp.clip(m_k, 0, D_max - 1)
-        m_pred = prev_prev[m_k]
-        m_val = jax.nn.logsumexp(m_pred[:, None] + log_trans, axis=0) + emit[i, j]
-
-        # I: (i, j-1) on d-1, local idx = i - i_min(d-1)
-        i_k = i - _i_min(d - 1)
-        i_k = jnp.clip(i_k, 0, D_max - 1)
-        i_pred = prev[i_k]
-        i_val = jax.nn.logsumexp(i_pred[:, None] + log_trans, axis=0) + emit[i, j]
-
-        # D: (i-1, j) on d-1, local idx = (i-1) - i_min(d-1)
-        d_k = (i - 1) - _i_min(d - 1)
-        d_k = jnp.clip(d_k, 0, D_max - 1)
-        d_pred = prev[d_k]
-        d_val = jax.nn.logsumexp(d_pred[:, None] + log_trans, axis=0) + emit[i, j]
-
-        # Boundary masks
-        m_val = jnp.where((i >= 1) & (j >= 1), m_val, NEG_INF)
-        i_val = jnp.where(j >= 1, i_val, NEG_INF)
-        d_val = jnp.where(i >= 1, d_val, NEG_INF)
-        return jnp.where(is_M, m_val,
-                jnp.where(is_I, i_val,
-                jnp.where(is_D, d_val, NEG_INF)))
-
-    def scan_fn(carry, d):
-        prev, prev_prev = carry  # (D_max, ns) each
-        ks = jnp.arange(D_max)
-        i_vals = _i_min(d) + ks
-        j_vals = d - i_vals
-        valid = (i_vals <= Lx) & (j_vals >= 0) & (j_vals <= Ly)
-        cells = jax.vmap(lambda k: compute_cell(prev, prev_prev, d, k))(ks)
-        cells = jnp.where(valid[:, None], cells, NEG_INF)
-        return (cells, prev), cells
-
-    e_idx = _find_e_idx(state_types)
-
-    if not return_chart:
-        # Forward-only, linear-space: no O(L^2) stacking, no full-grid
-        # scatter. Carry the two diagonals AND the captured endpoint cell.
-        term_Lx = Lx if real_Lx is None else real_Lx
-        term_Ly = Ly if real_Ly is None else real_Ly
-        d_end = term_Lx + term_Ly
-        # Local index of the endpoint on its anti-diagonal.
-        k_star = term_Lx - jnp.maximum(0, d_end - Ly)
-
-        def scan_fn_noout(carry, d):
-            prev, prev_prev, saved = carry
-            ks = jnp.arange(D_max)
-            i_vals = _i_min(d) + ks
-            j_vals = d - i_vals
-            valid = (i_vals <= Lx) & (j_vals >= 0) & (j_vals <= Ly)
-            cells = jax.vmap(lambda k: compute_cell(prev, prev_prev, d, k))(ks)
-            cells = jnp.where(valid[:, None], cells, NEG_INF)
-            # Capture the endpoint cell when this diagonal holds it.
-            saved = jnp.where(d == d_end, cells[k_star], saved)
-            return (cells, prev, saved), None
-
-        # Init saved to the (0,0) cell value in case d_end == 0 (both real
-        # lengths zero): diag0[0] holds F[0,0] = e_S at S. When d_end > 0
-        # the scan overwrites saved on the endpoint diagonal.
-        saved0 = diag0[0]
-        (_, _, saved), _ = jax.lax.scan(
-            scan_fn_noout,
-            (diag0, jnp.full((D_max, ns), NEG_INF), saved0),
-            jnp.arange(1, n_diags + 1))
-
-        log_prob = jax.nn.logsumexp(saved + log_trans[:, e_idx])
-        return log_prob, None
-
-    (_, _), all_diags = jax.lax.scan(
-        scan_fn, (diag0, jnp.full((D_max, ns), NEG_INF)),
-        jnp.arange(1, n_diags + 1))
-    # all_diags: (n_diags, D_max, ns) — diags 1..Lx+Ly
-
-    # Assemble the full (Lx+1, Ly+1, ns) chart with ONE gather: cell (i, j) lies on diagonal d = i + j at
-    # position k = i - max(0, d - Ly) of all_diags[d - 1]. (A fori_loop of one scatter per diagonal, as before,
-    # launched Lx+Ly small kernels per pass and cost several forward passes on a GPU.)
-    ii, jj = jnp.meshgrid(jnp.arange(Lx + 1), jnp.arange(Ly + 1), indexing='ij')
-    dd = ii + jj
-    kk = ii - jnp.maximum(0, dd - Ly)
-    F = all_diags[jnp.clip(dd - 1, 0, n_diags - 1), kk]          # (Lx+1, Ly+1, ns)
-    F = F.at[0, 0].set(diag0[0])                                   # diagonal 0: only F[0, 0, S] = 0
-
-    log_prob = jax.nn.logsumexp(F[Lx, Ly, :] + log_trans[:, e_idx])
-    return log_prob, F
-
-
-def _backward_2d_core_diag(log_trans, state_types, emit, Lx, Ly,
-                            real_Lx=None, real_Ly=None):
-    """Anti-diagonal wavefront backward for 2D pair HMM.
-
-    Mirror of _forward_2d_core_diag — scans diagonals from high to low.
-    Successor of cell (i, j, k) is at (i+1, j+1) for M-type k, (i, j+1)
-    for I-type k, (i+1, j) for D-type k. So cells on diagonal d depend
-    only on cells on diagonals d+1 (I, D) and d+2 (M).
-
-    Carry is only two diagonals (d+1 and d+2), not the full grid.
-
-    real_Lx/real_Ly (optional traced jnp scalars): when provided, the
-    terminal condition B[real_Lx, real_Ly, k] = log_trans[k, E_idx] is
-    placed at the real endpoint instead of the padded corner (Lx, Ly).
-    Used under vmap when sequences are pre-padded to Lx_pad, Ly_pad.
-    """
-    ns = log_trans.shape[0]
-    is_M = (state_types == M)
-    is_I = (state_types == I)
-    is_D = (state_types == D)
-
-    e_idx = _find_e_idx(state_types)
-    term_Lx = Lx if real_Lx is None else real_Lx
-    term_Ly = Ly if real_Ly is None else real_Ly
-    D_max = min(Lx, Ly) + 1
-    n_diags = Lx + Ly  # diagonals 0..Lx+Ly-1
-
-    def _i_min(d):
-        return jnp.maximum(0, d - Ly)
-
-    # Terminal diagonal: d_term = term_Lx + term_Ly
-    # Place B[term_Lx, term_Ly] = log_trans[:, E_idx] at the right local position.
-    term_d = term_Lx + term_Ly
-    term_diag = jnp.full((D_max, ns), NEG_INF)
-    term_k = term_Lx - _i_min(term_d)
-    term_diag = term_diag.at[term_k].set(log_trans[:, e_idx])
-
-    def compute_cell(next_diag, next_next_diag, d, k):
-        """Compute backward cell k on diagonal d from next (d+1) and next_next (d+2)."""
-        i = _i_min(d) + k
-        j = d - i
-
-        # M successor at (i+1, j+1) on d+2, local idx = (i+1) - i_min(d+2)
-        m_k = (i + 1) - _i_min(d + 2)
-        m_k = jnp.clip(m_k, 0, D_max - 1)
-        succ_M = emit[jnp.clip(i+1, 0, Lx), jnp.clip(j+1, 0, Ly)] + next_next_diag[m_k]
-        contrib_M = log_trans + succ_M[None, :]
-        contrib_M = jnp.where(is_M[None, :], contrib_M, NEG_INF)
-        m_val = jax.nn.logsumexp(contrib_M, axis=1)
-
-        # I successor at (i, j+1) on d+1, local idx = i - i_min(d+1)
-        i_k = i - _i_min(d + 1)
-        i_k = jnp.clip(i_k, 0, D_max - 1)
-        succ_I = emit[jnp.clip(i, 0, Lx), jnp.clip(j+1, 0, Ly)] + next_diag[i_k]
-        contrib_I = log_trans + succ_I[None, :]
-        contrib_I = jnp.where(is_I[None, :], contrib_I, NEG_INF)
-        i_val = jax.nn.logsumexp(contrib_I, axis=1)
-
-        # D successor at (i+1, j) on d+1, local idx = (i+1) - i_min(d+1)
-        d_k = (i + 1) - _i_min(d + 1)
-        d_k = jnp.clip(d_k, 0, D_max - 1)
-        succ_D = emit[jnp.clip(i+1, 0, Lx), jnp.clip(j, 0, Ly)] + next_diag[d_k]
-        contrib_D = log_trans + succ_D[None, :]
-        contrib_D = jnp.where(is_D[None, :], contrib_D, NEG_INF)
-        d_val = jax.nn.logsumexp(contrib_D, axis=1)
-
-        # Boundary masks
-        m_val = jnp.where((i < Lx) & (j < Ly), m_val, NEG_INF)
-        i_val = jnp.where(j < Ly, i_val, NEG_INF)
-        d_val = jnp.where(i < Lx, d_val, NEG_INF)
-
-        return jnp.logaddexp(m_val, jnp.logaddexp(i_val, d_val))
-
-    def scan_fn(carry, d):
-        next_diag, next_next_diag = carry
-        ks = jnp.arange(D_max)
-        i_vals = _i_min(d) + ks
-        j_vals = d - i_vals
-        valid = ((i_vals <= Lx) & (j_vals >= 0) & (j_vals <= Ly)
-                 & ~((i_vals == term_Lx) & (j_vals == term_Ly)))
-        cells = jax.vmap(lambda k: compute_cell(next_diag, next_next_diag, d, k))(ks)
-        # Keep terminal cell value from init; mask invalid cells
-        is_term = (i_vals == term_Lx) & (j_vals == term_Ly)
-        term_vals = jnp.where(is_term[:, None],
-                              jnp.broadcast_to(log_trans[:, e_idx], (D_max, ns)),
-                              NEG_INF)
-        cells = jnp.where(valid[:, None], cells, term_vals)
-        return (cells, next_diag), cells
-
-    # Highest diagonal is Lx+Ly. We need to initialize properly:
-    # The terminal diagonal term_d has the terminal condition.
-    # Diagonals above term_d are all NEG_INF.
-    # We scan from d = Lx+Ly-1 down to 0 (n_diags = Lx+Ly steps).
-    # But we need to handle term_d correctly. The scan needs the
-    # two diagonals above the current one. For d = Lx+Ly-1, we need
-    # diag at Lx+Ly (= term_d when real_Lx=Lx, real_Ly=Ly) and Lx+Ly+1 (empty).
-
-    # Build initial "next" and "next_next" for d = Lx+Ly-1:
-    # next = diagonal Lx+Ly (contains terminal if term_d == Lx+Ly)
-    # next_next = diagonal Lx+Ly+1 (always empty)
-    diag_top = jnp.full((D_max, ns), NEG_INF)
-    # If term_d == Lx+Ly, place terminal there
-    top_k = term_Lx - _i_min(jnp.int32(Lx + Ly))
-    top_k = jnp.clip(top_k, 0, D_max - 1)
-    is_top_term = (term_d == Lx + Ly)
-    diag_top = jnp.where(
-        is_top_term,
-        diag_top.at[top_k].set(log_trans[:, e_idx]),
-        diag_top)
-    empty = jnp.full((D_max, ns), NEG_INF)
-
-    # Scan from d = Lx+Ly-1 down to 0
-    (_, _), all_diags = jax.lax.scan(
-        scan_fn, (diag_top, empty),
-        jnp.arange(n_diags)[::-1])
-    # all_diags: (n_diags, D_max, ns) for diags Lx+Ly-1 down to 0
-
-    # Assemble the full chart with ONE gather (see _forward_2d_core_diag): all_diags[idx] is diagonal
-    # d = (Lx+Ly-1) - idx, cell (i, j) at position k = i - max(0, d - Ly); diagonal Lx+Ly is diag_top.
-    ii, jj = jnp.meshgrid(jnp.arange(Lx + 1), jnp.arange(Ly + 1), indexing='ij')
-    dd = ii + jj
-    kk = ii - jnp.maximum(0, dd - Ly)
-    idx = jnp.clip((Lx + Ly - 1) - dd, 0, n_diags - 1)
-    B = jnp.where((dd == Lx + Ly)[:, :, None], diag_top[kk], all_diags[idx, kk])
-    B = B.at[term_Lx, term_Ly].set(log_trans[:, e_idx])
-
-    return B
-
-
-def _logsemiring_affine_compose(g, f):
-    """Compose two log-semiring affine operators, returning f∘g.
-
-    An operator is a pair (A, b) representing the map
-        op(v)_k = logaddexp( b_k, logsumexp_s(v_s + A[s, k]) )
-    on a log-space state vector v of length ns.
-
-    Composition (f∘g)(v) = f(g(v)) is itself affine:
-        A_{f∘g}[t, k] = logsumexp_s( A_g[t, s] + A_f[s, k] )      (log-semiring matmul)
-        b_{f∘g}[k]    = logaddexp( b_f[k], logsumexp_s(b_g[s] + A_f[s, k]) )
-
-    Both inputs/outputs are batched over a leading column axis (the axis
-    jax.lax.associative_scan reduces over), with A of shape (..., ns, ns)
-    and b of shape (..., ns). This makes the per-row I-recurrence an
-    associative (parallel-prefix) scan of depth O(log Ly) instead of a
-    sequential scan of depth O(Ly).
-    """
-    A_g, b_g = g
-    A_f, b_f = f
-    # log-semiring matmul: A_out[..., t, k] = logsumexp_s(A_g[..., t, s] + A_f[..., s, k])
-    A_out = jax.nn.logsumexp(A_g[..., :, :, None] + A_f[..., None, :, :], axis=-2)
-    # b_out[..., k] = logaddexp(b_f[..., k], logsumexp_s(b_g[..., s] + A_f[..., s, k]))
-    b_prop = jax.nn.logsumexp(b_g[..., :, None] + A_f, axis=-2)
-    b_out = jnp.logaddexp(b_f, b_prop)
-    # NEG_INF is a finite sentinel (-1e30), so summing two sentinels inside the
-    # log-semiring matmul underflows to ~-2e30. Clamp back to the sentinel floor
-    # so masked/impossible entries stay at NEG_INF instead of drifting; genuine
-    # (finite) log-values are many orders of magnitude above NEG_INF, so the
-    # clamp is a no-op for them.
-    A_out = jnp.maximum(A_out, NEG_INF)
-    b_out = jnp.maximum(b_out, NEG_INF)
-    return A_out, b_out
-
-
-def _forward_2d_core_rowscan(log_trans, state_types, emit, Lx, Ly):
-    """Row-scan forward for 2D pair HMM.
-
-    Memory-efficient alternative to _forward_2d_core_diag for large state
-    counts (e.g. 502-state MixDom). Uses O(Ly * ns) carry instead of
-    O(D_max * ns) diagonal carry, but avoids the vmap-over-D_max logsumexp
-    that causes XLA compilation blowup.
-
-    Outer jax.lax.scan over rows (i=0..Lx), inner jax.lax.scan over
-    columns (j) for I-type sequential dependency.
-
-    Lx and Ly must be Python ints (padded bin sizes).
-    """
-    ns = log_trans.shape[0]
-    is_M = (state_types == M)
-    is_I = (state_types == I)
-    is_D = (state_types == D)
-
-    # trans_to_M[src] = log_trans[src, k] for M-type k, else NEG_INF
-    # We need: for each destination state k, the contribution from each type.
-    # log_trans is (ns, ns): log_trans[src, dst]
-    # For M-type destinations: trans_M[:, k] = log_trans[:, k] if is_M[k] else NEG_INF
-    trans_M = jnp.where(is_M[None, :], log_trans, NEG_INF)  # (ns, ns)
-    trans_I = jnp.where(is_I[None, :], log_trans, NEG_INF)  # (ns, ns)
-    trans_D = jnp.where(is_D[None, :], log_trans, NEG_INF)  # (ns, ns)
-
-    # Row 0: F[0, 0, S] = 0, then I-type transitions along j
-    row0 = jnp.full((Ly + 1, ns), NEG_INF)
-    row0 = row0.at[0, S].set(0.0)
-
-    # Fill row 0 columns 1..Ly via an associative (parallel-prefix) scan over
-    # the I-type recurrence. Elementary operator for column j (j=1..Ly):
-    #   cell[j] = logsumexp_s(cell[j-1][s] + trans_I[s,:]) + emit[0, j]
-    # i.e. affine op (A_j, b_j) with A_j[s,k] = trans_I[s,k] + emit[0,j,k],
-    # b_j = NEG_INF (no free/M/D input on row 0). The cumulative composite
-    # operators P_j = O_j∘...∘O_1 applied to cell0 give every column at once,
-    # in O(log Ly) sequential depth instead of O(Ly).
-    if Ly > 0:
-        cell0_r0 = row0[0]  # (ns,)
-        # Per-column elementary operators, batched over the column (scan) axis.
-        A_r0 = trans_I[None, :, :] + emit[0, 1:Ly + 1][:, None, :]  # (Ly, ns, ns)
-        b_r0 = jnp.full((Ly, ns), NEG_INF)
-        A_cum, b_cum = jax.lax.associative_scan(
-            _logsemiring_affine_compose, (A_r0, b_r0), axis=0)
-        # Apply each cumulative operator to cell0: P_j(cell0)_k =
-        #   logaddexp(b_cum[j,k], logsumexp_s(cell0[s] + A_cum[j,s,k]))
-        row0_cols = jnp.maximum(jnp.logaddexp(
-            b_cum,
-            jax.nn.logsumexp(cell0_r0[None, :, None] + A_cum, axis=1)), NEG_INF)  # (Ly, ns)
-        row0 = row0.at[1:].set(row0_cols)
-
-    def _process_row(prev_row, i):
-        """Compute row i given row i-1 (prev_row).
-
-        For each column j:
-          M-contrib[j, k] = logsumexp_src(prev_row[j-1, src] + trans_M[src, k]) + emit[i, j, k]
-          D-contrib[j, k] = logsumexp_src(prev_row[j, src] + trans_D[src, k]) + emit[i, j, k]
-        These are "free inputs" from the previous row.
-        I-contrib propagates sequentially along j.
-        """
-        # Precompute M contributions for columns 1..Ly (from prev_row[0..Ly-1])
-        # m_free[j-1] for j=1..Ly: prev_row[j-1] @ trans_M + emit[i, j]
-        def _m_contrib(j_minus_1):
-            j = j_minus_1 + 1
-            return jax.nn.logsumexp(
-                prev_row[j_minus_1][:, None] + trans_M, axis=0) + emit[i, j]
-        m_free = jax.vmap(_m_contrib)(jnp.arange(Ly))  # (Ly, ns)
-
-        # Precompute D contributions for columns 0..Ly (from prev_row[0..Ly])
-        # d_free[j] for j=0..Ly: prev_row[j] @ trans_D + emit[i, j]
-        def _d_contrib(j):
-            return jax.nn.logsumexp(
-                prev_row[j][:, None] + trans_D, axis=0) + emit[i, j]
-        d_free = jax.vmap(_d_contrib)(jnp.arange(Ly + 1))  # (Ly+1, ns)
-
-        # Column 0: only D contribution (no M or I from left)
-        cell0 = d_free[0]
-
-        # Columns 1..Ly: M+D "free" input from the previous row, then the
-        # I-recurrence propagates sequentially from the left. That recurrence is
-        # a first-order log-semiring affine recurrence, so we solve it with an
-        # associative (parallel-prefix) scan in O(log Ly) depth instead of the
-        # O(Ly) sequential scan that starved the GPU.
-        #   cell[j] = logaddexp( free[j],
-        #                        logsumexp_s(cell[j-1][s] + trans_I[s,:]) + emit[i,j] )
-        # Elementary operator for column j (j=1..Ly), indexed by idx=j-1:
-        #   A_j[s,k] = trans_I[s,k] + emit[i,j,k]
-        #   b_j[k]   = free[j,k] = logaddexp(m_free[j-1,k], d_free[j,k])
-        if Ly > 0:
-            free = jnp.logaddexp(m_free, d_free[1:])            # (Ly, ns)
-            A_col = trans_I[None, :, :] + emit[i, 1:Ly + 1][:, None, :]  # (Ly, ns, ns)
-            A_cum, b_cum = jax.lax.associative_scan(
-                _logsemiring_affine_compose, (A_col, free), axis=0)
-            # Apply cumulative operators to cell0 for every column at once.
-            row_cols = jnp.maximum(jnp.logaddexp(
-                b_cum,
-                jax.nn.logsumexp(cell0[None, :, None] + A_cum, axis=1)), NEG_INF)  # (Ly, ns)
-            new_row = jnp.concatenate([cell0[None, :], row_cols], axis=0)
-        else:
-            new_row = cell0[None, :]
-        return new_row, new_row
-
-    # Scan over rows 1..Lx
-    _, all_rows = jax.lax.scan(_process_row, row0, jnp.arange(1, Lx + 1))
-    # all_rows: (Lx, Ly+1, ns) for rows 1..Lx
-    F = jnp.concatenate([row0[None, :, :], all_rows], axis=0)  # (Lx+1, Ly+1, ns)
-
-    e_idx = _find_e_idx(state_types)
-    log_prob = jax.nn.logsumexp(F[Lx, Ly, :] + log_trans[:, e_idx])
-    return log_prob, F
-
-
-def _backward_2d_core_rowscan(log_trans, state_types, emit, Lx, Ly,
-                                real_Lx=None, real_Ly=None):
-    """Row-scan backward for 2D pair HMM.
-
-    Memory-efficient alternative to _backward_2d_core_diag for large state
-    counts. Scans rows from Lx down to 0.
-
-    For cell (i, j, k):
-      B[i,j,k] = logsumexp over successor states k' of:
-        M-type k': trans[k,k'] + emit[i+1,j+1,k'] + B[i+1,j+1,k']
-        D-type k': trans[k,k'] + emit[i+1,j,k'] + B[i+1,j,k']
-        I-type k': trans[k,k'] + emit[i,j+1,k'] + B[i,j+1,k']
-
-    M and D successors are on the next row (known). I successors are on the
-    same row at j+1 (sequential dependency, scan j from Ly-1 down to 0).
-
-    real_Lx/real_Ly: optional traced jnp scalars for terminal placement.
-    """
-    ns = log_trans.shape[0]
-    is_M = (state_types == M)
-    is_I = (state_types == I)
-    is_D = (state_types == D)
-
-    e_idx = _find_e_idx(state_types)
-    term_Lx = Lx if real_Lx is None else real_Lx
-    term_Ly = Ly if real_Ly is None else real_Ly
-
-    # Masks for successor types applied to log_trans
-    # For M-type successors: trans[k, k'] where k' is M-type
-    trans_M = jnp.where(is_M[None, :], log_trans, NEG_INF)  # (ns, ns)
-    trans_I = jnp.where(is_I[None, :], log_trans, NEG_INF)  # (ns, ns)
-    trans_D = jnp.where(is_D[None, :], log_trans, NEG_INF)  # (ns, ns)
-
-    # Terminal row: B[term_Lx, term_Ly, k] = log_trans[k, e_idx]
-    # Initialize last row to NEG_INF, place terminal condition
-    last_row = jnp.full((Ly + 1, ns), NEG_INF)
-    last_row = last_row.at[term_Ly].set(log_trans[:, e_idx])
-
-    # For the terminal row (row = term_Lx = Lx in unpadded case),
-    # we need to fill backward values for j < term_Ly using I-type successors.
-    # B[term_Lx, j, k] = logsumexp_k'(trans[k,k'] + emit[term_Lx,j+1,k'] + B[term_Lx,j+1,k'])
-    # for I-type k' only (no M or D successors since we're at the last row).
-
-    # Scan j from term_Ly-1 down to 0 on the terminal row
-    def _col_scan_bwd_terminal(next_cell, j):
-        """Backward I-type propagation on the terminal row."""
-        # I successor at (i, j+1): trans[k, k'] + emit[i, j+1, k'] + B[i, j+1, k']
-        succ_I = emit[term_Lx, j + 1] + next_cell  # (ns,)
-        i_contrib = jax.nn.logsumexp(trans_I + succ_I[None, :], axis=1)  # (ns,)
-        # Only valid if j+1 <= term_Ly (which it is since we scan from term_Ly-1)
-        # But we need to mask: this row is at i=term_Lx, only I transitions valid
-        return i_contrib, i_contrib
-
-    # We need to handle variable term_Ly (traced). Use full scan over Ly columns
-    # and mask.
-
-    # Actually, for the terminal row, we need to propagate backward from term_Ly.
-    # For j >= term_Ly: B = NEG_INF (except j = term_Ly which is the terminal)
-    # For j < term_Ly: only I-type successors on same row
-    # Also at i = Lx (padded), for i < real_Lx there could be D successors too.
-    # But at the terminal row (i = term_Lx = Lx in padded case), only I is valid.
-
-    # Fill terminal row: scan from Ly-1 down to 0
-    def _fill_terminal_col(next_cell, rev_j):
-        """Fill terminal row column by column from right to left."""
-        j = rev_j
-        succ_I = emit[term_Lx, j + 1] + next_cell  # (ns,)
-        i_contrib = jax.nn.logsumexp(trans_I + succ_I[None, :], axis=1)  # (ns,)
-        # Only valid if j < term_Ly (j+1 <= term_Ly)
-        cell = jnp.where(j < term_Ly, i_contrib, NEG_INF)
-        # Keep terminal value at j == term_Ly
-        cell = jnp.where(j == term_Ly, log_trans[:, e_idx], cell)
-        return cell, cell
-
-    if Ly > 0:
-        _, term_row_cols = jax.lax.scan(
-            _fill_terminal_col, last_row[term_Ly],
-            jnp.arange(Ly)[::-1])  # scan from Ly-1 down to 0
-        # term_row_cols is (Ly, ns) in reverse order (Ly-1, Ly-2, ..., 0)
-        # Reverse to get (0, 1, ..., Ly-1)
-        term_row_cols = term_row_cols[::-1]
-        last_row = jnp.concatenate([term_row_cols, last_row[Ly:Ly+1]], axis=0)  # (Ly+1, ns)
-    # else: Ly=0, last_row already has terminal at j=0
-
-    def _process_row_bwd(next_row, i):
-        """Compute backward row i given row i+1 (next_row).
-
-        For cell (i, j, k):
-          M-contrib: logsumexp_k'(trans_M[k,k'] + emit[i+1,j+1,k'] + next_row[j+1,k'])
-          D-contrib: logsumexp_k'(trans_D[k,k'] + emit[i+1,j,k'] + next_row[j,k'])
-        These are free inputs from the next row.
-          I-contrib: logsumexp_k'(trans_I[k,k'] + emit[i,j+1,k'] + B[i,j+1,k'])
-        Sequential dependency scanning j from right to left.
-        """
-        # Precompute M contributions for j=0..Ly-1 (successor at (i+1, j+1))
-        def _m_contrib(j):
-            succ = emit[i + 1, j + 1] + next_row[j + 1]  # (ns,)
-            return jax.nn.logsumexp(trans_M + succ[None, :], axis=1)  # (ns,)
-        m_free = jax.vmap(_m_contrib)(jnp.arange(Ly)) if Ly > 0 else jnp.empty((0, ns))  # (Ly, ns)
-
-        # Precompute D contributions for j=0..Ly (successor at (i+1, j))
-        def _d_contrib(j):
-            succ = emit[i + 1, j] + next_row[j]  # (ns,)
-            return jax.nn.logsumexp(trans_D + succ[None, :], axis=1)  # (ns,)
-        d_free = jax.vmap(_d_contrib)(jnp.arange(Ly + 1))  # (Ly+1, ns)
-
-        # Column Ly: only D contribution (no M successor at j+1=Ly+1, no I to right)
-        cell_Ly = d_free[Ly]
-
-        # Columns Ly-1 down to 0: M+D free input + I propagation
-        def _col_scan_bwd(next_cell, rev_idx):
-            """Process column j = rev_idx (scanning right to left)."""
-            j = rev_idx
-            # M+D free input
-            free = jnp.logaddexp(m_free[j], d_free[j])
-            # I contribution from next_cell (which is B[i, j+1])
-            succ_I = emit[i, j + 1] + next_cell  # (ns,)
-            i_contrib = jax.nn.logsumexp(trans_I + succ_I[None, :], axis=1)  # (ns,)
-            cell = jnp.logaddexp(free, i_contrib)
-            return cell, cell
-
-        if Ly > 0:
-            _, row_cols = jax.lax.scan(
-                _col_scan_bwd, cell_Ly,
-                jnp.arange(Ly)[::-1])  # scan from Ly-1 down to 0
-            row_cols = row_cols[::-1]  # (Ly, ns) now in order 0..Ly-1
-            new_row = jnp.concatenate([row_cols, cell_Ly[None, :]], axis=0)
-        else:
-            new_row = cell_Ly[None, :]
-        return new_row, new_row
-
-    # Wrap _process_row_bwd to handle real_Lx < Lx: rows beyond term_Lx
-    # are all NEG_INF, and row term_Lx is the terminal row (last_row).
-    def _process_row_bwd_masked(next_row, i):
-        # For i > term_Lx: beyond real sequence → NEG_INF, carry = last_row
-        # For i == term_Lx: this IS the terminal row → output last_row
-        # For i < term_Lx: normal backward computation
-        computed_row, _ = _process_row_bwd(next_row, i)
-        is_below = (i < term_Lx)
-        is_at = (i == term_Lx)
-        out_row = jnp.where(is_below, computed_row,
-                  jnp.where(is_at, last_row, jnp.full_like(computed_row, NEG_INF)))
-        carry = jnp.where(is_below, computed_row,
-                 jnp.where(is_at, last_row, last_row))
-        return carry, out_row
-
-    # Scan over rows Lx-1 down to 0
-    if Lx > 0:
-        _, all_rows = jax.lax.scan(
-            _process_row_bwd_masked, last_row,
-            jnp.arange(Lx)[::-1])  # scan from Lx-1 down to 0
-        all_rows = all_rows[::-1]  # (Lx, Ly+1, ns) now in order 0..Lx-1
-        B = jnp.concatenate([all_rows, last_row[None, :, :]], axis=0)
-    else:
-        B = last_row[None, :, :]
-
-    return B
-
-
-def _backward_2d_core(log_trans, state_types, emit, Lx, Ly):
-    """Core backward algorithm for a Pair HMM.
-
-    At cell (i,j), state k:
-      β(i,j,k) = logsumexp over successor states k' of
-                  [trans(k,k') + emit(succ,k') + β(succ,k')]
-    where successor position depends on state type of k':
-      M-type: (i+1, j+1),  I-type: (i, j+1),  D-type: (i+1, j)
-
-    Returns:
-        B: (Lx+1, Ly+1, ns) backward table
-    """
-    ns = log_trans.shape[0]
-    is_M = (state_types == M)
-    is_I = (state_types == I)
-    is_D = (state_types == D)
-
-    # Terminal: β(Lx, Ly, k) = log_trans[k, E_idx]
-    e_idx = _find_e_idx(state_types)
-    beta_final = log_trans[:, e_idx]
-
-    # Last row (i=Lx): only I-type successors valid
-    last_row = jnp.full((Ly + 1, ns), NEG_INF)
-    last_row = last_row.at[Ly].set(beta_final)
-
-    def last_row_step(beta_next, j):
-        # Only I-type states at (Lx, j+1) are reachable
-        # β(Lx,j,k) = Σ_{k' is I-type} trans[k,k'] * emit(Lx,j+1,k') * β(Lx,j+1,k')
-        succ_emit = emit[Lx, j + 1]  # (ns,)
-        contrib = log_trans + succ_emit[None, :] + beta_next[None, :]  # (ns, ns)
-        # Zero out non-I successor contributions
-        contrib = jnp.where(is_I[None, :], contrib, NEG_INF)
-        cell = jax.nn.logsumexp(contrib, axis=1)  # (ns,)
-        return cell, cell
-
-    _, last_row_rest = jax.lax.scan(last_row_step, last_row[Ly],
-                                     jnp.arange(Ly - 1, -1, -1))
-    last_row = last_row.at[:Ly].set(last_row_rest[::-1])
-
-    # Rows Lx-1 down to 0
-    def row_step_bwd(next_row, i):
-        # Column Ly: only D-type successors at (i+1, Ly) are valid
-        succ_emit_D = emit[i + 1, Ly]
-        contrib_D = log_trans + succ_emit_D[None, :] + next_row[Ly][None, :]
-        contrib_D = jnp.where(is_D[None, :], contrib_D, NEG_INF)
-        cell_Ly = jax.nn.logsumexp(contrib_D, axis=1)
-
-        def col_step_bwd(beta_right, j):
-            # M-type successor at (i+1, j+1)
-            succ_emit_M = emit[i + 1, j + 1]
-            contrib_M = log_trans + succ_emit_M[None, :] + next_row[j + 1][None, :]
-            contrib_M = jnp.where(is_M[None, :], contrib_M, NEG_INF)
-
-            # I-type successor at (i, j+1)
-            succ_emit_I = emit[i, j + 1]
-            contrib_I = log_trans + succ_emit_I[None, :] + beta_right[None, :]
-            contrib_I = jnp.where(is_I[None, :], contrib_I, NEG_INF)
-
-            # D-type successor at (i+1, j)
-            succ_emit_D = emit[i + 1, j]
-            contrib_D = log_trans + succ_emit_D[None, :] + next_row[j][None, :]
-            contrib_D = jnp.where(is_D[None, :], contrib_D, NEG_INF)
-
-            # Sum all successor contributions
-            all_contrib = jnp.logaddexp(contrib_M, jnp.logaddexp(contrib_I, contrib_D))
-            cell = jax.nn.logsumexp(all_contrib, axis=1)
-            return cell, cell
-
-        _, row_rest = jax.lax.scan(col_step_bwd, cell_Ly,
-                                    jnp.arange(Ly - 1, -1, -1))
-        curr_row = jnp.concatenate([row_rest[::-1], cell_Ly[None]], axis=0)
-        return curr_row, curr_row
-
-    _, all_rows_bwd = jax.lax.scan(row_step_bwd, last_row,
-                                    jnp.arange(Lx - 1, -1, -1))
-
-    B = jnp.concatenate([all_rows_bwd[::-1], last_row[None]], axis=0)
-    return B
-
-
-@jax.jit
-def forward_2d(log_trans, state_types, x_seq, y_seq, sub_matrix, pi):
+# --- 2D: full Pair HMM ---
+
+def _emissions_2d(state_types, pair, sub_matrix, pi, log_emit_table):
+    """Emission table on the padded grid, NEG_INF outside the real lengths."""
+    emit = (pair_hmm_emissions(state_types, pair.x, pair.y, sub_matrix, pi)
+            if log_emit_table is None else log_emit_table)
+    return mask_grid(emit, pair.Lx, pair.Ly)
+
+
+def _pad_2d(x_seq, y_seq, log_emit_table, real_Lx=None, real_Ly=None):
+    pair = pad_pair(x_seq, y_seq, real_Lx, real_Ly)
+    if log_emit_table is not None:
+        log_emit_table = pad_grid(log_emit_table, pair)
+    return pair, log_emit_table
+
+
+@partial(jax.jit, static_argnames=('traversal',))
+def _forward_2d_kernel(log_trans, state_types, pair, sub_matrix, pi,
+                       log_emit_table, window, traversal):
+    emit = _emissions_2d(state_types, pair, sub_matrix, pi, log_emit_table)
+    window = window or pk.full_window(emit.shape[0] - 1, emit.shape[1] - 1)
+    F = pk.forward_table(log_trans, state_types, emit, window, traversal)
+    end_cell = pk.cell_at(F, window, pair.Lx, pair.Ly)
+    return pk.score_at_end(log_trans, state_types, end_cell), F
+
+
+@partial(jax.jit, static_argnames=('traversal',))
+def _forward_log_prob_2d_kernel(log_trans, state_types, pair, sub_matrix, pi,
+                                log_emit_table, window, traversal):
+    emit = _emissions_2d(state_types, pair, sub_matrix, pi, log_emit_table)
+    return pk.forward_score(log_trans, state_types, emit, pair.Lx, pair.Ly,
+                            window, traversal)
+
+
+@partial(jax.jit, static_argnames=('traversal',))
+def _backward_2d_kernel(log_trans, state_types, pair, sub_matrix, pi,
+                        log_emit_table, window, traversal):
+    emit = _emissions_2d(state_types, pair, sub_matrix, pi, log_emit_table)
+    return pk.backward_table(log_trans, state_types, emit, pair.Lx, pair.Ly,
+                             window, traversal)
+
+
+@partial(jax.jit, static_argnames=('traversal',))
+def _forward_backward_2d_kernel(log_trans, state_types, pair, sub_matrix, pi,
+                                log_emit_table, window, traversal):
+    emit = _emissions_2d(state_types, pair, sub_matrix, pi, log_emit_table)
+    window = window or pk.full_window(emit.shape[0] - 1, emit.shape[1] - 1)
+    F = pk.forward_table(log_trans, state_types, emit, window, traversal)
+    B = pk.backward_table(log_trans, state_types, emit, pair.Lx, pair.Ly,
+                          window, traversal)
+    log_prob = pk.score_at_end(
+        log_trans, state_types, pk.cell_at(F, window, pair.Lx, pair.Ly))
+    posteriors = jnp.exp(F + B - log_prob)
+    counts = pk.expected_transitions(log_trans, state_types, emit, F, B,
+                                     log_prob, pair.Lx, pair.Ly, window)
+    return (log_prob, *pk.zero_if_no_mass(log_prob, posteriors, counts))
+
+
+@partial(jax.jit, static_argnames=('traversal',))
+def _viterbi_2d_kernel(log_trans, state_types, pair, sub_matrix, pi,
+                       log_emit_table, window, traversal):
+    emit = _emissions_2d(state_types, pair, sub_matrix, pi, log_emit_table)
+    return pk.viterbi_sources(log_trans, state_types, emit, pair.Lx, pair.Ly,
+                              window, traversal)
+
+
+def forward_2d(log_trans, state_types, x_seq, y_seq, sub_matrix, pi,
+               log_emit_table=None, traversal='auto'):
     """Forward algorithm for a Pair HMM.
 
-    Convenience wrapper that computes emissions then runs the forward DP.
-    Pads inputs to geometric bins for JIT cache reuse.
-
-    Returns:
-        log_prob: total log probability P(x, y)
-        F: (Lx+1, Ly+1, n_states) forward table
-    """
-    Lx = x_seq.shape[0]
-    Ly = y_seq.shape[0]
-    Lx_pad = _pad_to_bin(Lx)
-    Ly_pad = _pad_to_bin(Ly)
-    x_pad = _pad_seq(x_seq, Lx_pad)
-    y_pad = _pad_seq(y_seq, Ly_pad)
-    emit = pair_hmm_emissions(state_types, x_pad, y_pad, sub_matrix, pi)
-    # Mask padded emissions to NEG_INF
-    mask = _emit_mask(Lx, Ly, Lx_pad, Ly_pad, state_types.shape[0])
-    emit = jnp.where(mask, emit, NEG_INF)
-    log_prob_pad, F_pad = _forward_2d_core_diag(log_trans, state_types, emit, Lx_pad, Ly_pad)
-    # Extract result at real lengths
-    e_idx = _find_e_idx(state_types)
-    log_prob = jax.nn.logsumexp(F_pad[Lx, Ly, :] + log_trans[:, e_idx])
-    F = F_pad[:Lx + 1, :Ly + 1, :]
-    return log_prob, F
-
-
-def backward_2d(log_trans, state_types, x_seq, y_seq, sub_matrix, pi):
-    """Backward algorithm for a Pair HMM.
-
-    Convenience wrapper that computes emissions then runs the backward DP.
-    Pads inputs to geometric bins for JIT cache reuse.
-
-    Returns:
-        B: (Lx+1, Ly+1, n_states) backward table
-    """
-    Lx = x_seq.shape[0]
-    Ly = y_seq.shape[0]
-    Lx_pad = _pad_to_bin(Lx)
-    Ly_pad = _pad_to_bin(Ly)
-    x_pad = _pad_seq(x_seq, Lx_pad)
-    y_pad = _pad_seq(y_seq, Ly_pad)
-    emit = pair_hmm_emissions(state_types, x_pad, y_pad, sub_matrix, pi)
-    mask = _emit_mask(Lx, Ly, Lx_pad, Ly_pad, state_types.shape[0])
-    emit = jnp.where(mask, emit, NEG_INF)
-    # Use real dimensions so terminal condition is at (Lx, Ly)
-    B = _backward_2d_core(log_trans, state_types, emit, Lx, Ly)
-    return B
-
-
-def _emit_mask(Lx, Ly, Lx_pad, Ly_pad, ns):
-    """Boolean mask: True for real positions, False for padding."""
-    i_ok = jnp.arange(Lx_pad + 1) <= Lx  # (Lx_pad+1,)
-    j_ok = jnp.arange(Ly_pad + 1) <= Ly  # (Ly_pad+1,)
-    return (i_ok[:, None, None] & j_ok[None, :, None]) * jnp.ones(ns, dtype=bool)[None, None, :]
-
-
-@partial(jax.jit, static_argnames=('forward_only',))
-def forward_backward_2d(log_trans, state_types, x_seq, y_seq, sub_matrix, pi,
-                        log_emit_table=None, real_Lx=None, real_Ly=None,
-                        forward_only=False):
-    """Forward-Backward for a Pair HMM.
-
-    Pads inputs to geometric bins for JIT cache reuse.
+    For log P(x, y) alone use ``forward_log_prob_2d``, which keeps no table.
 
     Args:
         log_trans: (n_states, n_states) log transition matrix
@@ -1991,695 +1042,278 @@ def forward_backward_2d(log_trans, state_types, x_seq, y_seq, sub_matrix, pi,
         y_seq: (Ly,) descendant sequence (integer indices)
         sub_matrix: (A, A) substitution matrix P(t)
         pi: (A,) equilibrium frequencies
-        log_emit_table: optional (Lx+1, Ly+1, n_states) pre-computed log emission
-            table. When provided, x_seq/y_seq/sub_matrix/pi are ignored for
-            emission computation but x_seq/y_seq shapes are still used for padding.
-            This enables rate-multiplier-annotated or soft-observation models.
-        real_Lx, real_Ly: optional traced jnp scalars giving the real (unpadded)
-            sequence lengths. When provided, the caller is passing sequences
-            that are ALREADY padded to the JIT bin sizes (e.g. under vmap over
-            a batch of pairs); the real lengths are used (a) to mask the
-            computed/provided emission table to NEG_INF outside the real
-            region and (b) for endpoint extraction of log_prob at
-            F[real_Lx, real_Ly, :]. When None, falls back to the scalar
-            assumption that x_seq/y_seq are of real length.
+        log_emit_table: optional (Lx+1, Ly+1, n_states) log emissions, used
+            instead of sub_matrix and pi
+        traversal: see ``dp.pair_kernels``
+
+    Returns:
+        log_prob: total log probability P(x, y)
+        F: (Lx+1, Ly+1, n_states) forward table
+    """
+    pair, table = _pad_2d(x_seq, y_seq, log_emit_table)
+    log_prob, F = _forward_2d_kernel(log_trans, state_types, pair, sub_matrix,
+                                     pi, table, None, traversal)
+    return log_prob, crop(F, len(x_seq) + 1, len(y_seq) + 1)
+
+
+def forward_log_prob_2d(log_trans, state_types, x_seq, y_seq, sub_matrix, pi,
+                        log_emit_table=None, real_Lx=None, real_Ly=None,
+                        traversal='auto'):
+    """log P(x, y) under a Pair HMM, in memory linear in the lengths.
+
+    Args: as ``forward_backward_2d``.
+    """
+    pair, table = _pad_2d(x_seq, y_seq, log_emit_table, real_Lx, real_Ly)
+    return _forward_log_prob_2d_kernel(log_trans, state_types, pair, sub_matrix,
+                                       pi, table, None, traversal)
+
+
+def backward_2d(log_trans, state_types, x_seq, y_seq, sub_matrix, pi,
+                log_emit_table=None, traversal='auto'):
+    """Backward algorithm for a Pair HMM.
+
+    Returns:
+        B: (Lx+1, Ly+1, n_states) backward table
+    """
+    pair, table = _pad_2d(x_seq, y_seq, log_emit_table)
+    B = _backward_2d_kernel(log_trans, state_types, pair, sub_matrix, pi, table,
+                            None, traversal)
+    return crop(B, len(x_seq) + 1, len(y_seq) + 1)
+
+
+def forward_backward_2d(log_trans, state_types, x_seq, y_seq, sub_matrix, pi,
+                        log_emit_table=None, real_Lx=None, real_Ly=None,
+                        forward_only=False, traversal='auto'):
+    """Forward-Backward for a Pair HMM.
+
+    Args:
+        log_trans: (n_states, n_states) log transition matrix
+        state_types: (n_states,) state types (S/M/I/D/E)
+        x_seq: (Lx,) ancestor sequence (integer indices)
+        y_seq: (Ly,) descendant sequence (integer indices)
+        sub_matrix: (A, A) substitution matrix P(t)
+        pi: (A,) equilibrium frequencies
+        log_emit_table: optional (Lx+1, Ly+1, n_states) log emissions, used
+            instead of sub_matrix and pi, e.g. for per-domain or per-class
+            emissions. Only the shapes of x_seq and y_seq matter then.
+        real_Lx, real_Ly: the real lengths, for a caller that has already padded
+            the sequences, as under vmap. They may be traced.
+        forward_only: return log_prob alone, in linear memory
+        traversal: see ``dp.pair_kernels``
 
     Returns:
         log_prob: total log probability
-        posteriors: (Lx_pad+1, Ly_pad+1, n_states) posterior state probabilities
-            (when real_Lx/real_Ly given, posteriors are 0 outside the real
-            region; caller trims to real shape if needed)
+        posteriors: (Lx_pad+1, Ly_pad+1, n_states) posterior state
+            probabilities, 0 outside the real region
         expected_trans: (n_states, n_states) expected transition counts
     """
-    Lx_arr = x_seq.shape[0]
-    Ly_arr = y_seq.shape[0]
-    Lx_pad = _pad_to_bin(Lx_arr)
-    Ly_pad = _pad_to_bin(Ly_arr)
-    # Lx/Ly are the real lengths used for masking and endpoint extraction.
-    # When real_Lx/real_Ly are None (scalar path), they equal the array shape.
-    Lx = Lx_arr if real_Lx is None else real_Lx
-    Ly = Ly_arr if real_Ly is None else real_Ly
-
-    if log_emit_table is not None:
-        # Pre-computed emission table. Its shape is (Lx_arr+1, Ly_arr+1, ns);
-        # we place it into a (Lx_pad+1, Ly_pad+1) NEG_INF-filled tensor (no-op
-        # when Lx_arr == Lx_pad, as in the vmap case). Then, if real lengths
-        # were given, mask the region outside (real_Lx, real_Ly) to NEG_INF.
-        ns = state_types.shape[0]
-        emit = jnp.full((Lx_pad + 1, Ly_pad + 1, ns), NEG_INF)
-        emit = emit.at[:Lx_arr + 1, :Ly_arr + 1, :].set(log_emit_table)
-        if real_Lx is not None or real_Ly is not None:
-            mask = _emit_mask(Lx, Ly, Lx_pad, Ly_pad, state_types.shape[0])
-            emit = jnp.where(mask, emit, NEG_INF)
-    else:
-        x_pad = _pad_seq(x_seq, Lx_pad)
-        y_pad = _pad_seq(y_seq, Ly_pad)
-        emit = pair_hmm_emissions(state_types, x_pad, y_pad, sub_matrix, pi)
-        mask = _emit_mask(Lx, Ly, Lx_pad, Ly_pad, state_types.shape[0])
-        emit = jnp.where(mask, emit, NEG_INF)
-    ns = log_trans.shape[0]
-    is_M = (state_types == M)
-    is_I = (state_types == I)
-    is_D = (state_types == D)
-
-    # Choose between diagonal wavefront and row-scan based on state count.
-    # Diagonal wavefront vmaps logsumexp over (ns, ns) across D_max cells,
-    # which causes XLA compilation blowup for large ns (e.g. 502-state MixDom).
-    # Row-scan uses sequential inner scan, avoiding the vmap blowup.
-    _use_rowscan = ns > 50
-
-    if forward_only:
-        if _use_rowscan:
-            # Large ns: the diagonal wavefront's (ns, ns) vmap blows up XLA
-            # compilation, so use the row-scan (fast now via associative-scan
-            # inner recurrence). Full-chart, but large-ns is the compile-bound
-            # regime, not the long-sequence-OOM regime.
-            _, F_pad = _forward_2d_core_rowscan(
-                log_trans, state_types, emit, Lx_pad, Ly_pad)
-            e_idx = _find_e_idx(state_types)
-            return jax.nn.logsumexp(F_pad[Lx, Ly, :] + log_trans[:, e_idx])
-        # Small ns: fast, linear-space forward-only via the anti-diagonal
-        # wavefront — carries just two diagonals and captures the endpoint
-        # cell, so no O(L^2) chart is materialized (runs where full-chart OOMs).
-        log_prob = _forward_2d_core_diag(
-            log_trans, state_types, emit, Lx_pad, Ly_pad,
-            return_chart=False, real_Lx=Lx, real_Ly=Ly)[0]
-        return log_prob
-
-    if _use_rowscan:
-        _, F_pad = _forward_2d_core_rowscan(log_trans, state_types, emit, Lx_pad, Ly_pad)
-    else:
-        _, F_pad = _forward_2d_core_diag(log_trans, state_types, emit, Lx_pad, Ly_pad)
-
-    # Extract forward at real lengths (dynamic index — works under vmap).
-    e_idx = _find_e_idx(state_types)
-    log_prob = jax.nn.logsumexp(F_pad[Lx, Ly, :] + log_trans[:, e_idx])
-
-    # Backward terminal condition: place it at (Lx, Ly) (real lengths). When
-    # real_Lx/real_Ly are None (scalar path), Lx == Lx_arr == Lx_pad-at-
-    # most-equal; when batched, Lx/Ly are traced scalars within
-    # [0, Lx_pad]/[0, Ly_pad].
-    if _use_rowscan:
-        B = _backward_2d_core_rowscan(log_trans, state_types, emit, Lx_pad, Ly_pad,
-                                       real_Lx=Lx, real_Ly=Ly)
-    else:
-        B = _backward_2d_core_diag(log_trans, state_types, emit, Lx_pad, Ly_pad,
-                                    real_Lx=Lx, real_Ly=Ly)
-    F = F_pad
-
-    posteriors = jnp.exp(F + B - log_prob)
-
-    # Expected transition counts via vectorized computation over the full
-    # padded range. Positions outside the real (Lx, Ly) region have F=B=
-    # NEG_INF (by masking + terminal placement), so exp(F+B+... - log_prob)
-    # is 0 there and naturally excluded from the sum. No static slicing
-    # required — safe under vmap with traced Lx/Ly.
-    #
-    # n[k, k'] = Σ_{(i,j)} exp(F[i,j,k] + trans[k,k'] + emit(succ,k') + B(succ,k') - log_prob)
-
-    expected_trans = jnp.zeros((ns, ns))
-
-    # M-type destinations: source (i,j), dest (i+1,j+1)
-    F_src_M = F[:-1, :-1, :]                     # (Lx_pad, Ly_pad, ns)
-    emit_dest_M = emit[1:, 1:, :]
-    B_dest_M = B[1:, 1:, :]
-    log_n_M = (F_src_M[:, :, :, None] + log_trans[None, None, :, :] +
-               emit_dest_M[:, :, None, :] + B_dest_M[:, :, None, :] - log_prob)
-    log_n_M = jnp.where(is_M[None, None, None, :], log_n_M, NEG_INF)
-    expected_trans = expected_trans + jnp.exp(log_n_M).sum(axis=(0, 1))
-
-    # I-type destinations: source (i,j), dest (i, j+1)
-    F_src_I = F[:, :-1, :]
-    emit_dest_I = emit[:, 1:, :]
-    B_dest_I = B[:, 1:, :]
-    log_n_I = (F_src_I[:, :, :, None] + log_trans[None, None, :, :] +
-               emit_dest_I[:, :, None, :] + B_dest_I[:, :, None, :] - log_prob)
-    log_n_I = jnp.where(is_I[None, None, None, :], log_n_I, NEG_INF)
-    expected_trans = expected_trans + jnp.exp(log_n_I).sum(axis=(0, 1))
-
-    # D-type destinations: source (i,j), dest (i+1, j)
-    F_src_D = F[:-1, :, :]
-    emit_dest_D = emit[1:, :, :]
-    B_dest_D = B[1:, :, :]
-    log_n_D = (F_src_D[:, :, :, None] + log_trans[None, None, :, :] +
-               emit_dest_D[:, :, None, :] + B_dest_D[:, :, None, :] - log_prob)
-    log_n_D = jnp.where(is_D[None, None, None, :], log_n_D, NEG_INF)
-    expected_trans = expected_trans + jnp.exp(log_n_D).sum(axis=(0, 1))
-
-    # E transitions: at (Lx, Ly) where Lx, Ly are the real lengths.
-    log_count_E = F[Lx, Ly, :] + log_trans[:, e_idx] - log_prob
-    expected_trans = expected_trans.at[:, e_idx].add(jnp.exp(log_count_E))
-
-    # A chart with no probability mass must report no counts.
-    #
-    # Every quantity above is normalized by subtracting log_prob. When the
-    # chart is empty, log_prob is the NEG_INF sentinel and so are F and B, so
-    # the subtraction is sentinel minus sentinel: the cancellation gives
-    # exp(0) = 1 and the DP returns a posterior of exactly 1.0 at the blocked
-    # cells, plus a full set of expected transition counts, for a pair the
-    # model assigns zero probability. Those counts are finite and in range, so
-    # nothing downstream can tell them from real sufficient statistics, and the
-    # closed-form M-steps would consume them as such.
-    #
-    # Two ordinary parameter values reach this, neither of them synthetic.
-    # t = 0 is a zero-length branch. ext -> 1 is the fragment-never-ends
-    # boundary, which an unconstrained extension fit can approach, and which
-    # r <- F/(F+E) hits exactly whenever E is zero. Measured on a 10x7 pair
-    # with trained TKF92 parameters: ext=1.0 produced 25 expected transitions
-    # and t=0.0 produced 127, both against log_prob = -1e30.
-    #
-    # The sentinel is not the cause and must not be replaced. Under -inf these
-    # same cases give NaN instead, and -inf also makes d(log_prob)/d(lambda)
-    # NaN, since logsumexp over a fully masked cell set has no finite
-    # derivative. The sentinel is what keeps the gradient finite.
-    #
-    # The 0.5 factor leaves room for sentinel drift, which reaches ~131x
-    # NEG_INF in the row-scan cores because the backward inner scan does not
-    # clamp. Real log-probabilities in this repository are a few thousand nats
-    # at most, so the test cannot fire on one.
-    _has_mass = log_prob > 0.5 * NEG_INF
-    posteriors = jnp.where(_has_mass, posteriors, 0.0)
-    expected_trans = jnp.where(_has_mass, expected_trans, 0.0)
-
-    return log_prob, posteriors, expected_trans
+    pair, table = _pad_2d(x_seq, y_seq, log_emit_table, real_Lx, real_Ly)
+    kernel = (_forward_log_prob_2d_kernel if forward_only
+              else _forward_backward_2d_kernel)
+    return kernel(log_trans, state_types, pair, sub_matrix, pi, table, None,
+                  traversal)
 
 
-def viterbi_2d(log_trans, state_types, x_seq, y_seq, sub_matrix, pi):
+def _follow_sources(state_types, sources, lo, last_state, Lx, Ly):
+    """The best path, from the best predecessor of every cell and state."""
+    types, sources, lo, state = jax.device_get(
+        (state_types, sources, lo, last_state))
+    i, j, k = Lx, Ly, int(state)
+    path = []
+    while i > 0 or j > 0:
+        path.append((i, j, k))
+        prev = int(sources[i, j - lo[i], k])
+        if types[k] == M and i > 0 and j > 0:
+            i, j, k = i - 1, j - 1, prev
+        elif types[k] == I and j > 0:
+            j, k = j - 1, prev
+        elif types[k] == D and i > 0:
+            i, k = i - 1, prev
+        else:
+            # Only a pair with no feasible path gets here.
+            break
+    path.append((0, 0, int(S)))
+    path.reverse()
+    return path
+
+
+def viterbi_2d(log_trans, state_types, x_seq, y_seq, sub_matrix, pi,
+               log_emit_table=None, traversal='auto'):
     """Viterbi algorithm for a Pair HMM.
+
+    The DP is jitted and the traceback runs on the host, so this cannot be
+    called inside a jit; ``pair_kernels.viterbi_sources`` can. Ties go to the
+    lowest state index.
 
     Returns:
         log_prob: log probability of best path
         traceback: list of (i, j, state) tuples
     """
-    Lx = x_seq.shape[0]
-    Ly = y_seq.shape[0]
-    n_states = log_trans.shape[0]
-    log_sub = jnp.log(sub_matrix + 1e-30)
-    log_pi = jnp.log(pi + 1e-30)
-
-    V = jnp.full((Lx + 1, Ly + 1, n_states), NEG_INF)
-    V = V.at[0, 0, S].set(0.0)
-    # Traceback pointers stored as (prev_i, prev_j, prev_state)
-    TB = jnp.zeros((Lx + 1, Ly + 1, n_states, 3), dtype=jnp.int32)
-
-    for d in range(1, Lx + Ly + 1):
-        i_min = max(0, d - Ly)
-        i_max = min(d, Lx)
-        for i in range(i_min, i_max + 1):
-            j = d - i
-            if i == 0 and j == 0:
-                continue
-
-            log_emit = jax.vmap(
-                lambda st: _pair_hmm_emission(st, x_seq[max(i - 1, 0)], y_seq[max(j - 1, 0)], log_sub, log_pi)
-            )(state_types)
-
-            for k in range(n_states):
-                st = state_types[k]
-                if st == M and i > 0 and j > 0:
-                    scores = V[i - 1, j - 1, :] + log_trans[:, k]
-                    best = jnp.argmax(scores)
-                    V = V.at[i, j, k].set(scores[best] + log_emit[k])
-                    TB = TB.at[i, j, k].set(jnp.array([i - 1, j - 1, best], dtype=jnp.int32))
-                elif st == I and j > 0:
-                    scores = V[i, j - 1, :] + log_trans[:, k]
-                    best = jnp.argmax(scores)
-                    V = V.at[i, j, k].set(scores[best] + log_emit[k])
-                    TB = TB.at[i, j, k].set(jnp.array([i, j - 1, best], dtype=jnp.int32))
-                elif st == D and i > 0:
-                    scores = V[i - 1, j, :] + log_trans[:, k]
-                    best = jnp.argmax(scores)
-                    V = V.at[i, j, k].set(scores[best] + log_emit[k])
-                    TB = TB.at[i, j, k].set(jnp.array([i - 1, j, best], dtype=jnp.int32))
-
-    # Terminal
-    e_idx = _find_e_idx(state_types)
-    final_scores = V[Lx, Ly, :] + log_trans[:, e_idx]
-    best_final = jnp.argmax(final_scores)
-    log_prob = final_scores[best_final]
-
-    # Traceback (not jit-compatible, use for debugging)
-    path = []
-    ci, cj, ck = int(Lx), int(Ly), int(best_final)
-    while ci > 0 or cj > 0:
-        path.append((ci, cj, ck))
-        pi_, pj_, pk_ = TB[ci, cj, ck]
-        ci, cj, ck = int(pi_), int(pj_), int(pk_)
-    path.append((0, 0, int(S)))
-    path.reverse()
-
-    return log_prob, path
+    pair, table = _pad_2d(x_seq, y_seq, log_emit_table)
+    log_prob, last_state, sources = _viterbi_2d_kernel(
+        log_trans, state_types, pair, sub_matrix, pi, table, None, traversal)
+    lo = np.zeros(pair.x.shape[0] + 1, np.int32)
+    return log_prob, _follow_sources(state_types, sources, lo, last_state,
+                                     len(x_seq), len(y_seq))
 
 
-def sample_traceback_2d(log_trans, state_types, x_seq, y_seq, sub_matrix, pi, rng_key):
+@jax.jit
+def _sample_path_kernel(log_trans, state_types, F, Lx, Ly, rng_key):
+    """Sample a state path from a forward table.
+
+    Returns (i, j, k) for each step back from (Lx, Ly), and which steps are on
+    the path. One uniform draw per step.
+    """
+    def draw(key, scores):
+        probs = jnp.exp(scores - jax.nn.logsumexp(scores))
+        return jax.random.choice(key, scores.shape[0], p=probs)
+
+    rng_key, subkey = jax.random.split(rng_key)
+    last = draw(subkey, F[Lx, Ly] + log_trans[:, _find_e_idx(state_types)])
+
+    def step(carry, _):
+        i, j, k, active, key = carry
+        active = active & ((i > 0) | (j > 0))
+        st = state_types[k]
+        di = ((st == M) | (st == D)).astype(i.dtype)
+        dj = ((st == M) | (st == I)).astype(j.dtype)
+        feasible = (di + dj > 0) & (i >= di) & (j >= dj)
+        key, subkey = jax.random.split(key)
+        i2, j2 = jnp.maximum(i - di, 0), jnp.maximum(j - dj, 0)
+        k2 = draw(subkey, F[i2, j2] + log_trans[:, k])
+        return (i2, j2, k2, active & feasible, key), (i, j, k, active)
+
+    n_steps = F.shape[0] + F.shape[1]
+    _, steps = jax.lax.scan(
+        step, (jnp.asarray(Lx), jnp.asarray(Ly), last, True, rng_key), None,
+        length=n_steps)
+    return steps
+
+
+_sample_paths_kernel = jax.jit(
+    jax.vmap(_sample_path_kernel, in_axes=(None, None, None, None, None, 0)))
+
+
+def sample_paths(log_trans, state_types, F, Lx, Ly, rng_keys):
+    """Sample one path per key from a forward table, padded or not.
+
+    Returns:
+        paths: a list of (i, j, state) tuples per key, from (0, 0, S)
+    """
+    F = pad_array(F, [pad_to_bin(n - 1) + 1 for n in F.shape[:2]], NEG_INF)
+    i, j, k, active = jax.device_get(_sample_paths_kernel(
+        log_trans, state_types, F, np.int32(Lx), np.int32(Ly), rng_keys))
+    steps = np.stack([i, j, k], axis=-1)
+    return [[(0, 0, int(S))] + [tuple(s) for s in path[on][::-1].tolist()]
+            for path, on in zip(steps, active)]
+
+
+def sample_path(log_trans, state_types, F, Lx, Ly, rng_key):
+    """Sample one path from a forward table. See ``sample_paths``."""
+    return sample_paths(log_trans, state_types, F, Lx, Ly, rng_key[None])[0]
+
+
+def sample_traceback_2d(log_trans, state_types, x_seq, y_seq, sub_matrix, pi,
+                        rng_key, log_emit_table=None, traversal='auto'):
     """Stochastic Forward traceback: sample a path proportional to probability.
 
-    Runs the forward algorithm, then traces back from (Lx, Ly) to (0, 0),
-    sampling predecessor states proportional to forward probability × transition.
-
     Args:
-        log_trans, state_types, x_seq, y_seq, sub_matrix, pi: same as forward_2d
+        log_trans, state_types, x_seq, y_seq, sub_matrix, pi: as forward_2d
         rng_key: JAX random key
 
     Returns:
         log_prob: total forward log-probability
         path: sampled path as list of (i, j, state) tuples
     """
-    import jax.random as jr
-
-    log_prob, F = forward_2d(log_trans, state_types, x_seq, y_seq, sub_matrix, pi)
-    Lx = x_seq.shape[0]
-    Ly = y_seq.shape[0]
-    n_states = log_trans.shape[0]
-    log_sub = jnp.log(sub_matrix + 1e-30)
-    log_pi = jnp.log(pi + 1e-30)
-
-    # Sample terminal state
-    e_idx = _find_e_idx(state_types)
-    terminal_scores = F[Lx, Ly, :] + log_trans[:, e_idx]
-    terminal_probs = jnp.exp(terminal_scores - jax.nn.logsumexp(terminal_scores))
-    rng_key, subkey = jr.split(rng_key)
-    ck = int(jr.choice(subkey, n_states, p=terminal_probs))
-
-    path = []
-    ci, cj = int(Lx), int(Ly)
-
-    while ci > 0 or cj > 0:
-        path.append((ci, cj, ck))
-        st = state_types[ck]
-
-        # Determine predecessor position based on current state type
-        if st == M and ci > 0 and cj > 0:
-            pi_, pj_ = ci - 1, cj - 1
-        elif st == I and cj > 0:
-            pi_, pj_ = ci, cj - 1
-        elif st == D and ci > 0:
-            pi_, pj_ = ci - 1, cj
-        else:
-            break
-
-        # Sample predecessor state
-        pred_scores = F[pi_, pj_, :] + log_trans[:, ck]
-        pred_probs = jnp.exp(pred_scores - jax.nn.logsumexp(pred_scores))
-        rng_key, subkey = jr.split(rng_key)
-        pk = int(jr.choice(subkey, n_states, p=pred_probs))
-
-        ci, cj, ck = pi_, pj_, pk
-
-    path.append((0, 0, int(S)))
-    path.reverse()
-
-    return log_prob, path
+    pair, table = _pad_2d(x_seq, y_seq, log_emit_table)
+    log_prob, F = _forward_2d_kernel(log_trans, state_types, pair, sub_matrix,
+                                     pi, table, None, traversal)
+    return log_prob, sample_path(log_trans, state_types, F, len(x_seq),
+                                 len(y_seq), rng_key)
 
 
-# --- Banded 2D Pair HMM DP ---
+# --- 2D, banded ---
 #
-# JIT-compiled banded variants that restrict computation to cells within
-# a band around a guide alignment.  At row i the band covers
-# j in [band_center[i] - W, band_center[i] + W] where W = band_width.
-# Total width per row is BW = 2W+1.
-#
-# Storage:  F_bands / B_bands are (Lx_pad+1, BW, ns) arrays where position
-# (i, b, k) stores the value for global j = band_center[i] - W + b.
+# Row i keeps the columns within W = pad_to_bin(band_width) of band_center[i].
+# Banded tables have shape (Lx_pad+1, 2W+1, n_states): entry (i, b) is the cell
+# (i, band_center[i] - W + b).
 
-def _get_band_val(band, center, j, W, BW, Ly):
-    """Look up forward/backward value at global j from a band."""
-    b = j - center + W
-    valid = (b >= 0) & (b < BW) & (j >= 0) & (j <= Ly)
-    return jnp.where(valid, band[jnp.clip(b, 0, BW - 1)], NEG_INF)
-
-
-def _forward_2d_banded_core(log_trans, state_types, emit, Lx, Ly,
-                             band_center, W):
-    """Core banded forward algorithm for a Pair HMM.
-
-    Args:
-        log_trans: (ns, ns) log transition matrix
-        state_types: (ns,) state type codes
-        emit: (Lx_pad+1, Ly_pad+1, ns) log emission probabilities
-        Lx, Ly: real sequence lengths
-        band_center: (Lx_pad+1,) int array, expected j for each i
-        W: int, half band width
-
-    Returns:
-        log_prob: total log probability
-        F_bands: (Lx_pad+1, BW, ns) banded forward table
-    """
-    ns = log_trans.shape[0]
-    is_M = (state_types == M)
-    is_I = (state_types == I)
-    is_D = (state_types == D)
-    BW = 2 * W + 1
-
-    gv = partial(_get_band_val, W=W, BW=BW, Ly=Ly)
-
-    # Row 0: Start at (0,0), then I-type moves along j
-    c0 = band_center[0]
-
-    def row0_step(prev_cell, b):
-        j = c0 - W + b
-        valid = (j >= 0) & (j <= Ly)
-
-        start_cell = jnp.where(jnp.arange(ns) == S, 0.0, NEG_INF)
-
-        e = emit[0, jnp.clip(j, 0, Ly)]
-        raw = jax.nn.logsumexp(prev_cell[:, None] + log_trans, axis=0) + e
-        i_cell = jnp.where(is_I, raw, NEG_INF)
-
-        cell = jnp.where(
-            j == 0, start_cell,
-            jnp.where(valid & (j > 0), i_cell, NEG_INF))
-
-        carry = jnp.where(valid, cell, prev_cell)
-        return carry, cell
-
-    _, row0_band = jax.lax.scan(row0_step, jnp.full(ns, NEG_INF),
-                                 jnp.arange(BW))
-
-    def row_step(carry, i):
-        prev_band, prev_center = carry
-        center = band_center[i]
-
-        def col_step(prev_cell, b):
-            j = center - W + b
-            valid = (j >= 0) & (j <= Ly) & (i <= Lx)
-
-            e = emit[jnp.clip(i, 0, Lx), jnp.clip(j, 0, Ly)]
-
-            m_src = gv(prev_band, prev_center, j - 1)
-            m_val = jax.nn.logsumexp(
-                m_src[:, None] + log_trans, axis=0) + e
-
-            i_val = jax.nn.logsumexp(
-                prev_cell[:, None] + log_trans, axis=0) + e
-
-            d_src = gv(prev_band, prev_center, j)
-            d_val = jax.nn.logsumexp(
-                d_src[:, None] + log_trans, axis=0) + e
-
-            cell = jnp.where(
-                is_M & valid & (j > 0), m_val,
-                jnp.where(
-                    is_I & valid & (j > 0), i_val,
-                    jnp.where(
-                        is_D & valid, d_val, NEG_INF)))
-
-            carry_out = jnp.where(valid, cell, prev_cell)
-            return carry_out, cell
-
-        _, curr_band = jax.lax.scan(col_step, jnp.full(ns, NEG_INF),
-                                     jnp.arange(BW))
-        return (curr_band, center), curr_band
-
-    Lx_pad = band_center.shape[0] - 1
-    _, all_bands = jax.lax.scan(
-        row_step, (row0_band, c0), jnp.arange(1, Lx_pad + 1))
-
-    F_bands = jnp.concatenate([row0_band[None], all_bands], axis=0)
-
-    f_final = gv(F_bands[Lx], band_center[Lx], Ly)
-    e_idx = _find_e_idx(state_types)
-    log_prob = jax.nn.logsumexp(f_final + log_trans[:, e_idx])
-
-    return log_prob, F_bands
-
-
-def _backward_2d_banded_core(log_trans, state_types, emit, Lx, Ly,
-                              band_center, W):
-    """Core banded backward algorithm for a Pair HMM.
-
-    Returns:
-        B_bands: (Lx_pad+1, BW, ns) banded backward table
-    """
-    ns = log_trans.shape[0]
-    is_M = (state_types == M)
-    is_I = (state_types == I)
-    is_D = (state_types == D)
-    BW = 2 * W + 1
-
-    gv = partial(_get_band_val, W=W, BW=BW, Ly=Ly)
-    Lx_pad = band_center.shape[0] - 1
-
-    cLx = band_center[Lx]
-
-    def last_row_step(beta_right, b_rev):
-        b = BW - 1 - b_rev
-        j = cLx - W + b
-        valid = (j >= 0) & (j <= Ly)
-
-        e_idx = _find_e_idx(state_types)
-        beta_final = log_trans[:, e_idx]
-
-        succ_j = jnp.clip(j + 1, 0, Ly)
-        succ_emit = emit[Lx, succ_j]
-        contrib_I = log_trans + succ_emit[None, :] + beta_right[None, :]
-        contrib_I = jnp.where(is_I[None, :], contrib_I, NEG_INF)
-        beta_j = jax.nn.logsumexp(contrib_I, axis=1)
-
-        cell = jnp.where(
-            j == Ly, beta_final,
-            jnp.where(valid & (j < Ly), beta_j, NEG_INF))
-
-        carry = jnp.where(valid, cell, beta_right)
-        return carry, cell
-
-    _, last_band_rev = jax.lax.scan(
-        last_row_step, jnp.full(ns, NEG_INF), jnp.arange(BW))
-    last_band = last_band_rev[::-1]
-
-    def row_step_bwd(carry, i):
-        next_band, next_center = carry
-        center = band_center[i]
-
-        def col_step_bwd(beta_right, b_rev):
-            b = BW - 1 - b_rev
-            j = center - W + b
-            valid = (j >= 0) & (j <= Ly) & (i >= 0)
-
-            succ_i = jnp.clip(i + 1, 0, Lx)
-            succ_j = jnp.clip(j + 1, 0, Ly)
-
-            succ_emit_M = emit[succ_i, succ_j]
-            beta_M = gv(next_band, next_center, j + 1)
-            contrib_M = log_trans + succ_emit_M[None, :] + beta_M[None, :]
-            contrib_M = jnp.where(is_M[None, :] & (j < Ly), contrib_M,
-                                  NEG_INF)
-
-            succ_emit_I = emit[jnp.clip(i, 0, Lx), succ_j]
-            contrib_I = log_trans + succ_emit_I[None, :] + beta_right[None, :]
-            contrib_I = jnp.where(is_I[None, :] & (j < Ly), contrib_I,
-                                  NEG_INF)
-
-            succ_emit_D = emit[succ_i, jnp.clip(j, 0, Ly)]
-            beta_D = gv(next_band, next_center, j)
-            contrib_D = log_trans + succ_emit_D[None, :] + beta_D[None, :]
-            contrib_D = jnp.where(is_D[None, :] & (i < Lx), contrib_D,
-                                  NEG_INF)
-
-            all_c = jnp.logaddexp(contrib_M,
-                                  jnp.logaddexp(contrib_I, contrib_D))
-            cell = jnp.where(valid, jax.nn.logsumexp(all_c, axis=1),
-                             NEG_INF)
-
-            carry = jnp.where(valid, cell, beta_right)
-            return carry, cell
-
-        _, band_rev = jax.lax.scan(
-            col_step_bwd, jnp.full(ns, NEG_INF), jnp.arange(BW))
-        curr_band = band_rev[::-1]
-        return (curr_band, center), curr_band
-
-    _, all_bands_bwd = jax.lax.scan(
-        row_step_bwd,
-        (last_band, band_center[Lx]),
-        jnp.arange(Lx_pad - 1, -1, -1))
-
-    B_bands = jnp.concatenate([all_bands_bwd[::-1], last_band[None]], axis=0)
-    return B_bands
-
-
-def _bands_to_dense(bands, band_center, Ly, W):
-    """Convert banded table (N, BW, ns) to dense (N, Ly+1, ns)."""
-    N, BW, ns = bands.shape
-    dense = jnp.full((N, Ly + 1, ns), NEG_INF)
-    for i in range(N):
-        c = int(band_center[i])
-        for b in range(BW):
-            j = c - W + b
-            if 0 <= j <= Ly:
-                dense = dense.at[i, j].set(bands[i, b])
-    return dense
+def _pad_banded(x_seq, y_seq, log_emit_table, band_center, band_width):
+    if is_traced(x_seq, y_seq, band_center):
+        raise TypeError("banded DP lays out its band on the host, so it cannot "
+                        "be called inside jit or vmap on traced sequences")
+    pair, table = _pad_2d(x_seq, y_seq, log_emit_table)
+    window = pk.band_window(band_center, pad_to_bin(band_width), len(x_seq),
+                            len(y_seq), pair.x.shape[0], pair.y.shape[0])
+    return pair, table, window
 
 
 def forward_2d_banded(log_trans, state_types, x_seq, y_seq, sub_matrix, pi,
-                      band_center, band_width, log_emit_table=None):
+                      band_center, band_width, log_emit_table=None,
+                      traversal='auto'):
     """Banded forward algorithm for a Pair HMM.
 
     Args:
-        log_trans: (n_states, n_states) log transition matrix
-        state_types: (n_states,) state type codes
-        x_seq: (Lx,) ancestor sequence
-        y_seq: (Ly,) descendant sequence
-        sub_matrix: (A, A) substitution probability matrix (ignored if log_emit_table)
-        pi: (A,) equilibrium distribution (ignored if log_emit_table)
+        log_trans, state_types, x_seq, y_seq, sub_matrix, pi, log_emit_table:
+            as forward_2d
         band_center: (Lx+1,) array, for each i the expected j position
-        band_width: int, half-width of band (total width = 2*band_width+1)
-        log_emit_table: optional (Lx+1, Ly+1, n_states) pre-computed log emissions.
+        band_width: int, half-width of band, rounded up to a bin W
 
     Returns:
-        log_prob: total log probability P(x, y)
-        F_bands: (Lx_pad+1, BW, n_states) banded forward table
+        log_prob: total log probability of the paths inside the band
+        F_bands: (Lx_pad+1, 2W+1, n_states) banded forward table
     """
-    Lx = x_seq.shape[0]
-    Ly = y_seq.shape[0]
-    W = _pad_to_bin(band_width)
-    Lx_pad = _pad_to_bin(Lx)
-    Ly_pad = _pad_to_bin(Ly)
-
-    if log_emit_table is not None:
-        ns = state_types.shape[0]
-        emit = jnp.full((Lx_pad + 1, Ly_pad + 1, ns), NEG_INF)
-        emit = emit.at[:Lx + 1, :Ly + 1, :].set(log_emit_table)
-    else:
-        x_pad = _pad_seq(x_seq, Lx_pad)
-        y_pad = _pad_seq(y_seq, Ly_pad)
-        emit = pair_hmm_emissions(state_types, x_pad, y_pad, sub_matrix, pi)
-        mask = _emit_mask(Lx, Ly, Lx_pad, Ly_pad, state_types.shape[0])
-        emit = jnp.where(mask, emit, NEG_INF)
-
-    bc_pad = jnp.zeros(Lx_pad + 1, dtype=jnp.int32)
-    bc_pad = bc_pad.at[:Lx + 1].set(band_center)
-    bc_pad = bc_pad.at[Lx + 1:].set(Ly)
-
-    log_prob, F_bands = _forward_2d_banded_core(
-        log_trans, state_types, emit, Lx, Ly, bc_pad, W)
-    return log_prob, F_bands
+    pair, table, window = _pad_banded(x_seq, y_seq, log_emit_table, band_center,
+                                      band_width)
+    return _forward_2d_kernel(log_trans, state_types, pair, sub_matrix, pi,
+                              table, window, traversal)
 
 
 def backward_2d_banded(log_trans, state_types, x_seq, y_seq, sub_matrix, pi,
-                       band_center, band_width):
+                       band_center, band_width, log_emit_table=None,
+                       traversal='auto'):
     """Banded backward algorithm for a Pair HMM.
 
     Returns:
-        B_bands: (Lx_pad+1, BW, n_states) banded backward table
+        B_bands: (Lx_pad+1, 2W+1, n_states) banded backward table
     """
-    Lx = x_seq.shape[0]
-    Ly = y_seq.shape[0]
-    W = _pad_to_bin(band_width)
-    Lx_pad = _pad_to_bin(Lx)
-    Ly_pad = _pad_to_bin(Ly)
-    x_pad = _pad_seq(x_seq, Lx_pad)
-    y_pad = _pad_seq(y_seq, Ly_pad)
-    emit = pair_hmm_emissions(state_types, x_pad, y_pad, sub_matrix, pi)
-    mask = _emit_mask(Lx, Ly, Lx_pad, Ly_pad, state_types.shape[0])
-    emit = jnp.where(mask, emit, NEG_INF)
-
-    bc_pad = jnp.zeros(Lx_pad + 1, dtype=jnp.int32)
-    bc_pad = bc_pad.at[:Lx + 1].set(band_center)
-    bc_pad = bc_pad.at[Lx + 1:].set(Ly)
-
-    B_bands = _backward_2d_banded_core(
-        log_trans, state_types, emit, Lx, Ly, bc_pad, W)
-    return B_bands
+    pair, table, window = _pad_banded(x_seq, y_seq, log_emit_table, band_center,
+                                      band_width)
+    return _backward_2d_kernel(log_trans, state_types, pair, sub_matrix, pi,
+                               table, window, traversal)
 
 
 def forward_backward_2d_banded(log_trans, state_types, x_seq, y_seq,
-                               sub_matrix, pi, band_center, band_width):
+                               sub_matrix, pi, band_center, band_width,
+                               log_emit_table=None, traversal='auto'):
     """Banded forward-backward for a Pair HMM.
-
-    Args:
-        band_center: (Lx+1,) array, for each i the expected j position
-        band_width: int, half-width of band
 
     Returns:
         log_prob: total log probability
-        posteriors_bands: (Lx_pad+1, BW, n_states) posterior probabilities
+        posteriors_bands: (Lx_pad+1, 2W+1, n_states) posterior probabilities
         expected_trans: (n_states, n_states) expected transition counts
     """
-    Lx = x_seq.shape[0]
-    Ly = y_seq.shape[0]
-    W = _pad_to_bin(band_width)
-    BW = 2 * W + 1
-    Lx_pad = _pad_to_bin(Lx)
-    Ly_pad = _pad_to_bin(Ly)
-    x_pad = _pad_seq(x_seq, Lx_pad)
-    y_pad = _pad_seq(y_seq, Ly_pad)
-    emit = pair_hmm_emissions(state_types, x_pad, y_pad, sub_matrix, pi)
-    mask = _emit_mask(Lx, Ly, Lx_pad, Ly_pad, state_types.shape[0])
-    emit = jnp.where(mask, emit, NEG_INF)
-    ns = log_trans.shape[0]
-    is_M = (state_types == M)
-    is_I = (state_types == I)
-    is_D = (state_types == D)
+    pair, table, window = _pad_banded(x_seq, y_seq, log_emit_table, band_center,
+                                      band_width)
+    return _forward_backward_2d_kernel(log_trans, state_types, pair, sub_matrix,
+                                       pi, table, window, traversal)
 
-    bc_pad = jnp.zeros(Lx_pad + 1, dtype=jnp.int32)
-    bc_pad = bc_pad.at[:Lx + 1].set(band_center)
-    bc_pad = bc_pad.at[Lx + 1:].set(Ly)
 
-    log_prob, F_bands = _forward_2d_banded_core(
-        log_trans, state_types, emit, Lx, Ly, bc_pad, W)
-    B_bands = _backward_2d_banded_core(
-        log_trans, state_types, emit, Lx, Ly, bc_pad, W)
+def viterbi_2d_banded(log_trans, state_types, x_seq, y_seq, sub_matrix, pi,
+                      band_center, band_width, log_emit_table=None,
+                      traversal='auto'):
+    """Best path that stays inside the band.
 
-    posteriors_bands = jnp.exp(F_bands + B_bands - log_prob)
-
-    gv = partial(_get_band_val, W=W, BW=BW, Ly=Ly)
-
-    def row_trans_counts(i):
-        center = bc_pad[i]
-        next_center = bc_pad[jnp.clip(i + 1, 0, Lx_pad)]
-        f_band = F_bands[i]
-        b_next = B_bands[jnp.clip(i + 1, 0, Lx_pad)]
-        b_curr = B_bands[i]
-
-        def band_trans(b):
-            j = center - W + b
-            valid_ij = (j >= 0) & (j <= Ly) & (i <= Lx)
-            f_src = f_band[b]
-
-            succ_i = jnp.clip(i + 1, 0, Lx_pad)
-            succ_j = jnp.clip(j + 1, 0, Ly_pad)
-
-            e_M = emit[succ_i, succ_j]
-            beta_M = gv(b_next, next_center, j + 1)
-            log_n_M = (f_src[:, None] + log_trans +
-                       e_M[None, :] + beta_M[None, :] - log_prob)
-            log_n_M = jnp.where(
-                is_M[None, :] & valid_ij & (i < Lx) & (j >= 0) & (j < Ly),
-                log_n_M, NEG_INF)
-
-            e_I = emit[jnp.clip(i, 0, Lx_pad), succ_j]
-            beta_I = gv(b_curr, center, j + 1)
-            log_n_I = (f_src[:, None] + log_trans +
-                       e_I[None, :] + beta_I[None, :] - log_prob)
-            log_n_I = jnp.where(
-                is_I[None, :] & valid_ij & (j < Ly),
-                log_n_I, NEG_INF)
-
-            e_D = emit[succ_i, jnp.clip(j, 0, Ly_pad)]
-            beta_D = gv(b_next, next_center, j)
-            log_n_D = (f_src[:, None] + log_trans +
-                       e_D[None, :] + beta_D[None, :] - log_prob)
-            log_n_D = jnp.where(
-                is_D[None, :] & valid_ij & (i < Lx),
-                log_n_D, NEG_INF)
-
-            counts = (jnp.exp(log_n_M) + jnp.exp(log_n_I) +
-                      jnp.exp(log_n_D))
-            return counts
-
-        all_counts = jax.vmap(band_trans)(jnp.arange(BW))
-        return all_counts.sum(axis=0)
-
-    all_row_counts = jax.vmap(row_trans_counts)(jnp.arange(Lx_pad + 1))
-    expected_trans = all_row_counts.sum(axis=0)
-
-    f_final = gv(F_bands[Lx], bc_pad[Lx], Ly)
-    e_idx = _find_e_idx(state_types)
-    log_count_E = f_final + log_trans[:, e_idx] - log_prob
-    expected_trans = expected_trans.at[:, e_idx].add(jnp.exp(log_count_E))
-
-    return log_prob, posteriors_bands, expected_trans
+    Returns:
+        log_prob: log probability of that path
+        traceback: list of (i, j, state) tuples
+    """
+    pair, table, window = _pad_banded(x_seq, y_seq, log_emit_table, band_center,
+                                      band_width)
+    log_prob, last_state, sources = _viterbi_2d_kernel(
+        log_trans, state_types, pair, sub_matrix, pi, table, window, traversal)
+    return log_prob, _follow_sources(state_types, sources, window.lo, last_state,
+                                     len(x_seq), len(y_seq))
 
 
 def msa_to_band_center(msa_x_row, msa_y_row, Lx, gap_token=-1):

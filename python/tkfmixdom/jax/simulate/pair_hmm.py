@@ -15,38 +15,22 @@ import numpy as np
 import jax.random as jr
 
 from ..core.params import S, M, I, D, E
+from ..dp.hmm import NEG_INF, backward_1d
+from ..util.precision import in_float64
 
 
-def _classify_states(state_types):
-    """Classify states into sets by emission type.
+@in_float64
+def backward_structural_log(tau, state_types, ancestor, sub_pi):
+    """Log backward structural probabilities for a generic pair HMM.
 
-    Returns:
-        consumes_x: set of state indices that consume an ancestor character (M, D types)
-        emits_y: set of state indices that emit a descendant character (M, I types)
-        e_idx: index of the End state
-        s_idx: index of the Start state
-    """
-    st = np.array(state_types)
-    consumes_x = set(np.where((st == M) | (st == D))[0])
-    emits_y = set(np.where((st == M) | (st == I))[0])
-    e_idx = int(np.where(st == E)[0][0])
-    s_idx = int(np.where(st == S)[0][0])
-    # I-type states (emit y but don't consume x) — may have self-loops
-    i_type = set(np.where(st == I)[0])
-    return consumes_x, emits_y, i_type, e_idx, s_idx
+    log B(s, ai) = log probability of consuming ancestor[ai:] and reaching E,
+    starting from state s at position ai, summed over descendants.
 
-
-def backward_structural(tau, state_types, ancestor, sub_pi):
-    """Compute backward structural probabilities for generic pair HMM.
-
-    B(s, ai) = probability of consuming ancestor[ai:] and reaching E,
-    starting from state s at position ai.
-
-    For states consuming x (M/D-type): transition advances ai.
-    For I-type states: transition stays at ai (self-loops possible).
-    For E state: B(E, L) = 1.
-
-    Handles I-type self-loops by solving the linear system directly.
+    An insert stays at ai, so B(., ai) = tau_I B(., ai) + rhs, where tau_I keeps
+    only the transitions into insert states. Solving for B(., ai) leaves an
+    ordinary 1D HMM over the ancestor with transitions (1 - tau_I)^-1 tau, which
+    dp.hmm runs. In log space: the probabilities themselves underflow for
+    ancestors longer than a few hundred residues.
 
     Args:
         tau: (N, N) transition matrix
@@ -55,77 +39,36 @@ def backward_structural(tau, state_types, ancestor, sub_pi):
         sub_pi: (A,) equilibrium distribution (for marginalizing x emissions)
 
     Returns:
-        B: (L+1, N) backward structural probabilities
+        log_B: (L+1, N), -inf where impossible
     """
-    tau_np = np.array(tau)
-    pi_np = np.array(sub_pi)
-    N = tau_np.shape[0]
-    L = len(ancestor)
+    tau = np.array(tau, dtype=np.float64)
+    types = np.asarray(state_types)
+    ancestor = np.asarray(ancestor, dtype=int)
+    N, L = len(tau), len(ancestor)
+    e_idx = int(np.where(types == E)[0][0])
+    tau[e_idx] = 0.0                                    # nothing follows End
 
-    consumes_x, emits_y, i_type, e_idx, s_idx = _classify_states(state_types)
-    # Non-I body states (M, D, S types that are not I-type and not E)
-    non_i_body = [s for s in range(N) if s not in i_type and s != e_idx]
-    i_list = sorted(i_type)
+    through_inserts = np.linalg.inv(np.eye(N) - tau * (types == I))
+    consume = through_inserts @ (tau * ((types == M) | (types == D)))
+    finish = through_inserts @ tau[:, e_idx]
 
-    B = np.zeros((L + 1, N))
-    B[L, e_idx] = 1.0
+    # State N stands for "ancestor consumed, End reached". Position 0 emits
+    # nothing and position ai emits ancestor[ai-1].
+    trans = np.zeros((N + 1, N + 1))
+    trans[:N, :N] = consume
+    trans[:N, N] = finish
+    with np.errstate(divide='ignore'):
+        log_trans = np.maximum(np.log(np.maximum(trans, 0.0)), NEG_INF)
+        log_pi = np.maximum(np.log(np.asarray(sub_pi, np.float64)), NEG_INF)
+    emit = np.repeat(np.append(0.0, log_pi[ancestor])[:, None], N + 1, axis=1)
+    log_B = np.array(backward_1d(log_trans, emit, final_state=N))[:, :N]
+    log_B[L, e_idx] = 0.0
+    return np.where(log_B > 0.5 * NEG_INF, log_B, -np.inf)
 
-    # At ai=L: must reach E without consuming more x.
-    # Only I-type states (which don't consume x) and E are reachable.
-    # Solve for I-type states: B_I = (I - T_II)^{-1} @ T_IE
-    # where T_II is the I→I submatrix and T_IE is I→E column.
-    if i_list:
-        n_i = len(i_list)
-        T_II = np.zeros((n_i, n_i))
-        T_IE = np.zeros(n_i)
-        for ii, si in enumerate(i_list):
-            T_IE[ii] = tau_np[si, e_idx]
-            for jj, sj in enumerate(i_list):
-                T_II[ii, jj] = tau_np[si, sj]
-        # Solve (I - T_II) @ B_I = T_IE
-        B_I = np.linalg.solve(np.eye(n_i) - T_II, T_IE)
-        for ii, si in enumerate(i_list):
-            B[L, si] = B_I[ii]
 
-    # Non-I states at ai=L: can only go to I or E (can't consume more x)
-    for s in non_i_body:
-        val = tau_np[s, e_idx]
-        for ii, si in enumerate(i_list):
-            val += tau_np[s, si] * B[L, si]
-        B[L, s] = val
-
-    # Backward recurrence for ai < L
-    for ai in range(L - 1, -1, -1):
-        # Emission factor for consuming ancestor[ai]
-        px = pi_np[ancestor[ai]]
-
-        # First solve for I-type states at this position.
-        # B_I(ai) depends on B(x-consuming, ai+1) and B_I(ai) (self-loops).
-        # System: B_I = T_II @ B_I + rhs_I
-        # where rhs_I[i] = Σ_{s consumes x} tau[i,s] * px * B(s, ai+1)
-        #                 + tau[i, E] * 0  (can't end with remaining x)
-        if i_list:
-            rhs_I = np.zeros(n_i)
-            for ii, si in enumerate(i_list):
-                for sj in range(N):
-                    if sj in consumes_x:
-                        rhs_I[ii] += tau_np[si, sj] * px * B[ai + 1, sj]
-            B_I = np.linalg.solve(np.eye(n_i) - T_II, rhs_I)
-            for ii, si in enumerate(i_list):
-                B[ai, si] = B_I[ii]
-
-        # Non-I states
-        for s in non_i_body:
-            val = 0.0
-            for sj in range(N):
-                if sj in consumes_x:
-                    val += tau_np[s, sj] * px * B[ai + 1, sj]
-                elif sj in i_type:
-                    val += tau_np[s, sj] * B[ai, sj]
-                # E: 0 (can't end with remaining x)
-            B[ai, s] = val
-
-    return B
+def backward_structural(tau, state_types, ancestor, sub_pi):
+    """``exp(backward_structural_log(...))``. Underflows for a long ancestor."""
+    return np.exp(backward_structural_log(tau, state_types, ancestor, sub_pi))
 
 
 def simulate_pair_hmm(rng, ancestor, tau, state_types, sub_matrix, sub_pi):
@@ -154,10 +97,12 @@ def simulate_pair_hmm(rng, ancestor, tau, state_types, sub_matrix, sub_pi):
     A = pi_np.shape[0]
     L = len(ancestor_np)
 
-    consumes_x, emits_y, i_type, e_idx, s_idx = _classify_states(state_types)
-
-    # Compute backward structural probabilities
-    B = backward_structural(tau_np, state_types, ancestor_np, sub_pi)
+    log_B = backward_structural_log(tau_np, state_types, ancestor_np, sub_pi)
+    with np.errstate(divide='ignore'):
+        log_tau = np.log(tau_np)
+    types = np.array(state_types)
+    consuming = (types == M) | (types == D)
+    s_idx, e_idx = (int(np.where(types == t)[0][0]) for t in (S, E))
 
     # Seed numpy RNG
     rng_np = int(jr.fold_in(rng, 0)[0])
@@ -170,31 +115,29 @@ def simulate_pair_hmm(rng, ancestor, tau, state_types, sub_matrix, sub_pi):
     state = s_idx
 
     while True:
-        # Compute backward-guided transition weights
-        weights = np.zeros(N)
-        for s_next in range(N):
-            if s_next == s_idx:
-                continue  # can't go back to S
-            if s_next == e_idx:
-                if ai == L:
-                    weights[s_next] = tau_np[state, s_next]  # B(E,L) = 1
-            elif s_next in consumes_x:
-                if ai < L:
-                    px = pi_np[ancestor_np[ai]]
-                    weights[s_next] = tau_np[state, s_next] * px * B[ai + 1, s_next]
-            elif s_next in i_type:
-                weights[s_next] = tau_np[state, s_next] * B[ai, s_next]
+        # Backward-guided transition weights. The ancestor residue's own
+        # probability multiplies every consuming state, but no insert.
+        log_weights = np.full(N, -np.inf)
+        log_weights[types == I] = (log_tau[state] + log_B[ai])[types == I]
+        if ai < L:
+            log_weights[consuming] = (
+                log_tau[state] + np.log(pi_np[ancestor_np[ai]])
+                + log_B[ai + 1])[consuming]
+        else:
+            log_weights[e_idx] = log_tau[state, e_idx]
 
-        w_sum = weights.sum()
-        if w_sum < 1e-30:
-            break
-        probs = weights / w_sum
-        next_state = np_rng.choice(N, p=probs)
+        best = log_weights.max()
+        if best == -np.inf:
+            raise ValueError(
+                f"no path from state {state} consumes ancestor[{ai}:] "
+                f"(length {L}) and reaches End")
+        weights = np.exp(log_weights - best)
+        next_state = np_rng.choice(N, p=weights / weights.sum())
 
         if next_state == e_idx:
             break
 
-        st_type = int(np.array(state_types)[next_state])
+        st_type = int(types[next_state])
         state_path.append(next_state)
 
         if st_type == M:

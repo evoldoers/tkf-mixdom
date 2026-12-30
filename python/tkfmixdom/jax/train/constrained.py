@@ -23,7 +23,9 @@ from functools import partial
 from ..core.params import S, M, I, D, E, N_STATES, tkf91_trans, tkf92_trans
 from ..simulate.msa import alignment_to_states
 from ..core.ctmc import transition_matrix, holmes_rubin_expected_stats
-from ..dp.hmm import forward_backward_1d_associative, NEG_INF
+from ..dp.hmm import forward_backward_1d_padded, NEG_INF
+from ..util.padding import batch_rows
+from ..util.precision import float64
 
 
 # --- TKF91/TKF92: fully observed counts ---
@@ -43,28 +45,28 @@ def observed_counts(states, anc_chars, desc_chars):
         n_trans: (5, 5) transition count matrix
         match_pairs: list of (anc_char, desc_char, 1.0) triples
     """
+    states, anc, desc = _columns(states, anc_chars, desc_chars)
+    path = np.concatenate([[S], states, [E]])
     n_trans = np.zeros((N_STATES, N_STATES), dtype=np.float64)
-    match_pairs = []
+    np.add.at(n_trans, (path[:-1], path[1:]), 1.0)
 
-    prev = S
-    ai, di = 0, 0
-    for state in states:
-        n_trans[prev, state] += 1.0
-
-        if state == M:
-            match_pairs.append((int(anc_chars[ai]), int(desc_chars[di]), 1.0))
-            ai += 1
-            di += 1
-        elif state == I:
-            di += 1
-        elif state == D:
-            ai += 1
-
-        prev = state
-
-    n_trans[prev, E] += 1.0
-
+    match = states == M
+    match_pairs = [(a, d, 1.0) for a, d in zip(anc[match].tolist(),
+                                               desc[match].tolist())]
     return jnp.array(n_trans), match_pairs
+
+
+def _columns(states, anc_chars, desc_chars):
+    """Spread the characters out to one per alignment column, 0 at a gap.
+
+    Returns:
+        states, anc, desc: (L,) integer arrays
+    """
+    states = np.asarray(states, dtype=int)
+    anc, desc = np.zeros_like(states), np.zeros_like(states)
+    anc[states != I] = np.asarray(anc_chars, dtype=int)
+    desc[states != D] = np.asarray(desc_chars, dtype=int)
+    return states, anc, desc
 
 
 def observed_log_likelihood(log_trans, sub_matrix, pi, states, anc_chars, desc_chars):
@@ -72,30 +74,15 @@ def observed_log_likelihood(log_trans, sub_matrix, pi, states, anc_chars, desc_c
 
     Same as msa.pairwise_log_likelihood but returns a float.
     """
-    log_sub = jnp.log(sub_matrix + 1e-30)
-    log_pi = jnp.log(pi + 1e-30)
-
-    lp = 0.0
-    prev = S
-    ai, di = 0, 0
-    for state in states:
-        lp += float(log_trans[prev, state])
-        if state == M:
-            a, d = int(anc_chars[ai]), int(desc_chars[di])
-            lp += float(log_pi[a]) + float(log_sub[a, d])
-            ai += 1
-            di += 1
-        elif state == I:
-            d = int(desc_chars[di])
-            lp += float(log_pi[d])
-            di += 1
-        elif state == D:
-            a = int(anc_chars[ai])
-            lp += float(log_pi[a])
-            ai += 1
-        prev = state
-    lp += float(log_trans[prev, E])
-    return lp
+    # One past the alphabet is the wildcard, which has probability 1 as in dp.hmm.
+    log_sub = np.pad(np.log(float64(sub_matrix) + 1e-30), (0, 1))
+    log_pi = np.pad(np.log(float64(pi) + 1e-30), (0, 1))
+    states, anc, desc = _columns(states, anc_chars, desc_chars)
+    path = np.concatenate([[S], states, [E]])
+    emit = (log_pi[np.where(states == I, desc, anc)]
+            + np.where(states == M, log_sub[anc, desc], 0.0))
+    return float(np.sum(float64(log_trans)[path[:-1], path[1:]])
+                 + np.sum(emit))
 
 
 def aggregate_observed_counts(aligned_pairs, log_trans, sub_matrix, pi):
@@ -137,15 +124,19 @@ def aggregate_observed_counts(aligned_pairs, log_trans, sub_matrix, pi):
 
 # --- MixDom: 1D Forward-Backward with constrained emission type ---
 
+def _with_wildcard(log_table, n_axes):
+    """Pad the last ``n_axes`` axes of a log table with a 0, so that a
+    wildcard, one past the alphabet, is emitted with probability 1."""
+    log_table = np.asarray(log_table)
+    pad = [(0, 0)] * (log_table.ndim - n_axes) + [(0, 1)] * n_axes
+    return np.pad(log_table, pad)
+
+
 def mixdom_constrained_emissions(states, anc_chars, desc_chars,
                                   state_types, sub_matrix, pi, n_states,
                                   sub_matrices=None, pis=None, n_frag=1,
                                   gamma_labels=None, sub_matrices_per_gamma=None):
     """Build per-column emission log-probs for MixDom 1D FB.
-
-    WARNING: This uses Python loops over positions × states and is ~100x
-    slower than ``mixdom_constrained_emissions_vectorized()``. Use the
-    vectorized version for all production/experiment code.
 
     Each alignment column has a known type (M/I/D). Only MixDom states
     whose type matches the column type get non-NEG_INF emissions.
@@ -182,70 +173,43 @@ def mixdom_constrained_emissions(states, anc_chars, desc_chars,
     use_gamma = gamma_labels is not None and sub_matrices_per_gamma is not None
 
     if use_gamma:
-        log_subs_gamma = np.log(np.maximum(np.asarray(sub_matrices_per_gamma), 1e-30))
+        log_subs_gamma = _with_wildcard(np.log(np.maximum(
+            np.asarray(sub_matrices_per_gamma), 1e-30)), 2)
         gamma_per_domain = log_subs_gamma.ndim == 4  # (G, n_dom, A, A)
 
     if per_domain:
-        log_subs = np.log(np.maximum(np.asarray(sub_matrices), 1e-30))
-        log_pis = np.log(np.maximum(np.asarray(pis), 1e-30))
-        n_dom = log_subs.shape[0]
+        log_subs = _with_wildcard(np.log(np.maximum(np.asarray(sub_matrices), 1e-30)), 2)
+        log_pis = _with_wildcard(np.log(np.maximum(np.asarray(pis), 1e-30)), 1)
     else:
-        log_sub = np.asarray(jnp.log(sub_matrix + 1e-30))
-        log_pi = np.asarray(jnp.log(pi + 1e-30))
+        log_sub = _with_wildcard(jnp.log(sub_matrix + 1e-30), 2)
+        log_pi = _with_wildcard(jnp.log(pi + 1e-30), 1)
 
+    states, anc, desc = _columns(states, anc_chars, desc_chars)
+    st = np.asarray(state_types)[:n_states]
     L = len(states)
-    st_np = np.asarray(state_types)
+    # The domain of each state. S and E have none, and never match a column.
+    dom = np.maximum((np.arange(n_states) - 2) // (5 * n_frag), 0)
+    # The gamma class of each column, 0 if absent or -1.
+    g = np.zeros(L, dtype=int)
+    if use_gamma:
+        labels = np.maximum(np.asarray(gamma_labels, dtype=int)[:L], 0)
+        g[:len(labels)] = labels
 
-    log_emit = np.full((L, n_states), NEG_INF)
-    ai, di = 0, 0
+    # Each of these broadcasts to (L, n_states).
+    a, d = anc[:, None], desc[:, None]
+    of_pi = (lambda c: log_pis[dom, c]) if per_domain else (lambda c: log_pi[c])
+    if use_gamma and per_domain and gamma_per_domain:
+        subst = log_subs_gamma[g[:, None], dom, a, d]
+    elif use_gamma and not gamma_per_domain:
+        subst = log_subs_gamma[g[:, None], a, d]
+    elif per_domain:
+        subst = log_subs[dom, a, d]
+    else:
+        subst = log_sub[a, d]
 
-    for t, state in enumerate(states):
-        # Get gamma class for this column (default 0 if absent or -1)
-        g = 0
-        if use_gamma and t < len(gamma_labels):
-            g = max(0, gamma_labels[t])
-
-        if state == M:
-            a, d = int(anc_chars[ai]), int(desc_chars[di])
-            ai += 1
-            di += 1
-            for s in range(n_states):
-                if st_np[s] == M:
-                    if use_gamma and per_domain and gamma_per_domain:
-                        dom = (s - 2) // (5 * n_frag)
-                        log_emit[t, s] = log_pis[dom, a] + log_subs_gamma[g, dom, a, d]
-                    elif use_gamma and not gamma_per_domain:
-                        if per_domain:
-                            dom = (s - 2) // (5 * n_frag)
-                            log_emit[t, s] = log_pis[dom, a] + log_subs_gamma[g, a, d]
-                        else:
-                            log_emit[t, s] = log_pi[a] + log_subs_gamma[g, a, d]
-                    elif per_domain:
-                        dom = (s - 2) // (5 * n_frag)
-                        log_emit[t, s] = log_pis[dom, a] + log_subs[dom, a, d]
-                    else:
-                        log_emit[t, s] = log_pi[a] + log_sub[a, d]
-        elif state == I:
-            d = int(desc_chars[di])
-            di += 1
-            for s in range(n_states):
-                if st_np[s] == I:
-                    if per_domain:
-                        dom = (s - 2) // (5 * n_frag)
-                        log_emit[t, s] = log_pis[dom, d]
-                    else:
-                        log_emit[t, s] = log_pi[d]
-        elif state == D:
-            a = int(anc_chars[ai])
-            ai += 1
-            for s in range(n_states):
-                if st_np[s] == D:
-                    if per_domain:
-                        dom = (s - 2) // (5 * n_frag)
-                        log_emit[t, s] = log_pis[dom, a]
-                    else:
-                        log_emit[t, s] = log_pi[a]
-
+    log_emit = np.select(
+        [(column == states[:, None]) & (column == st) for column in (M, I, D)],
+        [of_pi(a) + subst, of_pi(d), of_pi(a)], NEG_INF)
     return jnp.array(log_emit)
 
 
@@ -257,9 +221,8 @@ def mixdom_constrained_emissions_vectorized(states_arr, anc_full, desc_full,
                                              class_log_pis=None):
     """Vectorized emission construction for per-domain MixDom 1D FB.
 
-    Same semantics as mixdom_constrained_emissions but uses NumPy array
-    operations instead of Python loops over positions × states. ~100x faster
-    for large N (e.g. d10f1 with N=52).
+    Same semantics as mixdom_constrained_emissions, from per-column character
+    arrays and log matrices, and with an optional mixture of site classes.
 
     When classdist is provided, computes per-fragment-per-class emissions:
         E(s, t) = logsumexp_c(log classdist[d,f,c] + log_class_sub_c[anc, desc])
@@ -312,8 +275,8 @@ def mixdom_constrained_emissions_vectorized(states_arr, anc_full, desc_full,
         # discard it here for safety; downstream `is_M_state` / etc.
         # masks would gate it out anyway).
         classdist = np.asarray(classdist)
-        class_log_subs = np.asarray(class_log_subs)
-        class_log_pis = np.asarray(class_log_pis)
+        class_log_subs = _with_wildcard(class_log_subs, 2)
+        class_log_pis = _with_wildcard(class_log_pis, 1)
         _Nc, _Fc, C = classdist.shape
 
         log_cd = np.log(np.maximum(classdist, 1e-300))  # (n_dom, n_frag, C)
@@ -362,6 +325,8 @@ def mixdom_constrained_emissions_vectorized(states_arr, anc_full, desc_full,
             del_emit[:2] = NEG_INF
     else:
         # Per-domain emissions (original path)
+        log_subs = _with_wildcard(log_subs, 2)
+        log_pis = _with_wildcard(log_pis, 1)
         match_emit = (log_pis[dom_idx[:, None], anc_full[None, :]] +
                       log_subs[dom_idx[:, None], anc_full[None, :], desc_full[None, :]])
         ins_emit = log_pis[dom_idx[:, None], desc_full[None, :]]
@@ -392,8 +357,7 @@ def mixdom_constrained_e_step(aligned_pairs, log_chi, state_types,
     assignments are latent. Forward-Backward over the N-state MixDom
     HMM yields posterior domain assignments and expected transition counts.
 
-    Uses sequential scan (O(L)). Associative scan (O(log L)) is available
-    for forward only; backward associative scan is TODO.
+    Pairs whose alignments round up to the same length run as one batch.
 
     Args:
         aligned_pairs: list of (name_i, name_j, aligned_i, aligned_j)
@@ -409,25 +373,44 @@ def mixdom_constrained_e_step(aligned_pairs, log_chi, state_types,
     """
     SS, EE = 0, 1  # MixDom start/end state indices
 
+    pairs = [alignment_to_states(aln_i, aln_j)
+             for _, _, aln_i, aln_j in aligned_pairs]
+    pairs = [pair for pair in pairs if pair[0]]
+    emissions = [mixdom_constrained_emissions(
+        *pair, state_types, sub_matrix, pi, n_states) for pair in pairs]
+
     agg_n_chi = jnp.zeros((n_states, n_states))
-    total_ll = 0.0
-    all_match_info = []
-
-    for _, _, aln_i, aln_j in aligned_pairs:
-        states, anc_chars, desc_chars = alignment_to_states(aln_i, aln_j)
-        if not states:
-            continue
-
-        log_emit = mixdom_constrained_emissions(
-            states, anc_chars, desc_chars, state_types, sub_matrix, pi, n_states)
-
-        log_prob, posteriors, n_chi = forward_backward_1d_associative(
-            log_chi, log_emit, init_state=SS, final_state=EE)
-        total_ll += float(log_prob)
+    log_probs = np.zeros(len(pairs))
+    all_match_info = [None] * len(pairs)
+    for members, padded, lengths in batch_rows(emissions, _PAIR_BATCH):
+        log_prob, posteriors, n_chi = _forward_backward_batch(
+            log_chi, padded, lengths, SS, EE, len(members))
         agg_n_chi = agg_n_chi + n_chi
-        all_match_info.append((states, np.asarray(posteriors), anc_chars, desc_chars))
+        log_probs[members] = np.asarray(log_prob)[:len(members)]
+        posteriors = np.asarray(posteriors)
+        for k, n in enumerate(members):
+            states, anc_chars, desc_chars = pairs[n]
+            all_match_info[n] = (states, posteriors[k, :len(states)].copy(),
+                                 anc_chars, desc_chars)
 
-    return total_ll, agg_n_chi, all_match_info
+    return float(log_probs.sum()), agg_n_chi, all_match_info
+
+
+_PAIR_BATCH = 64
+
+
+@jax.jit
+def _forward_backward_batch(log_chi, emissions, lengths, init_state,
+                            final_state, n_real):
+    """Forward-Backward on each pair, and the counts summed over the first
+    ``n_real`` of them. The rest only fill the batch."""
+    log_prob, posteriors, n_chi = jax.vmap(
+        lambda emit, L: forward_backward_1d_padded(
+            log_chi, emit, L, init_state, final_state, scan_mode='sequential')
+    )(emissions, lengths)
+    real = jnp.arange(lengths.shape[0]) < n_real
+    return log_prob, posteriors, jnp.sum(
+        jnp.where(real[:, None, None], n_chi, 0.0), axis=0)
 
 
 # --- Pairwise alignment extraction from MSA ---

@@ -383,10 +383,11 @@ def _mixdom2_test_params(seed=42, n_dom=2, n_frag=2, n_classes=3, A=4):
 
 def test_mixdom2_log_prob_value_matches_per_class_emit(simple_seqs):
     """mixdom2_log_prob should match an independent forward DP that uses
-    pair_hmm_emissions_per_class + _forward_2d_core_diag directly."""
+    pair_hmm_emissions_per_class and the Forward kernel directly."""
     from tkfmixdom.jax.train.vjp import mixdom2_log_prob, _build_class_subs
+    from tkfmixdom.jax.dp.pair_kernels import forward_table
     from tkfmixdom.jax.dp.hmm import (
-        pair_hmm_emissions_per_class, _forward_2d_core_diag,
+        pair_hmm_emissions_per_class,
         _pad_to_bin, _pad_seq, _emit_mask, _find_e_idx, NEG_INF)
 
     p = _mixdom2_test_params(seed=42, n_dom=2, n_frag=2, n_classes=3)
@@ -410,7 +411,7 @@ def test_mixdom2_log_prob_value_matches_per_class_emit(simple_seqs):
         st, x_pad, y_pad, class_subs, class_pis, classdist, 2, 2)
     mask = _emit_mask(Lx, Ly, Lx_pad, Ly_pad, st.shape[0])
     emit = jnp.where(mask, emit, NEG_INF)
-    log_prob_pad, F_pad = _forward_2d_core_diag(log_chi, st, emit, Lx_pad, Ly_pad)
+    F_pad = forward_table(log_chi, st, emit)
     e_idx = _find_e_idx(st)
     lp_ref = jax.nn.logsumexp(F_pad[Lx, Ly, :] + log_chi[:, e_idx])
 
@@ -466,8 +467,9 @@ def _mixdom2_log_prob_no_vjp(main_ins, main_del, t, dom_ins, dom_del,
     no custom_vjp. Used as ground-truth gradient for VJP tests.
     """
     from tkfmixdom.jax.train.vjp import _build_class_subs
+    from tkfmixdom.jax.dp.pair_kernels import forward_table
     from tkfmixdom.jax.dp.hmm import (
-        NEG_INF, _emit_mask, _find_e_idx, _forward_2d_core_diag,
+        NEG_INF, _emit_mask, _find_e_idx,
         _pad_seq, _pad_to_bin, pair_hmm_emissions_per_class)
     from tkfmixdom.jax.models.mixdom import (
         build_nested_trans, state_types as mixdom_state_types_)
@@ -487,7 +489,7 @@ def _mixdom2_log_prob_no_vjp(main_ins, main_del, t, dom_ins, dom_del,
         st, x_pad, y_pad, class_subs, class_pis, classdist, n_dom, n_frag)
     mask = _emit_mask(Lx, Ly, Lx_pad, Ly_pad, st.shape[0])
     emit = jnp.where(mask, emit, NEG_INF)
-    log_prob_pad, F_pad = _forward_2d_core_diag(log_chi, st, emit, Lx_pad, Ly_pad)
+    F_pad = forward_table(log_chi, st, emit)
     e_idx = _find_e_idx(st)
     return jax.nn.logsumexp(F_pad[Lx, Ly, :] + log_chi[:, e_idx])
 

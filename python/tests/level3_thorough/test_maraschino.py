@@ -1900,6 +1900,9 @@ class TestSmallAlphabet:
         """Compare per-character adjacency counts (not just type-level).
 
         With small alphabet, we can compare full f_MM[a,b,c,d] distributions.
+
+        The simulator takes one substitution matrix and one pi for every state,
+        so the model it is compared with must share pi between its domains.
         """
         params = make_small_alphabet_params(
             n_domains=2, alphabet_size=alphabet_size, seed=77,
@@ -1976,7 +1979,8 @@ class TestSmallAlphabet:
                     emp_ME[a, d] += 1
 
         # Compare against model
-        dist = dm.distill_mixdom(params, tau, 2)
+        dist = dm.distill_mixdom(
+            {**params, 'pi': jnp.tile(pi_avg, (N, 1))}, tau, 2)
 
         # Normalize empirical and model f_MM to distributions
         emp_MM_total = emp_MM.sum()
@@ -1986,7 +1990,7 @@ class TestSmallAlphabet:
             mod_dist = np.array(dist['f_MM']) / mod_MM_total
             # Flatten and correlate
             corr = np.corrcoef(emp_dist.ravel(), mod_dist.ravel())[0, 1]
-            assert corr > 0.75, (
+            assert corr > 0.99, (
                 f"A={alphabet_size}: MM character adjacency correlation = {corr:.3f}")
 
         # Same for start -> M

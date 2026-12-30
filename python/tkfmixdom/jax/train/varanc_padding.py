@@ -24,28 +24,9 @@ import jax.numpy as jnp
 import numpy as np
 
 from ..tree.varanc_presence import BinaryTree, N_Z
-
-
-# ---------------------------------------------------------------------------
-# Geometric padding for JIT cache reuse.
-# ---------------------------------------------------------------------------
-
-
-# Bins for leaf count: 4, 8, 16, 32, 64, 128, 256, 512, 1024, ...
-_LEAF_BINS = [4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
-
-# Bins for MSA width (columns): 16, 32, 64, 128, 256, 512, 1024, ...
-_COL_BINS = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]
-
-
-def _pad_to_bin(n, bins):
-    """Round n up to next geometric bin size from `bins`."""
-    n = max(int(n), 1)
-    for b in bins:
-        if b >= n:
-            return int(b)
-    # Beyond precomputed bins: round up to next power of 2.
-    return int(2 ** int(np.ceil(np.log2(max(n, 1)))))
+from ..util.padding import COLUMN_BINS as _COL_BINS  # noqa: F401
+from ..util.padding import LEAF_BINS as _LEAF_BINS  # noqa: F401
+from ..util.padding import round_up as _pad_to_bin  # noqa: F401
 
 
 def _pad_tree_with_ghosts(tree, target_n_leaves):

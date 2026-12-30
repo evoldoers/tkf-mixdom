@@ -27,7 +27,7 @@ from tkfmixdom.jax.core.params import (
 )
 from tkfmixdom.jax.dp.hmm import (
     forward_2d, viterbi_2d, pair_hmm_emissions, safe_log,
-    _forward_2d_core, _pad_to_bin, _pad_seq, _emit_mask, NEG_INF,
+    _pad_to_bin, _pad_seq, _emit_mask, NEG_INF,
 )
 from tkfmixdom.jax.simulate.simulate import (
     simulate_pair, simulate_pair_tkf92,

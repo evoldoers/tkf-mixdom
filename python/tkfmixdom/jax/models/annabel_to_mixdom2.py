@@ -28,11 +28,160 @@ This reproduces Annabel's joint emission exactly (verified by
 """
 
 import os
+import pickle
+
+import jax
+import jax.numpy as jnp
 import numpy as np
 
-from .annabel_mixdom import load_annabel_params
+from ..core.ctmc import transition_matrix
 
 AA = 20
+
+
+def load_annabel_params(params_dir):
+    """Load all parameter files from an Annabel model directory.
+
+    Args:
+        params_dir: path to directory containing PARAMS-* files
+
+    Returns:
+        dict with keys:
+            domain_class_probs: (C_dom,)
+            frag_class_probs: (C_dom, C_frag)
+            site_class_probs: (C_dom, C_frag, C_site)
+            rate_mult_probs: (C_dom, C_frag, C_site, C_subrate)
+            equilibriums: (C_dom, C_frag, C_site, 20)
+            rate_multipliers: (C_dom, C_frag, C_site, C_subrate)
+            gtr_exch: (20, 20) or None
+            top_lambda: float
+            top_mu: float
+            frag_lambda: (C_dom,)
+            frag_mu: (C_dom,)
+            r_extend: (C_dom, C_frag)
+            n_dom: int
+            n_frag: int
+            n_site: int
+            n_subrate: int
+    """
+    d = {}
+
+    d['domain_class_probs'] = np.load(
+        os.path.join(params_dir, 'PARAMS-MAT_domain_class_probs.npy'))
+    d['frag_class_probs'] = np.load(
+        os.path.join(params_dir, 'PARAMS-MAT_frag_class_probs.npy'))
+    d['site_class_probs'] = np.load(
+        os.path.join(params_dir, 'PARAMS-MAT_site_class_probs.npy'))
+    d['rate_mult_probs'] = np.load(
+        os.path.join(params_dir, 'PARAMS-MAT_rate_mult_probs.npy'))
+    d['equilibriums'] = np.load(
+        os.path.join(params_dir, 'PARAMS-MAT_equilibriums-per-site-class.npy'))
+    d['rate_multipliers'] = np.load(
+        os.path.join(params_dir, 'PARAMS-MAT_rate_multipliers.npy'))
+
+    gtr_path = os.path.join(params_dir, 'PARAMS-MAT_gtr-exchangeabilities.npy')
+    if os.path.exists(gtr_path):
+        d['gtr_exch'] = np.load(gtr_path)
+    else:
+        d['gtr_exch'] = None
+
+    with open(os.path.join(params_dir,
+              'PARAMS-DICT_top_level_tkf91_indel_params.pkl'), 'rb') as f:
+        tkf91 = pickle.load(f)
+    d['top_lambda'] = float(tkf91['lambda'])
+    d['top_mu'] = float(tkf91['mu'])
+
+    with open(os.path.join(params_dir,
+              'PARAMS-DICT_fragment_tkf92_indel_params.pkl'), 'rb') as f:
+        tkf92 = pickle.load(f)
+    d['frag_lambda'] = np.asarray(tkf92['lambda'])
+    d['frag_mu'] = np.asarray(tkf92['mu'])
+    d['r_extend'] = np.asarray(tkf92['r_extend'])
+
+    d['n_dom'] = d['domain_class_probs'].shape[0]
+    d['n_frag'] = d['frag_class_probs'].shape[1]
+    d['n_site'] = d['site_class_probs'].shape[2]
+    d['n_subrate'] = d['rate_mult_probs'].shape[3]
+
+    return d
+
+
+def build_emission_tables(annabel_params, t):
+    """Build per-(domain, fragment) emission log-probability tables.
+
+    Pure JAX — safe inside jax.vmap. Uses transition_matrix +
+    build_rate_matrix instead of scipy.expm.
+
+    Returns:
+        log_match_emit: (n_dom, n_frag, 21, 21) log P(a,b | match)
+        log_ins_emit: (n_dom, n_frag, 21) log pi(a) for inserts
+        log_del_emit: (n_dom, n_frag, 21) log pi(a) for deletes
+    """
+    # Annabel deliberately factorises evolutionary rate as
+    # P(a -> b | t) = transition_matrix(Q, rate_mult * t) where Q is
+    # built from per-(domain, fragment, site) (S_exch, pi_s) and
+    # unit-normalised to mean rate 1. The absolute rate scale lives
+    # entirely in `rate_multipliers` (see `_single_joint` below). Hence
+    # unit normalisation here is intentional, not a bug — without it
+    # `rate_multipliers` and the equilibrium-mean-rate of (S, pi_s)
+    # would double-count rate scale. We pass acknowledged_lossy=True to
+    # silence the UserWarning that the unnormalised-by-default policy
+    # raises at all call sites of build_rate_matrix_unit_normalized.
+    from functools import partial as _partial
+    from ..core.ctmc import build_rate_matrix_unit_normalized
+    _build_Q = _partial(build_rate_matrix_unit_normalized,
+                        acknowledged_lossy=True)
+
+    p = annabel_params
+    n_dom, n_frag, n_site, n_subrate = p['n_dom'], p['n_frag'], p['n_site'], p['n_subrate']
+    A = 20
+
+    site_probs = jnp.array(p['site_class_probs'], dtype=jnp.float64)   # (D, F, S)
+    rate_probs = jnp.array(p['rate_mult_probs'], dtype=jnp.float64)    # (D, F, S, R)
+    pis_raw = jnp.array(p['equilibriums'][:, :, :, :A], dtype=jnp.float64)
+    rate_mults = jnp.array(p['rate_multipliers'], dtype=jnp.float64)   # (D, F, S, R)
+    S_exch = jnp.array(p['gtr_exch'][:A, :A], dtype=jnp.float64) if p['gtr_exch'] is not None \
+             else jnp.ones((A, A), dtype=jnp.float64)
+
+    pis = jnp.maximum(pis_raw, 1e-30)
+    pis = pis / pis.sum(axis=-1, keepdims=True)
+
+    # Flatten (D, F, S, R) → (N,) for vmap over all expm calls at once
+    N = n_dom * n_frag * n_site * n_subrate
+    pis_flat = jnp.broadcast_to(
+        pis[:, :, :, None, :], (n_dom, n_frag, n_site, n_subrate, A)
+    ).reshape(N, A)
+    rates_flat = rate_mults.reshape(N)
+    # weights = P(s|d,f) * P(r|d,f,s)
+    weights_flat = (site_probs[:, :, :, None] * rate_probs).reshape(N)
+    # (d, f) indices for segment_sum
+    df_flat = jnp.arange(n_dom * n_frag).repeat(n_site * n_subrate)
+
+    def _single_joint(pi_s, rm):
+        Q_s = _build_Q(S_exch, pi_s)
+        Pt = transition_matrix(Q_s, rm * t)
+        return pi_s[:, None] * Pt  # (A, A) joint
+
+    all_joints = jax.vmap(_single_joint)(pis_flat, rates_flat)  # (N, A, A)
+    weighted = weights_flat[:, None, None] * all_joints
+
+    # Sum per (d, f)
+    match_emit = jax.ops.segment_sum(weighted, df_flat, n_dom * n_frag)  # (D*F, A, A)
+    match_emit = match_emit.reshape(n_dom, n_frag, A, A)
+
+    # Marginal pi per (d, f): sum_s P(s|d,f) * pi(d,f,s)
+    marginal_pi = jnp.einsum('dfs,dfsa->dfa', site_probs, pis)  # (D, F, A)
+
+    # Pad to 21 for wildcard
+    log_match = jnp.log(jnp.maximum(match_emit, 1e-300))
+    log_match = jnp.pad(log_match, ((0, 0), (0, 0), (0, 1), (0, 1)),
+                        constant_values=0.0)
+    log_ins = jnp.log(jnp.maximum(marginal_pi, 1e-300))
+    log_ins = jnp.pad(log_ins, ((0, 0), (0, 0), (0, 1)),
+                      constant_values=0.0)
+    log_del = log_ins
+
+    return log_match, log_ins, log_del
 
 
 def annabel_to_mixdom2_params(params_dir):
@@ -164,11 +313,6 @@ def verify_import_matches_annabel(params_dir, t=0.5, atol=1e-8, rtol=1e-6):
     """
     import os
     os.environ.setdefault('JAX_PLATFORMS', 'cpu')
-    import jax
-    import jax.numpy as jnp
-    from .annabel_mixdom import build_emission_tables, load_annabel_params
-    from ..core.ctmc import transition_matrix
-
     p_ann = load_annabel_params(params_dir)
     p_mxd = annabel_to_mixdom2_params(params_dir)
 

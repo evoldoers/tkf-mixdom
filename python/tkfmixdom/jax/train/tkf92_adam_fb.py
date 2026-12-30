@@ -435,13 +435,13 @@ def _bin_bucket_pairs(pairs):
     with zeros to bin size; Lx/Ly_real are the original UNPADDED lengths
     (needed by the GGI-steered objective's ancestor-prior term).
     """
-    from ..dp.hmm import _pad_to_bin
+    from ..util.padding import pad_to_bin
     buckets = {}
     for x, y, t in pairs:
         Lx_real = int(x.shape[0])
         Ly_real = int(y.shape[0])
-        Lx_pad = _pad_to_bin(Lx_real)
-        Ly_pad = _pad_to_bin(Ly_real)
+        Lx_pad = pad_to_bin(Lx_real)
+        Ly_pad = pad_to_bin(Ly_real)
         x_pad = np.zeros(Lx_pad, dtype=x.dtype)
         x_pad[:Lx_real] = x
         y_pad = np.zeros(Ly_pad, dtype=y.dtype)

@@ -228,14 +228,14 @@ def _estep_2d_pathmasked(x, y, states, t, lam, mu, exts, w, Qs, pis):
     Lx_pad, Ly_pad = post.shape[0] - 1, post.shape[1] - 1
     x_pad = jnp.zeros(Lx_pad, jnp.int32).at[:len(x)].set(x_j)
     y_pad = jnp.zeros(Ly_pad, jnp.int32).at[:len(y)].set(y_j)
-    mc, ins, dele = _mixfrag_s_residue_stats(
+    mc, wild, ins, dele = _mixfrag_s_residue_stats(
         post, x_pad, y_pad, jnp.asarray(len(x), jnp.int32),
         jnp.asarray(len(y), jnp.int32), F, A)
     W, U = jax.vmap(holmes_rubin_weighted_stats, in_axes=(0, 0, None, 0))(Qs_j, pis_j, t_j, mc)
     E_B, E_D, E_S = _bdi_stats_batch(resolved5[None], lam, mu, jnp.asarray([t]), jnp.asarray([t]))
     return {'log_p': log_p, 'B': E_B[0], 'D': E_D[0], 'S': E_S[0],
             'L': L_coef, 'M': M_coef, 'F_f': F_f, 'E_f': E_f,
-            'mc': mc, 'ins': ins, 'del': dele, 'W': W, 'U': U}
+            'mc': mc, 'wild': wild, 'ins': ins, 'del': dele, 'W': W, 'U': U}
 
 
 def _run_path_estep(decoded, lam, mu, exts, w, Qs, pis):

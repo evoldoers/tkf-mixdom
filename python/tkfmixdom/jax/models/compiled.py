@@ -33,6 +33,7 @@ from ..core.params import S, M, I, D, E, tkf91_trans
 
 from ..dp.hmm import forward_backward_2d, safe_log
 from ..models.left_regular import make_tkf91_pair_hmm, make_tkf92_pair_hmm
+from ..util.padding import crop, pad_pair
 
 
 def init_mixdom_params(init_ins, init_del, n_dom, n_frag, seed=None):
@@ -502,10 +503,12 @@ class MixDomModel:
             from ..tree.fsa_anneal import build_per_domain_sub_matrices
             sub_matrices, pis = build_per_domain_sub_matrices(
                 params, t, self.n_dom)
+            pair = pad_pair(np.asarray(x), np.asarray(y))
             log_emit = pair_hmm_emissions_per_domain(
-                st, x, y, sub_matrices, pis, self.n_dom, self.n_frag)
+                st, pair.x, pair.y, sub_matrices, pis, self.n_dom, self.n_frag)
             log_prob, posteriors, n_trans = forward_backward_2d(
-                log_chi, st, x, y, None, None, log_emit_table=log_emit)
+                log_chi, st, x, y, None, None,
+                log_emit_table=crop(log_emit, len(x) + 1, len(y) + 1))
         else:
             # Legacy path: single Q + pi
             sub_matrix = transition_matrix(params['Q'], t)

@@ -17,6 +17,7 @@ from ..core.ctmc import transition_matrix
 from ..dp.hmm import viterbi_2d, forward_2d, sample_traceback_2d, safe_log
 from ..dp.hmm_beam import beam_forward_backward_2d, msa_to_envelope
 from ..util.io import TreeNode
+from .felsenstein import leaf_table
 
 
 def reconstruct_ancestor_pairwise(x, y, ins_rate, del_rate, t, Q, pi):
@@ -86,11 +87,9 @@ def marginal_ancestor_column(tree_root, leaf_chars, Q, pi):
         """Returns (cond_likelihood, log_scale) with rescaling."""
         if node.is_leaf:
             char = leaf_chars.get(node.name)
-            if char is None or char < 0:
-                return jnp.ones(n), 0.0
-            cond = jnp.zeros(n)
-            cond = cond.at[char].set(1.0)
-            return cond, 0.0
+            if char is None:
+                char = -1  # missing data
+            return jnp.asarray(leaf_table(n)[char]), 0.0
 
         partial = jnp.ones(n)
         log_scale = 0.0
@@ -299,13 +298,9 @@ def _build_leaf_obs_array(leaf_seqs_aligned, name_to_nid, N, L, A):
         if name not in name_to_nid:
             continue
         nid = name_to_nid[name]
-        seq_arr = np.asarray(seq)
-        for col in range(L):
-            c = int(seq_arr[col])
-            if c >= 0:
-                is_all_gap[col] = False
-                leaf_obs[col, nid] = 0.0
-                leaf_obs[col, nid, c] = 1.0
+        seq_arr = np.asarray(seq)[:L]
+        is_all_gap &= seq_arr < 0
+        leaf_obs[:, nid] = leaf_table(A)[seq_arr]
 
     return leaf_obs, is_all_gap
 

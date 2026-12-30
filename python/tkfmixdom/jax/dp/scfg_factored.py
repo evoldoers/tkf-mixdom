@@ -36,6 +36,7 @@ from ..models.rna_grammar import (
     N_NUC, N_TOTAL_TERMINALS,
 )
 from ..core.rna import classify_basepair, CTX_NN
+from ..util.padding import pad_to_bin
 from ..distill.wptt import (
     WPTT, is_ready_state, decode_wptt_state, IDX_START as WPTT_START,
     ALN_M, ALN_I, ALN_D, ALN_V, ALN_W, ALN_R,
@@ -633,19 +634,6 @@ def _get_jax_arrays(generator, transducer):
     return _jax_cache[key]
 
 
-# Geometric bin sizes for JIT cache reuse
-_GEOM_BINS_DP = [0, 1, 2, 3, 4, 6, 8, 11, 14, 17, 21, 26, 32, 39, 48, 59,
-                 72, 88, 108, 132, 162, 198, 243, 297, 364, 446, 512]
-
-
-def _pad_to_bin_dp(n):
-    """Round n up to next geometric bin for JIT reuse."""
-    for b in _GEOM_BINS_DP:
-        if b >= n:
-            return b
-    return int(2 ** np.ceil(np.log2(max(n, 1))))
-
-
 @functools.partial(jax.jit, static_argnums=(2, 3))
 def _factored_inside_jit_core(leaf_seq, jax_arrays, N_C, L):
     """JIT-compiled factored Inside — span-vectorized.
@@ -819,7 +807,7 @@ def factored_inside_jit(generator, transducer, leaf_seq):
     ct = _get_compiled(generator, transducer)
     jax_arrays = _get_jax_arrays(generator, transducer)
     L_real = len(leaf_seq)
-    L_pad = max(_pad_to_bin_dp(L_real), 1)  # min 1 so JAX can trace indexing
+    L_pad = pad_to_bin(L_real, capped=False)
 
     # Pad sequence
     if L_pad > L_real:

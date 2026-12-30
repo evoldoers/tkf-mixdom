@@ -29,6 +29,8 @@ Delete emission at i:
     sum_a pi[a] * (P @ cond[i])[a]
 """
 
+from functools import partial
+
 import jax
 import jax.numpy as jnp
 import jax.random as jr
@@ -36,8 +38,13 @@ import numpy as np
 
 from ..core.params import tkf91_trans, tkf92_trans, S, M, I, D, E
 from ..core.ctmc import transition_matrix
-from ..dp.hmm import _forward_2d_core, _pad_to_bin, _pad_seq, _emit_mask, NEG_INF, _find_e_idx, safe_log
+from ..dp.hmm import forward_2d, sample_paths, viterbi_2d, safe_log
+from ..dp.pair_kernels import MAX
+from ..dp.wfst import profile_table, stack_wfst, trace_path
+from ..util.precision import float64, in_float64
+from ..util.padding import NEG_INF, crop, pad_rows
 from ..util.io import TreeNode
+from .felsenstein import leaf_table
 
 
 def seq_to_profile(seq, alphabet_size):
@@ -48,10 +55,9 @@ def seq_to_profile(seq, alphabet_size):
         alphabet_size: number of characters (e.g. 20 for amino acids)
 
     Returns:
-        profile: (L, A) one-hot array
+        profile: (L, A) array, one-hot but for wildcards, which are all ones
     """
-    L = seq.shape[0]
-    return jnp.eye(alphabet_size)[seq]  # (L, A)
+    return jnp.asarray(leaf_table(alphabet_size))[seq]  # (L, A)
 
 
 def profile_emissions(state_types, profile_x, profile_y, sub_left, sub_right,
@@ -128,6 +134,32 @@ def profile_emissions(state_types, profile_x, profile_y, sub_left, sub_right,
     emit = jnp.where(is_emit[None, None, :], emit, 0.0)
 
     return emit
+
+
+_profile_emissions_kernel = partial(jax.jit, static_argnames=('is_root',))(
+    profile_emissions)
+
+
+def _profile_grid(state_types, profile_x, profile_y, sub_left, sub_right, pi,
+                  is_root, emit_override):
+    """The arguments that make a 2D DP in ``dp.hmm`` run on two profiles: the
+    lengths, as sequences whose residues are not read, and the emissions."""
+    Lx, Ly = profile_x.shape[0], profile_y.shape[0]
+    emit = emit_override
+    if emit is None:
+        # Computed at bin sizes, so that it compiles once per bin.
+        emit = crop(_profile_emissions_kernel(
+            state_types, pad_rows(np.asarray(profile_x), 0.0)[0],
+            pad_rows(np.asarray(profile_y), 0.0)[0], sub_left, sub_right, pi,
+            is_root=is_root), Lx + 1, Ly + 1)
+    return dict(x_seq=np.zeros(Lx, np.int32), y_seq=np.zeros(Ly, np.int32),
+                sub_matrix=None, pi=None, log_emit_table=emit)
+
+
+def _with_state_types(path, state_types):
+    """Turn the state indices of a path into state types."""
+    types = np.asarray(state_types)
+    return [(i, j, int(types[k])) for i, j, k in path]
 
 
 def profile_emissions_mixdom(state_types, profile_x, profile_y,
@@ -345,308 +377,13 @@ def viterbi_profile_wfst(wfst, profile_x, profile_y, sub_left, sub_right):
         parent_profile: (L_parent, A) conditional likelihoods at parent
     """
     AA = profile_x.shape[1]
-    Lx = profile_x.shape[0]
-    Ly = profile_y.shape[0]
-
-    with np.errstate(divide='ignore'):
-        log_cl_x = np.log(np.maximum(np.asarray(profile_x), 1e-300))
-        log_cl_y = np.log(np.maximum(np.asarray(profile_y), 1e-300))
-
-    lp = {k: wfst[k] for k in wfst if k.startswith('log_p_')}
-
-    # DP tables
-    V_M = np.full((Lx + 1, Ly + 1, AA, AA), NEG_INF)
-    V_I = np.full((Lx + 1, Ly + 1, AA, AA), NEG_INF)
-    V_D = np.full((Lx + 1, Ly + 1, AA, AA), NEG_INF)
-
-    # Traceback: (prev_type, prev_ctx_flat)
-    # prev_type: 0=M, 1=I, 2=D, 3=S
-    TB_M_type = np.zeros((Lx + 1, Ly + 1, AA, AA), dtype=np.int8)
-    TB_M_ctx = np.zeros((Lx + 1, Ly + 1, AA, AA), dtype=np.int16)
-    TB_I_type = np.zeros((Lx + 1, Ly + 1, AA, AA), dtype=np.int8)
-    TB_I_ctx = np.zeros((Lx + 1, Ly + 1, AA, AA), dtype=np.int16)
-    TB_D_type = np.zeros((Lx + 1, Ly + 1, AA, AA), dtype=np.int8)
-    TB_D_ctx = np.zeros((Lx + 1, Ly + 1, AA, AA), dtype=np.int16)
-
-    # Anti-diagonal fill
-    for d in range(1, Lx + Ly + 1):
-        i_min = max(0, d - Ly)
-        i_max = min(d, Lx)
-        for i in range(i_min, i_max + 1):
-            j = d - i
-
-            # === Match at (i,j): predecessor at (i-1, j-1) ===
-            if i > 0 and j > 0:
-                cl_m = log_cl_x[i - 1, :, None] + log_cl_y[j - 1, None, :]
-
-                best_score = np.full((AA, AA), NEG_INF)
-                best_type = np.zeros((AA, AA), dtype=np.int8)
-                best_ctx = np.zeros((AA, AA), dtype=np.int16)
-
-                # From M
-                vm = V_M[i - 1, j - 1]
-                if vm.max() > NEG_INF + 1:
-                    # scores[a',b'] = max_{a,b} vm[a,b] + lp_mm[a,b,a',b']
-                    combined = vm[:, :, None, None] + lp['log_p_mm']
-                    flat = combined.reshape(AA * AA, AA, AA)
-                    sc = flat.max(axis=0)
-                    ct = flat.argmax(axis=0)
-                    mask = sc > best_score
-                    best_score[mask] = sc[mask]
-                    best_type[mask] = 0
-                    best_ctx[mask] = ct[mask]
-
-                # From I: I(x,y) → M(a,b) via p_im[x,y,a,b]
-                vi = V_I[i - 1, j - 1]
-                if vi.max() > NEG_INF + 1:
-                    combined = vi[:, :, None, None] + lp['log_p_im']
-                    flat = combined.reshape(AA * AA, AA, AA)
-                    sc = flat.max(axis=0)
-                    ct = flat.argmax(axis=0)
-                    mask = sc > best_score
-                    best_score[mask] = sc[mask]
-                    best_type[mask] = 1
-                    best_ctx[mask] = ct[mask]
-
-                # From D: D(x,y) → M(a,b) via p_dm[x,y,a,b]
-                vd = V_D[i - 1, j - 1]
-                if vd.max() > NEG_INF + 1:
-                    combined = vd[:, :, None, None] + lp['log_p_dm']
-                    flat = combined.reshape(AA * AA, AA, AA)
-                    sc = flat.max(axis=0)
-                    ct = flat.argmax(axis=0)
-                    mask = sc > best_score
-                    best_score[mask] = sc[mask]
-                    best_type[mask] = 2
-                    best_ctx[mask] = ct[mask]
-
-                # From S (only at i=1, j=1)
-                if i == 1 and j == 1:
-                    sc = lp['log_p_sm']
-                    mask = sc > best_score
-                    best_score[mask] = sc[mask]
-                    best_type[mask] = 3
-                    best_ctx[mask] = 0
-
-                V_M[i, j] = best_score + cl_m
-                TB_M_type[i, j] = best_type
-                TB_M_ctx[i, j] = best_ctx
-
-            # === Insert at (i,j): predecessor at (i, j-1) ===
-            # I context: (x=ancestor_passthrough, y=descendant_emitted)
-            if j > 0:
-                cl_i = log_cl_y[j - 1]  # (AA,) emission on y axis
-
-                best_score = np.full((AA, AA), NEG_INF)
-                best_type = np.zeros((AA, AA), dtype=np.int8)
-                best_ctx = np.zeros((AA, AA), dtype=np.int16)
-
-                # From M(a,b) → I(a,c): p_mi[a,b,c], max over b
-                vm = V_M[i, j - 1]
-                if vm.max() > NEG_INF + 1:
-                    combined = vm[:, :, None] + lp['log_p_mi']  # (AA,AA,AA) [a,b,c]
-                    sc = combined.max(axis=1)  # (AA,AA) [a,c]
-                    ct_b = combined.argmax(axis=1)  # (AA,AA) [a,c]
-                    mask = sc > best_score
-                    best_score[mask] = sc[mask]
-                    best_type[mask] = 0
-                    # Source M ctx flat: a*AA + best_b
-                    source_flat = np.arange(AA)[:, None] * AA + ct_b
-                    best_ctx[mask] = source_flat[mask]
-
-                # From I(x,y) → I(x,z): p_ii[x,y,z], max over y
-                vi = V_I[i, j - 1]
-                if vi.max() > NEG_INF + 1:
-                    combined = vi[:, :, None] + lp['log_p_ii']  # (AA,AA,AA) [x,y,z]
-                    sc = combined.max(axis=1)  # (AA,AA) [x,z]
-                    ct_y = combined.argmax(axis=1)  # (AA,AA) [x,z]
-                    mask = sc > best_score
-                    best_score[mask] = sc[mask]
-                    best_type[mask] = 1
-                    source_flat = np.arange(AA)[:, None] * AA + ct_y
-                    best_ctx[mask] = source_flat[mask]
-
-                # From D(x,y) → I(x,z): p_di[x,y,z], max over y
-                vd = V_D[i, j - 1]
-                if vd.max() > NEG_INF + 1:
-                    combined = vd[:, :, None] + lp['log_p_di']  # (AA,AA,AA) [x,y,z]
-                    sc = combined.max(axis=1)  # (AA,AA) [x,z]
-                    ct_y = combined.argmax(axis=1)
-                    mask = sc > best_score
-                    best_score[mask] = sc[mask]
-                    best_type[mask] = 2
-                    source_flat = np.arange(AA)[:, None] * AA + ct_y
-                    best_ctx[mask] = source_flat[mask]
-
-                # From S (only at i=0, j=1)
-                if i == 0 and j == 1:
-                    sc = lp['log_p_si']  # (AA,AA)
-                    mask = sc > best_score
-                    best_score[mask] = sc[mask]
-                    best_type[mask] = 3
-                    best_ctx[mask] = 0
-
-                V_I[i, j] = best_score + cl_i[None, :]  # emission on y axis
-                TB_I_type[i, j] = best_type
-                TB_I_ctx[i, j] = best_ctx
-
-            # === Delete at (i,j): predecessor at (i-1, j) ===
-            # D context: (x=ancestor_emitted, y=descendant_passthrough)
-            if i > 0:
-                cl_d = log_cl_x[i - 1]  # (AA,) emission on x axis
-
-                best_score = np.full((AA, AA), NEG_INF)
-                best_type = np.zeros((AA, AA), dtype=np.int8)
-                best_ctx = np.zeros((AA, AA), dtype=np.int16)
-
-                # From M(a,b) → D(c,b): p_md[a,b,c], max over a
-                vm = V_M[i - 1, j]
-                if vm.max() > NEG_INF + 1:
-                    combined = vm[:, :, None] + lp['log_p_md']  # (AA,AA,AA) [a,b,c]
-                    # D(c,b): max_a combined[a,b,c]
-                    sc_bc = combined.max(axis=0)  # (AA,AA) [b,c]
-                    ct_a_bc = combined.argmax(axis=0)  # (AA,AA) [b,c]
-                    sc = sc_bc.T  # (AA,AA) [c,b]
-                    ct_a = ct_a_bc.T  # (AA,AA) [c,b]
-                    mask = sc > best_score
-                    best_score[mask] = sc[mask]
-                    best_type[mask] = 0
-                    # Source M ctx flat: best_a*AA + b
-                    source_flat = ct_a * AA + np.arange(AA)[None, :]
-                    best_ctx[mask] = source_flat[mask]
-
-                # From I(x,y) → D(z,y): p_id[x,y,z], max over x
-                vi = V_I[i - 1, j]
-                if vi.max() > NEG_INF + 1:
-                    combined = vi[:, :, None] + lp['log_p_id']  # (AA,AA,AA) [x,y,z]
-                    sc_yz = combined.max(axis=0)  # (AA,AA) [y,z]
-                    ct_x_yz = combined.argmax(axis=0)  # (AA,AA) [y,z]
-                    sc = sc_yz.T  # (AA,AA) [z,y]
-                    ct_x = ct_x_yz.T  # (AA,AA) [z,y]
-                    mask = sc > best_score
-                    best_score[mask] = sc[mask]
-                    best_type[mask] = 1
-                    source_flat = ct_x * AA + np.arange(AA)[None, :]
-                    best_ctx[mask] = source_flat[mask]
-
-                # From D(x,y) → D(z,y): p_dd[x,y,z], max over x
-                vd = V_D[i - 1, j]
-                if vd.max() > NEG_INF + 1:
-                    combined = vd[:, :, None] + lp['log_p_dd']  # (AA,AA,AA) [x,y,z]
-                    sc_yz = combined.max(axis=0)  # (AA,AA) [y,z]
-                    ct_x_yz = combined.argmax(axis=0)
-                    sc = sc_yz.T  # (AA,AA) [z,y]
-                    ct_x = ct_x_yz.T
-                    mask = sc > best_score
-                    best_score[mask] = sc[mask]
-                    best_type[mask] = 2
-                    source_flat = ct_x * AA + np.arange(AA)[None, :]
-                    best_ctx[mask] = source_flat[mask]
-
-                # From S (only at i=1, j=0)
-                if i == 1 and j == 0:
-                    sc = lp['log_p_sd']  # (AA,AA)
-                    mask = sc > best_score
-                    best_score[mask] = sc[mask]
-                    best_type[mask] = 3
-                    best_ctx[mask] = 0
-
-                V_D[i, j] = best_score + cl_d[:, None]  # emission on x axis
-                TB_D_type[i, j] = best_type
-                TB_D_ctx[i, j] = best_ctx
-
-    # Terminal: best score at (Lx, Ly) → End
-    end_scores = []
-    end_info = []  # (state, ctx)
-
-    if V_M[Lx, Ly].max() > NEG_INF + 1:
-        sc_m = V_M[Lx, Ly] + lp['log_p_me']
-        best_flat = int(sc_m.argmax())
-        end_scores.append(sc_m.flat[best_flat])
-        end_info.append((M, best_flat))
-    else:
-        end_scores.append(NEG_INF)
-        end_info.append((M, 0))
-
-    if V_I[Lx, Ly].max() > NEG_INF + 1:
-        sc_i = V_I[Lx, Ly] + lp['log_p_ie']  # (AA,AA)
-        best_flat = int(sc_i.argmax())
-        end_scores.append(sc_i.flat[best_flat])
-        end_info.append((I, best_flat))
-    else:
-        end_scores.append(NEG_INF)
-        end_info.append((I, 0))
-
-    if V_D[Lx, Ly].max() > NEG_INF + 1:
-        sc_d = V_D[Lx, Ly] + lp['log_p_de']  # (AA,AA)
-        best_flat = int(sc_d.argmax())
-        end_scores.append(sc_d.flat[best_flat])
-        end_info.append((D, best_flat))
-    else:
-        end_scores.append(NEG_INF)
-        end_info.append((D, 0))
-
-    # S→E (empty alignment)
+    Lx, Ly = len(profile_x), len(profile_y)
     if Lx == 0 and Ly == 0:
-        end_scores.append(lp['log_p_se'])
-        end_info.append((S, 0))
+        log_prob, path = float(wfst['log_p_se']), [(0, 0, int(S))]
     else:
-        end_scores.append(NEG_INF)
-        end_info.append((S, 0))
-
-    end_scores = np.array(end_scores)
-    best_end = int(end_scores.argmax())
-    log_prob = float(end_scores[best_end])
-    cur_state, cur_ctx_flat = end_info[best_end]
-
-    # Decode context (all states now use (x,y) = divmod flat index)
-    if cur_state == M:
-        cur_ctx = divmod(cur_ctx_flat, AA)
-    elif cur_state == I:
-        cur_ctx = divmod(cur_ctx_flat, AA)
-    elif cur_state == D:
-        cur_ctx = divmod(cur_ctx_flat, AA)
-    else:
-        cur_ctx = ()
-
-    # Traceback
-    path = []
-    ci, cj = Lx, Ly
-    while ci > 0 or cj > 0:
-        path.append((ci, cj, int(cur_state)))
-
-        if cur_state == M:
-            a, b = cur_ctx
-            prev_type = int(TB_M_type[ci, cj, a, b])
-            prev_ctx_flat = int(TB_M_ctx[ci, cj, a, b])
-            ci, cj = ci - 1, cj - 1
-        elif cur_state == I:
-            x, y = cur_ctx
-            prev_type = int(TB_I_type[ci, cj, x, y])
-            prev_ctx_flat = int(TB_I_ctx[ci, cj, x, y])
-            ci, cj = ci, cj - 1
-        elif cur_state == D:
-            x, y = cur_ctx
-            prev_type = int(TB_D_type[ci, cj, x, y])
-            prev_ctx_flat = int(TB_D_ctx[ci, cj, x, y])
-            ci, cj = ci - 1, cj
-        else:
-            break
-
-        if prev_type == 3:  # from S
-            break
-        elif prev_type == 0:  # from M
-            cur_state = M
-            cur_ctx = divmod(prev_ctx_flat, AA)
-        elif prev_type == 1:  # from I
-            cur_state = I
-            cur_ctx = divmod(prev_ctx_flat, AA)
-        elif prev_type == 2:  # from D
-            cur_state = D
-            cur_ctx = divmod(prev_ctx_flat, AA)
-
-    path.append((0, 0, int(S)))
-    path.reverse()
+        tensors = _stack_log_tensors(wfst)
+        log_prob, V = profile_table(tensors, profile_x, profile_y, MAX)
+        path = trace_path(tensors, V)
 
     # Build parent profile from alignment path (Felsenstein peeling)
     sub_left_np = np.asarray(sub_left)
@@ -685,131 +422,16 @@ def forward_profile_wfst(wfst, profile_x, profile_y):
         F_I: (Lx+1, Ly+1, AA, AA) Insert forward table
         F_D: (Lx+1, Ly+1, AA, AA) Delete forward table
     """
-    from scipy.special import logsumexp as _lse
+    if len(profile_x) == 0 and len(profile_y) == 0:
+        AA = profile_x.shape[1]
+        empty = np.full((1, 1, AA, AA), NEG_INF)
+        return float(wfst['log_p_se']), empty, empty, empty
+    log_prob, F = profile_table(_stack_log_tensors(wfst), profile_x, profile_y)
+    return log_prob, F[:, :, 0], F[:, :, 1], F[:, :, 2]
 
-    AA = profile_x.shape[1]
-    Lx = profile_x.shape[0]
-    Ly = profile_y.shape[0]
 
-    with np.errstate(divide='ignore'):
-        log_cl_x = np.log(np.maximum(np.asarray(profile_x), 1e-300))
-        log_cl_y = np.log(np.maximum(np.asarray(profile_y), 1e-300))
-
-    lp = {k: wfst[k] for k in wfst if k.startswith('log_p_')}
-
-    F_M = np.full((Lx + 1, Ly + 1, AA, AA), NEG_INF)
-    F_I = np.full((Lx + 1, Ly + 1, AA, AA), NEG_INF)
-    F_D = np.full((Lx + 1, Ly + 1, AA, AA), NEG_INF)
-
-    for d in range(1, Lx + Ly + 1):
-        i_min = max(0, d - Ly)
-        i_max = min(d, Lx)
-        for i in range(i_min, i_max + 1):
-            j = d - i
-
-            # === Match at (i,j) ===
-            if i > 0 and j > 0:
-                cl_m = log_cl_x[i - 1, :, None] + log_cl_y[j - 1, None, :]
-                contribs = []
-
-                fm = F_M[i - 1, j - 1]
-                if fm.max() > NEG_INF + 1:
-                    c = fm[:, :, None, None] + lp['log_p_mm']
-                    contribs.append(_lse(c.reshape(AA * AA, AA, AA), axis=0))
-
-                # I(x,y) → M(a,b) via p_im[x,y,a,b]
-                fi = F_I[i - 1, j - 1]
-                if fi.max() > NEG_INF + 1:
-                    c = fi[:, :, None, None] + lp['log_p_im']
-                    contribs.append(_lse(c.reshape(AA * AA, AA, AA), axis=0))
-
-                # D(x,y) → M(a,b) via p_dm[x,y,a,b]
-                fd = F_D[i - 1, j - 1]
-                if fd.max() > NEG_INF + 1:
-                    c = fd[:, :, None, None] + lp['log_p_dm']
-                    contribs.append(_lse(c.reshape(AA * AA, AA, AA), axis=0))
-
-                if i == 1 and j == 1:
-                    contribs.append(lp['log_p_sm'])
-
-                if contribs:
-                    F_M[i, j] = _lse(np.stack(contribs), axis=0) + cl_m
-
-            # === Insert at (i,j): I(x,y) = (ancestor_pass, desc_emitted) ===
-            if j > 0:
-                cl_i = log_cl_y[j - 1]  # (AA,) emission on y axis
-                contribs = []
-
-                # M(a,b) → I(a,c): p_mi[a,b,c], sum over b
-                fm = F_M[i, j - 1]
-                if fm.max() > NEG_INF + 1:
-                    c = fm[:, :, None] + lp['log_p_mi']  # (AA,AA,AA) [a,b,c]
-                    contribs.append(_lse(c, axis=1))  # (AA,AA) [a,c]
-
-                # I(x,y) → I(x,z): p_ii[x,y,z], sum over y
-                fi = F_I[i, j - 1]
-                if fi.max() > NEG_INF + 1:
-                    c = fi[:, :, None] + lp['log_p_ii']  # (AA,AA,AA) [x,y,z]
-                    contribs.append(_lse(c, axis=1))  # (AA,AA) [x,z]
-
-                # D(x,y) → I(x,z): p_di[x,y,z], sum over y
-                fd = F_D[i, j - 1]
-                if fd.max() > NEG_INF + 1:
-                    c = fd[:, :, None] + lp['log_p_di']  # (AA,AA,AA) [x,y,z]
-                    contribs.append(_lse(c, axis=1))  # (AA,AA) [x,z]
-
-                if i == 0 and j == 1:
-                    contribs.append(lp['log_p_si'])  # (AA,AA)
-
-                if contribs:
-                    F_I[i, j] = _lse(np.stack(contribs), axis=0) + cl_i[None, :]
-
-            # === Delete at (i,j): D(x,y) = (ancestor_emitted, desc_pass) ===
-            if i > 0:
-                cl_d = log_cl_x[i - 1]  # (AA,) emission on x axis
-                contribs = []
-
-                # M(a,b) → D(c,b): p_md[a,b,c], sum over a → (b,c) → transpose → (c,b)
-                fm = F_M[i - 1, j]
-                if fm.max() > NEG_INF + 1:
-                    c = fm[:, :, None] + lp['log_p_md']  # (AA,AA,AA) [a,b,c]
-                    contribs.append(_lse(c, axis=0).T)  # sum over a → (b,c).T → (c,b)
-
-                # I(x,y) → D(z,y): p_id[x,y,z], sum over x → (y,z) → transpose → (z,y)
-                fi = F_I[i - 1, j]
-                if fi.max() > NEG_INF + 1:
-                    c = fi[:, :, None] + lp['log_p_id']  # (AA,AA,AA) [x,y,z]
-                    contribs.append(_lse(c, axis=0).T)  # (z,y)
-
-                # D(x,y) → D(z,y): p_dd[x,y,z], sum over x → (y,z) → transpose → (z,y)
-                fd = F_D[i - 1, j]
-                if fd.max() > NEG_INF + 1:
-                    c = fd[:, :, None] + lp['log_p_dd']  # (AA,AA,AA) [x,y,z]
-                    contribs.append(_lse(c, axis=0).T)  # (z,y)
-
-                if i == 1 and j == 0:
-                    contribs.append(lp['log_p_sd'])  # (AA,AA)
-
-                if contribs:
-                    F_D[i, j] = _lse(np.stack(contribs), axis=0) + cl_d[:, None]
-
-    # Terminal
-    end_contribs = []
-    if F_M[Lx, Ly].max() > NEG_INF + 1:
-        end_contribs.append(_lse((F_M[Lx, Ly] + lp['log_p_me']).ravel()))
-    if F_I[Lx, Ly].max() > NEG_INF + 1:
-        end_contribs.append(_lse((F_I[Lx, Ly] + lp['log_p_ie']).ravel()))
-    if F_D[Lx, Ly].max() > NEG_INF + 1:
-        end_contribs.append(_lse((F_D[Lx, Ly] + lp['log_p_de']).ravel()))
-    if Lx == 0 and Ly == 0:
-        end_contribs.append(lp['log_p_se'])
-
-    if end_contribs:
-        log_prob = float(_lse(np.array(end_contribs)))
-    else:
-        log_prob = NEG_INF
-
-    return log_prob, F_M, F_I, F_D
+def _stack_log_tensors(wfst):
+    return stack_wfst(lambda name: wfst['log_p_' + name])
 
 
 def sample_traceback_profile_wfst(F_M, F_I, F_D, wfst, Lx, Ly, rng_key):
@@ -829,179 +451,11 @@ def sample_traceback_profile_wfst(F_M, F_I, F_D, wfst, Lx, Ly, rng_key):
     Returns:
         path: list of (i, j, state_type) tuples
     """
-    from scipy.special import logsumexp as _lse
-
-    AA = F_M.shape[2]
-    lp = {k: wfst[k] for k in wfst if k.startswith('log_p_')}
-
-    # Sample terminal state+context at (Lx, Ly)
-    all_terminal = []  # list of (log_score, state, ctx_flat)
-    if F_M[Lx, Ly].max() > NEG_INF + 1:
-        sc_m = (F_M[Lx, Ly] + lp['log_p_me']).ravel()
-        for idx in range(len(sc_m)):
-            if sc_m[idx] > NEG_INF + 1:
-                all_terminal.append((sc_m[idx], M, idx))
-    if F_I[Lx, Ly].max() > NEG_INF + 1:
-        sc_i = (F_I[Lx, Ly] + lp['log_p_ie']).ravel()
-        for idx in range(len(sc_i)):
-            if sc_i[idx] > NEG_INF + 1:
-                all_terminal.append((sc_i[idx], I, idx))
-    if F_D[Lx, Ly].max() > NEG_INF + 1:
-        sc_d = (F_D[Lx, Ly] + lp['log_p_de']).ravel()
-        for idx in range(len(sc_d)):
-            if sc_d[idx] > NEG_INF + 1:
-                all_terminal.append((sc_d[idx], D, idx))
-
-    if not all_terminal:
-        return [(0, 0, int(S))]
-
-    term_scores = np.array([t[0] for t in all_terminal])
-    term_scores -= term_scores.max()
-    term_probs = np.exp(term_scores)
-    term_probs /= term_probs.sum() + 1e-30
-
-    rng_key, subkey = jr.split(rng_key)
-    choice = int(jr.choice(subkey, len(all_terminal), p=jnp.array(term_probs)))
-    _, cur_state, cur_ctx_flat = all_terminal[choice]
-
-    cur_ctx = divmod(cur_ctx_flat, AA)  # all states use (x,y) flat encoding
-
-    path = []
-    ci, cj = Lx, Ly
-
-    while ci > 0 or cj > 0:
-        path.append((ci, cj, int(cur_state)))
-
-        # Compute predecessor scores
-        if cur_state == M and ci > 0 and cj > 0:
-            a2, b2 = cur_ctx
-            pi_, pj_ = ci - 1, cj - 1
-            preds = []
-            # From M
-            fm = F_M[pi_, pj_]
-            if fm.max() > NEG_INF + 1:
-                sc = fm + lp['log_p_mm'][:, :, a2, b2]
-                for idx in range(AA * AA):
-                    a, b = divmod(idx, AA)
-                    if sc[a, b] > NEG_INF + 1:
-                        preds.append((sc[a, b], 0, a * AA + b))
-            # From I(x,y) → M(a2,b2) via p_im[x,y,a2,b2]
-            fi = F_I[pi_, pj_]
-            if fi.max() > NEG_INF + 1:
-                sc = fi + lp['log_p_im'][:, :, a2, b2]
-                for idx in range(AA * AA):
-                    x, y = divmod(idx, AA)
-                    if sc[x, y] > NEG_INF + 1:
-                        preds.append((sc[x, y], 1, x * AA + y))
-            # From D(x,y) → M(a2,b2) via p_dm[x,y,a2,b2]
-            fd = F_D[pi_, pj_]
-            if fd.max() > NEG_INF + 1:
-                sc = fd + lp['log_p_dm'][:, :, a2, b2]
-                for idx in range(AA * AA):
-                    x, y = divmod(idx, AA)
-                    if sc[x, y] > NEG_INF + 1:
-                        preds.append((sc[x, y], 2, x * AA + y))
-            # From S
-            if ci == 1 and cj == 1:
-                preds.append((lp['log_p_sm'][a2, b2], 3, 0))
-
-        elif cur_state == I and cj > 0:
-            # I context: (x2=ancestor_pass, y2=desc_emitted)
-            x2, y2 = cur_ctx
-            pi_, pj_ = ci, cj - 1
-            preds = []
-            # From M(a,b) → I(a,c): p_mi[a,b,c]. Here dest I(x2,y2) so a=x2, c=y2.
-            # Source M: p_mi[x2, :, y2] selects b
-            fm = F_M[pi_, pj_]
-            if fm.max() > NEG_INF + 1:
-                sc = fm[x2, :] + lp['log_p_mi'][x2, :, y2]  # (AA,) over b
-                for b in range(AA):
-                    if sc[b] > NEG_INF + 1:
-                        preds.append((sc[b], 0, x2 * AA + b))
-            # From I(x,y) → I(x,z): p_ii[x,y,z]. Dest I(x2,y2) so x=x2, z=y2.
-            fi = F_I[pi_, pj_]
-            if fi.max() > NEG_INF + 1:
-                sc = fi[x2, :] + lp['log_p_ii'][x2, :, y2]  # (AA,) over y
-                for y in range(AA):
-                    if sc[y] > NEG_INF + 1:
-                        preds.append((sc[y], 1, x2 * AA + y))
-            # From D(x,y) → I(x,z): p_di[x,y,z]. Dest I(x2,y2) so x=x2, z=y2.
-            fd = F_D[pi_, pj_]
-            if fd.max() > NEG_INF + 1:
-                sc = fd[x2, :] + lp['log_p_di'][x2, :, y2]  # (AA,) over y
-                for y in range(AA):
-                    if sc[y] > NEG_INF + 1:
-                        preds.append((sc[y], 2, x2 * AA + y))
-            if ci == 0 and cj == 1:
-                preds.append((lp['log_p_si'][x2, y2], 3, 0))
-
-        elif cur_state == D and ci > 0:
-            # D context: (x2=ancestor_emitted, y2=desc_pass)
-            x2, y2 = cur_ctx
-            pi_, pj_ = ci - 1, cj
-            preds = []
-            # From M(a,b) → D(c,b): p_md[a,b,c]. Dest D(x2,y2) so c=x2, b=y2.
-            fm = F_M[pi_, pj_]
-            if fm.max() > NEG_INF + 1:
-                sc = fm[:, y2] + lp['log_p_md'][:, y2, x2]  # (AA,) over a
-                for a in range(AA):
-                    if sc[a] > NEG_INF + 1:
-                        preds.append((sc[a], 0, a * AA + y2))
-            # From I(x,y) → D(z,y): p_id[x,y,z]. Dest D(x2,y2) so z=x2, y=y2.
-            fi = F_I[pi_, pj_]
-            if fi.max() > NEG_INF + 1:
-                sc = fi[:, y2] + lp['log_p_id'][:, y2, x2]  # (AA,) over x
-                for x in range(AA):
-                    if sc[x] > NEG_INF + 1:
-                        preds.append((sc[x], 1, x * AA + y2))
-            # From D(x,y) → D(z,y): p_dd[x,y,z]. Dest D(x2,y2) so z=x2, y=y2.
-            fd = F_D[pi_, pj_]
-            if fd.max() > NEG_INF + 1:
-                sc = fd[:, y2] + lp['log_p_dd'][:, y2, x2]  # (AA,) over x
-                for x in range(AA):
-                    if sc[x] > NEG_INF + 1:
-                        preds.append((sc[x], 2, x * AA + y2))
-            if ci == 1 and cj == 0:
-                preds.append((lp['log_p_sd'][x2, y2], 3, 0))
-        else:
-            break
-
-        if not preds:
-            break
-
-        pred_scores = np.array([p[0] for p in preds])
-        pred_scores -= pred_scores.max()
-        pred_probs = np.exp(pred_scores)
-        pred_probs /= pred_probs.sum() + 1e-30
-
-        rng_key, subkey = jr.split(rng_key)
-        choice = int(jr.choice(subkey, len(preds), p=jnp.array(pred_probs)))
-        _, prev_type, prev_ctx_flat = preds[choice]
-
-        if cur_state == M:
-            ci, cj = ci - 1, cj - 1
-        elif cur_state == I:
-            cj = cj - 1
-        elif cur_state == D:
-            ci = ci - 1
-
-        if prev_type == 3:  # from S
-            break
-        elif prev_type == 0:  # from M
-            cur_state = M
-            cur_ctx = divmod(prev_ctx_flat, AA)
-        elif prev_type == 1:  # from I
-            cur_state = I
-            cur_ctx = divmod(prev_ctx_flat, AA)
-        elif prev_type == 2:  # from D
-            cur_state = D
-            cur_ctx = divmod(prev_ctx_flat, AA)
-
-    path.append((0, 0, int(S)))
-    path.reverse()
-    return path
+    F = np.stack([F_M, F_I, F_D], axis=2)[:Lx + 1, :Ly + 1]
+    return trace_path(_stack_log_tensors(wfst), F, rng_key)
 
 
+@in_float64
 def viterbi_profile(log_trans, state_types, profile_x, profile_y,
                     sub_left, sub_right, pi, emit_override=None,
                     is_root=True):
@@ -1028,68 +482,16 @@ def viterbi_profile(log_trans, state_types, profile_x, profile_y,
     Lx = profile_x.shape[0]
     Ly = profile_y.shape[0]
     A = pi.shape[0]
-    n_states = log_trans.shape[0]
 
     # Precompute contributions (always needed for parent profile)
-    left_contrib = profile_x @ sub_left.T   # (Lx, A)
-    right_contrib = profile_y @ sub_right.T  # (Ly, A)
+    left_contrib = np.asarray(profile_x) @ np.asarray(sub_left).T   # (Lx, A)
+    right_contrib = np.asarray(profile_y) @ np.asarray(sub_right).T  # (Ly, A)
 
-    # Compute emissions
-    if emit_override is not None:
-        emit = emit_override
-    else:
-        emit = profile_emissions(state_types, profile_x, profile_y,
-                                 sub_left, sub_right, pi, is_root=is_root)
-
-    # Viterbi DP (not JIT-compiled — Python loop for traceback)
-    V = np.full((Lx + 1, Ly + 1, n_states), NEG_INF)
-    V[0, 0, S] = 0.0
-    TB = np.zeros((Lx + 1, Ly + 1, n_states, 3), dtype=np.int32)
-
-    emit_np = np.asarray(emit)
-    log_trans_np = np.asarray(log_trans)
-    state_types_np = np.asarray(state_types)
-
-    for d in range(1, Lx + Ly + 1):
-        i_min = max(0, d - Ly)
-        i_max = min(d, Lx)
-        for i in range(i_min, i_max + 1):
-            j = d - i
-            if i == 0 and j == 0:
-                continue
-            for k in range(n_states):
-                st = state_types_np[k]
-                if st == M and i > 0 and j > 0:
-                    scores = V[i - 1, j - 1, :] + log_trans_np[:, k]
-                    best = np.argmax(scores)
-                    V[i, j, k] = scores[best] + emit_np[i, j, k]
-                    TB[i, j, k] = [i - 1, j - 1, best]
-                elif st == I and j > 0:
-                    scores = V[i, j - 1, :] + log_trans_np[:, k]
-                    best = np.argmax(scores)
-                    V[i, j, k] = scores[best] + emit_np[i, j, k]
-                    TB[i, j, k] = [i, j - 1, best]
-                elif st == D and i > 0:
-                    scores = V[i - 1, j, :] + log_trans_np[:, k]
-                    best = np.argmax(scores)
-                    V[i, j, k] = scores[best] + emit_np[i, j, k]
-                    TB[i, j, k] = [i - 1, j, best]
-
-    # Terminal
-    e_idx = int(np.argmax(state_types_np == E))
-    final_scores = V[Lx, Ly, :] + log_trans_np[:, e_idx]
-    best_final = int(np.argmax(final_scores))
-    log_prob = float(final_scores[best_final])
-
-    # Traceback
-    path = []
-    ci, cj, ck = Lx, Ly, best_final
-    while ci > 0 or cj > 0:
-        path.append((ci, cj, int(state_types_np[ck])))
-        pi_, pj_, pk_ = TB[ci, cj, ck]
-        ci, cj, ck = int(pi_), int(pj_), int(pk_)
-    path.append((0, 0, int(S)))
-    path.reverse()
+    log_prob, path = viterbi_2d(float64(log_trans), state_types, **_profile_grid(
+        state_types, profile_x, profile_y, sub_left, sub_right, pi, is_root,
+        emit_override))
+    log_prob = float(log_prob)
+    path = _with_state_types(path, state_types)
 
     # Build parent profile from alignment path
     parent_conds = []
@@ -1116,8 +518,6 @@ def forward_profile(log_trans, state_types, profile_x, profile_y,
                     is_root=True):
     """Forward algorithm for profile-based pair HMM.
 
-    Uses geometric padding and JIT-compiled core.
-
     Args:
         Same as viterbi_profile.
         emit_override: optional (Lx+1, Ly+1, ns) precomputed log emission table.
@@ -1129,42 +529,9 @@ def forward_profile(log_trans, state_types, profile_x, profile_y,
         log_prob: total log probability P(x, y | tree)
         F: (Lx+1, Ly+1, n_states) forward table
     """
-    Lx = profile_x.shape[0]
-    Ly = profile_y.shape[0]
-    Lx_pad = _pad_to_bin(Lx)
-    Ly_pad = _pad_to_bin(Ly)
-
-    if emit_override is not None:
-        # Pad the provided emissions
-        ns = state_types.shape[0]
-        emit = jnp.full((Lx_pad + 1, Ly_pad + 1, ns), 0.0)
-        emit = emit.at[:Lx + 1, :Ly + 1, :].set(emit_override)
-    else:
-        # Pad profiles
-        A = profile_x.shape[1]
-        if Lx_pad > Lx:
-            profile_x_pad = jnp.concatenate([profile_x,
-                                              jnp.zeros((Lx_pad - Lx, A))], axis=0)
-        else:
-            profile_x_pad = profile_x
-        if Ly_pad > Ly:
-            profile_y_pad = jnp.concatenate([profile_y,
-                                              jnp.zeros((Ly_pad - Ly, A))], axis=0)
-        else:
-            profile_y_pad = profile_y
-
-        emit = profile_emissions(state_types, profile_x_pad, profile_y_pad,
-                                 sub_left, sub_right, pi, is_root=is_root)
-
-    mask = _emit_mask(Lx, Ly, Lx_pad, Ly_pad, state_types.shape[0])
-    emit = jnp.where(mask, emit, NEG_INF)
-
-    _, F_pad = _forward_2d_core(log_trans, state_types, emit, Lx_pad, Ly_pad)
-
-    e_idx = _find_e_idx(state_types)
-    log_prob = jax.nn.logsumexp(F_pad[Lx, Ly, :] + log_trans[:, e_idx])
-    F = F_pad[:Lx + 1, :Ly + 1, :]
-    return log_prob, F
+    return forward_2d(log_trans, state_types, **_profile_grid(
+        state_types, profile_x, profile_y, sub_left, sub_right, pi, is_root,
+        emit_override))
 
 
 def sample_traceback_profile(F, log_trans, state_types, Lx, Ly, rng_key):
@@ -1182,50 +549,20 @@ def sample_traceback_profile(F, log_trans, state_types, Lx, Ly, rng_key):
     Returns:
         path: list of (i, j, state_type) tuples
     """
-    n_states = log_trans.shape[0]
-    F_np = np.asarray(F)
-    log_trans_np = np.asarray(log_trans)
-    state_types_np = np.asarray(state_types)
+    return sample_tracebacks_profile(F, log_trans, state_types, Lx, Ly,
+                                     rng_key[None])[0]
 
-    e_idx = int(np.argmax(state_types_np == E))
 
-    # Sample terminal state at (Lx, Ly)
-    terminal_scores = F_np[Lx, Ly, :] + log_trans_np[:, e_idx]
-    terminal_scores -= np.max(terminal_scores)
-    terminal_probs = np.exp(terminal_scores)
-    terminal_probs /= terminal_probs.sum() + 1e-30
-    rng_key, subkey = jr.split(rng_key)
-    ck = int(jr.choice(subkey, n_states, p=jnp.array(terminal_probs)))
+def sample_tracebacks_profile(F, log_trans, state_types, Lx, Ly, rng_keys):
+    """One ``sample_traceback_profile`` per key, sampled together."""
+    return [_with_state_types(path, state_types) for path in
+            sample_paths(log_trans, state_types, F, Lx, Ly, rng_keys)]
 
-    path = []
-    ci, cj = Lx, Ly
 
-    while ci > 0 or cj > 0:
-        path.append((ci, cj, int(state_types_np[ck])))
-        st = state_types_np[ck]
-
-        if st == M and ci > 0 and cj > 0:
-            pi_, pj_ = ci - 1, cj - 1
-        elif st == I and cj > 0:
-            pi_, pj_ = ci, cj - 1
-        elif st == D and ci > 0:
-            pi_, pj_ = ci - 1, cj
-        else:
-            break
-
-        # Sample predecessor state
-        pred_scores = F_np[pi_, pj_, :] + log_trans_np[:, ck]
-        pred_scores -= np.max(pred_scores)
-        pred_probs = np.exp(pred_scores)
-        pred_probs /= pred_probs.sum() + 1e-30
-        rng_key, subkey = jr.split(rng_key)
-        pk = int(jr.choice(subkey, n_states, p=jnp.array(pred_probs)))
-
-        ci, cj, ck = pi_, pj_, pk
-
-    path.append((0, 0, int(S)))
-    path.reverse()
-    return path
+def _split_n(rng_key, n):
+    """n successive splits of a key: returns (rng_key, n subkeys)."""
+    return jax.lax.scan(lambda key, _: tuple(jr.split(key)), rng_key, None,
+                        length=n)
 
 
 def build_recognizer_from_paths(paths, left_contrib, right_contrib):
@@ -1382,13 +719,9 @@ def viterbi_and_sample_profile(log_trans, state_types, profile_x, profile_y,
     )
 
     # Sample paths
-    all_paths = [viterbi_path]
-    for k in range(n_samples):
-        rng_key, subkey = jr.split(rng_key)
-        sampled_path = sample_traceback_profile(
-            F, log_trans, state_types, Lx, Ly, subkey
-        )
-        all_paths.append(sampled_path)
+    rng_key, subkeys = _split_n(rng_key, n_samples)
+    all_paths = [viterbi_path] + sample_tracebacks_profile(
+        F, log_trans, state_types, Lx, Ly, subkeys)
 
     # Build recognizer from union of all paths
     parent_profile, merged_path, profile_positions = build_recognizer_from_paths(
@@ -1448,7 +781,7 @@ def reconstruct_progressive_felsenstein(tree_root, leaf_seqs, ins_rate,
     for node in tree_root.preorder():
         if node.is_leaf and node.name in leaf_seqs:
             seq = np.asarray(leaf_seqs[node.name])
-            node_profiles[id(node)] = np.eye(A)[seq]  # one-hot
+            node_profiles[id(node)] = leaf_table(A)[seq]
             node_leaf_maps[id(node)] = [
                 {node.name: i} for i in range(len(seq))
             ]
@@ -1521,13 +854,10 @@ def reconstruct_progressive_felsenstein(tree_root, leaf_seqs, ins_rate,
             log_prob, viterbi_path, _ = viterbi_profile(
                 log_trans, state_types, profile_x, profile_y,
                 sub_left, sub_right, pi, is_root=is_root)
-            all_paths = [viterbi_path]
-            for k in range(n_samples):
-                rng_key, subkey2 = jr.split(rng_key)
-                sampled = sample_traceback_profile(
-                    F, log_trans, state_types,
-                    profile_x.shape[0], profile_y.shape[0], subkey2)
-                all_paths.append(sampled)
+            rng_key, subkeys = _split_n(rng_key, n_samples)
+            all_paths = [viterbi_path] + sample_tracebacks_profile(
+                F, log_trans, state_types,
+                profile_x.shape[0], profile_y.shape[0], subkeys)
 
             rec_profile, _, rec_positions = build_recognizer_from_paths(
                 all_paths, left_contrib, right_contrib)

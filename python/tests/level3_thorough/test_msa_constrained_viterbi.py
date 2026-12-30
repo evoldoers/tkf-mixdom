@@ -11,7 +11,7 @@ from tkfmixdom.jax.tree.msa_constrained_viterbi import (
     felsenstein_emission_scores,
     reconstruct_msa_ancestors,
     _maxplus_matmul,
-    _pad_to_bin,
+    pad_to_bin,
     NEG_INF,
 )
 from tkfmixdom.jax.core.ctmc import rate_matrix_jc69, transition_matrix
@@ -201,7 +201,7 @@ class TestPadding:
         path1, lp1 = msa_constrained_viterbi(log_emit, log_trans, log_start, L, A)
 
         # With padding
-        L_padded = _pad_to_bin(L)
+        L_padded = pad_to_bin(L)
         emit_padded = jnp.concatenate([
             log_emit,
             jnp.full((L_padded - L, A), NEG_INF)
@@ -221,7 +221,7 @@ class TestPadding:
         for L in [1, 2, 3, 5, 11, 17, 33]:
             log_emit = jnp.array(rng.randn(L, A))
 
-            L_padded = _pad_to_bin(L)
+            L_padded = pad_to_bin(L)
             emit_padded = jnp.concatenate([
                 log_emit,
                 jnp.full((L_padded - L, A), NEG_INF)

@@ -50,7 +50,7 @@ N_EST = 5
 TL_S, TL_M, TL_I, TL_D, TL_E = range(5)
 
 # Mapping: emitting state type -> top-level type
-EST_TO_TL = jnp.array([TL_M, TL_M, TL_M, TL_I, TL_D])
+EST_TO_TL = np.array([TL_M, TL_M, TL_M, TL_I, TL_D])
 
 
 # ============================================================

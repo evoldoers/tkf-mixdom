@@ -344,7 +344,8 @@ def m_step_substitution(match_pairs, Q, pi, t, alphabet_size=4, min_weight=None,
 
     Implements tkf.tex sec:bw-tkf91 Q̂ alternatives (Holmes-Rubin CTMC M-step).
     Uses Holmes-Rubin expected sufficient statistics (eq:em-dwell, eq:em-counts).
-    match_pairs: list of (a, b, weight) triples.
+    match_pairs: list of (a, b, weight) triples. A pair with a wildcard, an
+    index past the alphabet, is evidence of no substitution and is left out.
 
     With Gamma(gamma_shape, gamma_rate) prior on each off-diagonal rate q_{ij}:
         MAP: q̂_{ij} = (u_{ij} + gamma_shape - 1) / (w_i + gamma_rate)
@@ -361,6 +362,8 @@ def m_step_substitution(match_pairs, Q, pi, t, alphabet_size=4, min_weight=None,
     if min_weight is None:
         min_weight = float(alphabet_size)
 
+    match_pairs = [(a, b, w) for a, b, w in match_pairs
+                   if 0 <= a < alphabet_size and 0 <= b < alphabet_size]
     total_weight = sum(w for _, _, w in match_pairs)
     if total_weight < min_weight:
         return Q if reversible else (Q, pi)
@@ -413,6 +416,10 @@ def class_responsibilities(class_weights, pis, sub_matrices, a, b):
         (C,) posterior responsibilities γ_c(a, b), summing to 1.
     """
     # Likelihood per class: u_c * pi_c[a] * P_c[a,b]
+    # Every class gives a wildcard, one past the alphabet, probability 1.
+    pis = jnp.pad(pis, ((0, 0), (0, 1)), constant_values=1.0)
+    sub_matrices = jnp.pad(sub_matrices, ((0, 0), (0, 1), (0, 1)),
+                           constant_values=1.0)
     lik = class_weights * pis[:, a] * sub_matrices[:, a, b]
     total = jnp.sum(lik)
     return jnp.where(total > 1e-30, lik / total, class_weights)
@@ -423,7 +430,7 @@ def class_responsibilities_singlet(class_weights, pis, x):
 
     γ^I_c(x) = u_c · π_c[x] / Σ_{c'} u_{c'} · π_{c'}[x]
     """
-    lik = class_weights * pis[:, x]
+    lik = class_weights * jnp.pad(pis, ((0, 0), (0, 1)), constant_values=1.0)[:, x]
     total = jnp.sum(lik)
     return jnp.where(total > 1e-30, lik / total, class_weights)
 

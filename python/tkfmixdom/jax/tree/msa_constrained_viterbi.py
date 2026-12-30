@@ -23,8 +23,9 @@ import jax.numpy as jnp
 import numpy as np
 from functools import partial
 
-from ..dp.hmm import _pad_to_bin, NEG_INF
+from ..util.padding import NEG_INF, pad_to_bin
 from ..core.ctmc import transition_matrix
+from .felsenstein import leaf_table
 
 
 # --- Tropical semiring operations ---
@@ -90,17 +91,7 @@ def felsenstein_emission_scores(tree_root, leaf_chars_columns, Q, pi):
         """
         if node.is_leaf:
             chars = np.asarray(leaf_chars_columns[node.name])  # (L,)
-            # For gaps (-1), return ones (missing data)
-            # For non-gaps, return one-hot
-            is_gap = (chars < 0)
-            # Build (L, A) conditional likelihood
-            cond = np.zeros((L, A))
-            for col in range(L):
-                if is_gap[col]:
-                    cond[col] = 1.0
-                else:
-                    cond[col, chars[col]] = 1.0
-            return cond, np.zeros(L)
+            return leaf_table(A)[chars], np.zeros(L)
 
         # Start with ones
         partial_lik = np.ones((L, A))
@@ -314,7 +305,7 @@ def reconstruct_msa_ancestors(tree_root, leaf_seqs_aligned, Q, pi):
     log_trans = jnp.zeros((A, A)) + jnp.log(pi)[None, :]  # P(a'|a) = pi[a']
 
     # Pad to geometric bin
-    L_padded = _pad_to_bin(n_data)
+    L_padded = pad_to_bin(n_data)
     if L_padded > n_data:
         pad_size = L_padded - n_data
         emissions_padded = jnp.concatenate([

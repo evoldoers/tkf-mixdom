@@ -29,7 +29,7 @@ from collections import defaultdict
 
 import numpy as np
 
-from .padding import pad_to_bin
+from .padding import pad_to_training_bin
 from .pair_format import decode_pair
 
 
@@ -288,7 +288,7 @@ class PairDataLoader:
             if self.max_alignment_len and aln_len > self.max_alignment_len:
                 continue
 
-            bin_size = pad_to_bin(aln_len)
+            bin_size = pad_to_training_bin(aln_len)
             bins[bin_size].append({
                 'states': states,
                 'anc_chars': anc_chars,

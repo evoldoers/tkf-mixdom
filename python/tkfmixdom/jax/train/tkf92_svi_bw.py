@@ -392,13 +392,13 @@ def estep_pair_tkf92(x_int, y_int, t, lam, mu, ext, Q, pi):
     The padding-correctness path is the same as the batched version so
     bugs in either auto-affect both.
     """
-    from ..dp.hmm import _pad_to_bin
+    from ..util.padding import pad_to_bin
     x_arr = np.asarray(x_int)
     y_arr = np.asarray(y_int)
     Lx_real = int(x_arr.shape[0])
     Ly_real = int(y_arr.shape[0])
-    Lx_pad = _pad_to_bin(Lx_real)
-    Ly_pad = _pad_to_bin(Ly_real)
+    Lx_pad = pad_to_bin(Lx_real)
+    Ly_pad = pad_to_bin(Ly_real)
     x_pad = np.zeros(Lx_pad, dtype=x_arr.dtype)
     x_pad[:Lx_real] = x_arr
     y_pad = np.zeros(Ly_pad, dtype=y_arr.dtype)
@@ -436,13 +436,13 @@ def _bin_bucket_pairs(pairs):
     """Group (x, y, t) pairs by (Lx_pad, Ly_pad) bin key.  Returns
     {(Lx_pad, Ly_pad): [(x_pad, y_pad, t, Lx_real, Ly_real), ...]}.
     """
-    from ..dp.hmm import _pad_to_bin
+    from ..util.padding import pad_to_bin
     buckets = {}
     for x, y, t in pairs:
         Lx_real = int(x.shape[0])
         Ly_real = int(y.shape[0])
-        Lx_pad = _pad_to_bin(Lx_real)
-        Ly_pad = _pad_to_bin(Ly_real)
+        Lx_pad = pad_to_bin(Lx_real)
+        Ly_pad = pad_to_bin(Ly_real)
         x_pad = np.zeros(Lx_pad, dtype=x.dtype)
         x_pad[:Lx_real] = x
         y_pad = np.zeros(Ly_pad, dtype=y.dtype)

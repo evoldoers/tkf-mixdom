@@ -46,6 +46,8 @@ from ..core.params import (
     tkf92_trans, S, M, I, D, E,
 )
 from ..core.ctmc import transition_matrix
+from ..dp.hmm import NEG_INF, forward_backward_1d, viterbi_1d
+from ..util.precision import in_float64
 
 
 def _column_types_from_path(path):
@@ -396,6 +398,7 @@ def infer_parent_gaps_triad(path, profile_x, profile_y,
     return parent_present, parent_profile, columns
 
 
+@in_float64
 def _viterbi_1d(log_emit, log_trans, log_start):
     """1D Viterbi for the 2-state parent present/absent HMM.
 
@@ -407,34 +410,24 @@ def _viterbi_1d(log_emit, log_trans, log_start):
     Returns:
         present: (L,) bool array — True where parent is present
     """
-    L = log_emit.shape[0]
-    NEG_INF_VAL = -1e30
-
-    # Viterbi tables
-    V = np.full((L, 2), NEG_INF_VAL)
-    TB = np.zeros((L, 2), dtype=np.int32)
-
-    # Initialize
-    V[0] = log_start + log_emit[0]
-
-    # Forward pass
-    for t in range(1, L):
-        for s in range(2):
-            # Best predecessor for state s at time t
-            scores = V[t - 1] + log_trans[:, s]
-            best = int(np.argmax(scores))
-            V[t, s] = scores[best] + log_emit[t, s]
-            TB[t, s] = best
-
-    # Traceback
-    states = np.zeros(L, dtype=np.int32)
-    states[L - 1] = int(np.argmax(V[L - 1]))
-    for t in range(L - 2, -1, -1):
-        states[t] = TB[t + 1, states[t + 1]]
-
-    return states.astype(bool)  # 1 = present, 0 = absent
+    _, states = viterbi_1d(*_with_ends(log_emit, log_trans, log_start),
+                           init_state=2, final_state=3)
+    return np.asarray(states) == 1  # 1 = present, 0 = absent
 
 
+def _with_ends(log_emit, log_trans, log_start):
+    """Give the 2-state HMM the Start (2) and End (3) states that dp.hmm wants.
+    Every path may end anywhere, so the step to End is free."""
+    trans = np.full((4, 4), NEG_INF)
+    trans[:2, :2] = log_trans
+    trans[2, :2] = log_start
+    trans[:2, 3] = 0.0
+    emit = np.full((len(log_emit), 4), NEG_INF)
+    emit[:, :2] = log_emit
+    return trans, emit
+
+
+@in_float64
 def _forward_backward_1d(log_emit, log_trans, log_start):
     """1D Forward-Backward for the 2-state parent present/absent HMM.
 
@@ -446,37 +439,9 @@ def _forward_backward_1d(log_emit, log_trans, log_start):
     Returns:
         present: (L,) bool array — True where posterior P(present) > 0.5
     """
-    from scipy.special import logsumexp
-
-    L = log_emit.shape[0]
-    NEG_INF_VAL = -1e30
-
-    # Forward
-    F = np.full((L, 2), NEG_INF_VAL)
-    F[0] = log_start + log_emit[0]
-
-    for t in range(1, L):
-        for s in range(2):
-            F[t, s] = logsumexp(F[t - 1] + log_trans[:, s]) + log_emit[t, s]
-
-    # Backward
-    B = np.full((L, 2), NEG_INF_VAL)
-    B[L - 1] = 0.0  # log(1)
-
-    for t in range(L - 2, -1, -1):
-        for s in range(2):
-            B[t, s] = logsumexp(log_trans[s, :] + log_emit[t + 1] + B[t + 1])
-
-    # Posterior
-    log_posterior = F + B
-    # Normalize each column
-    log_Z = logsumexp(log_posterior, axis=1, keepdims=True)
-    log_posterior -= log_Z
-
-    # P(present) > 0.5 iff log_posterior[:,1] > log(0.5)
-    present = log_posterior[:, 1] > np.log(0.5)
-
-    return present.astype(bool)
+    _, posteriors, _ = forward_backward_1d(
+        *_with_ends(log_emit, log_trans, log_start), init_state=2, final_state=3)
+    return np.asarray(posteriors)[:, 1] > 0.5
 
 
 def _msa_constrained_path(left_presence, right_presence):
@@ -544,6 +509,7 @@ def reconstruct_with_triad(tree_root, leaf_seqs, ins_rate, del_rate,
     from ..core.params import tkf91_trans, tkf92_trans
     from ..dp.hmm import safe_log
     from ..util.io import TreeNode
+    from .felsenstein import leaf_table
     from .progrec_felsenstein import (
         seq_to_profile, profile_emissions, viterbi_profile,
     )
@@ -556,7 +522,7 @@ def reconstruct_with_triad(tree_root, leaf_seqs, ins_rate, del_rate,
     for node in tree_root.preorder():
         if node.is_leaf and node.name in leaf_seqs:
             seq = np.asarray(leaf_seqs[node.name])
-            node_profiles[id(node)] = np.eye(A)[seq]
+            node_profiles[id(node)] = leaf_table(A)[seq]
 
     # Bottom-up reconstruction
     for node in tree_root.postorder():

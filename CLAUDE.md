@@ -137,14 +137,14 @@ Outside `jax/`, three directories carry the `tkf` CLI and what it dispatches to:
 - `core/` — types, BDI params, CTMC, protein/RNA alphabets
 - `grammar/` — SCFG rules, SCFG DP, null removal/restoration (`compile.py`)
 - `models/` — model definitions: `left_regular.py` (TKF91/92 HMMs), `mixdom.py`, `context_free.py` (TKFST), `compiled.py` (CompiledModel implementations)
-- `dp/` — DP algorithms: `hmm.py` (2D forward-backward), `hmm_beam.py`, `scfg_beam.py`, `scfg_factored.py`
+- `dp/` — DP algorithms: `pair_kernels.py` (the pair-HMM recursion), `hmm.py` (public 1D and 2D DPs), `hmm_beam.py`, `wfst.py` (order-1 WFST), `singlet_forward.py`, `scfg_beam.py`, `scfg_factored.py`
 - `train/` — training: `em.py` (generic EM via TrainableModel), `vjp.py` (custom VJPs), `constrained.py` (MSA-guided 1D E-step), `likelihood.py`, `fit.py`, `optimizer.py`
   - The svi-Baum–Welch entrypoint is `tkf train pair`, which is `python/tkfmixdom/scripts/train_pfam.py --svi-bw`; its 1D E-step builds per-pair emissions with a **batched, JIT'd per-length-bucket kernel** (`_get_batched_emit_*_jit`), ~10× faster than the old per-pair dispatch. Per-domain substitution matrices are trained with `--n-classes N --classdist-init identity --freeze-classdist`.
 
 ### Conformance vectors and the Rust port (stage 3, started December 2026)
 
 - `tkfmixdom/conformance/` — generates JSON vectors from the JAX reference (`python -m tkfmixdom.conformance.generate`): 275 cases in five suites, with per-suite and per-field tolerances. **The vectors are generated, never hand-edited**; `tests/level4_rigorous/test_conformance_vectors.py` regenerates and diffs them, so a numerics change surfaces as a changed vector file.
-- `rust/` — the Rust workspace. `tkf-core` (BDI primitives, TKF91/TKF92 transition matrices) and `tkf-align` (emissions, banded anti-diagonal forward-backward, posteriors, expected transition counts) are done and conformant, both compile for the wasm32 target, and both read the vectors directly at `cargo test` time with no Python involved. `tkf-align` now has conformant Viterbi decoding (43 cases, score and exact path, including a `tied-match-states` case built to pin the lowest-index tie rule, since the TKF cases produce no ties) conformant MEA (16 cases: the pairwise DP, UPGMA, and the progressive merge end to end, with refinement) and the conformant consistency transform (9 cases). All four decoders of `fsa_anneal.py`'s progressive path are therefore ported; a checkpointed memory policy is not. **Compiling for wasm32 is not the same as producing a loadable module**: `tkf-core` and `tkf-align` declare no `[lib] crate-type`, so for them the wasm32 build emits `.rlib` files and no `.wasm` at all, and the `cargo build --target wasm32` step in CI checks only that the code holds no assumption that target breaks. **`tkf-wasm` is what emits the module** (added 2026-12-29): it declares `cdylib`, and `wasm-pack build` writes a 153 KB `.wasm` with a JavaScript loader and generated TypeScript. `tkf-train`, `tkf-gpu`, `tkf-cli` are not started. `rust/README.md` has the detail.
+- `rust/` — the Rust workspace. `tkf-core` (BDI primitives, TKF91/TKF92 transition matrices) and `tkf-align` (emissions, banded anti-diagonal forward-backward, posteriors, expected transition counts) are done and conformant, both compile for the wasm32 target, and both read the vectors directly at `cargo test` time with no Python involved. `tkf-align` now has conformant Viterbi decoding (43 cases, score and exact path, including a `tied-match-states` case built to pin the lowest-index tie rule, since the TKF cases produce no ties) conformant MEA (16 cases: the pairwise DP, UPGMA, and the progressive merge end to end, with refinement) and the conformant consistency transform (9 cases). All four decoders of `fsa_anneal.py`'s progressive path are therefore ported; a checkpointed memory policy is not. **Compiling for wasm32 is not the same as producing a loadable module**: `tkf-core` and `tkf-align` declare no `[lib] crate-type`, so for them the wasm32 build emits `.rlib` files and no `.wasm` at all, and the `cargo build --target wasm32` step in CI checks only that the code holds no assumption that target breaks. **`tkf-wasm` is what emits the module** (added 2026-12-29): it declares `cdylib`, and `wasm-pack build` writes a 153 KB `.wasm` with a JavaScript loader and generated TypeScript. `tkf-gpu`, `tkf-cli` are not started. `rust/README.md` has the detail.
   - **`tkf-train` holds the BDI sufficient statistics** (added 2026-12-29):
     `E[B]`, `E[D]`, `E[S]` from TKF91 counts and the same plus the
     fragment-extension counts `F`/`E` from raw TKF92 chi counts, conformant
@@ -383,15 +383,33 @@ Rate EM should:
 
 ### JIT cache reuse via geometric padding
 
-All JIT-compiled DP functions must pad input sequences to geometric bin sizes so that JAX reuses compiled functions instead of recompiling for every distinct sequence length. The padding convention:
-- Pad sequences with zeros to the next bin size
-- Mask padded positions to NEG_INF in emission tables
-- Run DP core at padded size, extract results at real positions
-- Implemented in `jax/dp/hmm.py` (`_pad_to_bin`, `_pad_seq`, `_emit_mask`)
+Every DP pads its input to geometric bin sizes, so that JAX compiles once per bin instead of once per sequence length. **`jax/util/padding.py` is the only place that defines bins, pads, masks and crops.** Do not add a second bin list or a local pad. The pattern:
+- `pad_pair(x, y)` (or `pad_rows` for a 1D table) **outside** the jit: the cache is keyed on the shape at the call, so a function that pads its own arguments still compiles per length
+- `mask_grid` sets padded positions to NEG_INF in the emission table
+- run the kernel at the padded size with the real lengths `Lx, Ly` traced, then `crop` the result
+- pad and crop concrete arrays with numpy and `jax.device_put`; `jnp.pad`, a jnp slice and `jnp.asarray` each compile per shape
+- `batch_pairs` and `batch_rows` group inputs by bin for a `jit(vmap)`; `stride=2` takes every other bin for kernels that are slow to compile
+- `train_pfam.py` batches at `TRAINING_BINS`, a separate and coarser list in the same file, because training runs are tuned to fit in memory at those sizes
+- a jitted lookup **clamps** a bad index instead of raising, so pad every emission table with a 0 for the wildcard (index A), or check the residues first
+- an `(A, A)` match table has no place for a residue matched to a wildcard descendant, yet that residue is a draw from pi: the E-steps return it as `dom_match_wild_counts` and `class_match_wild_counts` (`wild` in MixFrag-S), and every `V` must add it
+- module-level constants are numpy arrays: a jnp one leaks a tracer if the module is first imported inside a jit
 
-The bins are `_GEOM_BINS` in that file: every integer to 8, then a factor of
+**`jax/dp/pair_kernels.py` holds the one pair-HMM recursion**, with three
+independent choices: semiring (sum, max), window (full, band) and traversal
+(`diagonal`, the default; `associative`; `nested`). `dp/hmm.py` is the public
+API over it, and the beam, banded and profile DPs call the same kernels. The
+order-1 WFST has its own, in `dp/wfst.py`. `dp/singlet_forward.py` is NumPy on
+purpose: a base install has no JAX.
+
+`tests/level2_structural/test_dp_kernels.py` checks every combination against
+a triple loop, and that a second length in a bin compiles nothing.
+`test_wildcards_and_precision.py` covers what a suite that runs with x64 on and
+residues 0 to 19 cannot see; `util/precision.py` is for functions that promise
+float64 whatever the caller's setting.
+
+The bins are `GEOM_BINS`: every integer to 8, then a factor of
 `BIN_MULTIPLIER = 1.2` from `BIN_BASE = 4`, giving 44 entries that end at
-4899, above which `_pad_to_bin` falls back to the next power of two:
+4899, above which `pad_to_bin` falls back to the next power of two:
 
 ```
 0 1 2 3 4 5 6 7 8 10 12 14 17 21 25 30 36 43 51 62 74 89 106 128 153 184
@@ -400,13 +418,13 @@ The bins are `_GEOM_BINS` in that file: every integer to 8, then a factor of
 
 This section read `1,2,3,4,6,8,12,16,24,32,...` until 2026-12-28, which is
 neither the list nor its multiplier, and said the code was in `dp.py`, which
-is not a file. Both were corrected against `_GEOM_BINS` itself.
+is not a file. Both were corrected against the list itself.
 
 Two more facts a port needs, neither of them obvious. **`NEG_INF` is -1e30,
-not `-inf`** (`jax/dp/hmm.py:108`), chosen so padded cells block probability
+not `-inf`** (in `jax/util/padding.py`), chosen so padded cells block probability
 flow while staying differentiable and NaN-free; two of them sum to -2e30
-rather than saturating, and only `_logsemiring_affine_compose` clamps back
-to the floor. **`_pad_seq` appends residue index 0**, a real alphabet
+rather than saturating, and only `compose_affine` clamps back
+to the floor. **`pad_seq` appends residue index 0**, a real alphabet
 symbol rather than the wildcard, so padded cells carry nonzero emission
 probabilities and correctness rests entirely on the NEG_INF mask.
 
@@ -418,17 +436,15 @@ probabilities and correctness rests entirely on the NEG_INF mask.
   because logsumexp over a fully masked cell set does not have a finite
   derivative.
   The sentinel is what keeps the gradient finite, which is the whole reason
-  it was chosen. Sentinel drift reaches about 131x NEG_INF in the row-scan
-  cores, because the backward inner scan does not clamp where the forward
-  one does; it is harmless, since drift only moves downward, a sentinel plus
+  it was chosen. Sentinel drift reached about 131x NEG_INF in the row-scan
+  cores that `pair_kernels.py` replaced on 2026-12-29 (not remeasured since);
+  it is harmless, since drift only moves downward, a sentinel plus
   a finite number is the sentinel exactly, and overflow would need ~3.4e8
   additions in f32.
-- **The fill stays at residue 0.** Three `_pad_seq` call sites have no
-  `_emit_mask` beside them (`train/likelihood.py:129`, `:249`,
-  `tree/fsa_anneal.py:1207`), which is what a grep flags, but all three are
-  masked one call frame down inside `forward_backward_2d`, and the first two
-  build index vectors into an already-masked posterior rather than an
-  emission table. Padding invariance is bit-identical on every masked path.
+- **The fill stays at residue 0.** Two `pad_seq` call sites have no
+  mask beside them (`train/likelihood.py:129`, `:249`), which is what a grep
+  flags, but both build index vectors into a posterior that
+  `forward_backward_2d` has already masked, rather than an emission table. Padding invariance is bit-identical on every masked path.
   A wildcard fill would be worse: the wildcard index is the alphabet size,
   which is 4 for the JC69 tests and 21 for `core/protein_gap.py`, so no
   constant is right for both, and JAX hides an out-of-bounds gather by

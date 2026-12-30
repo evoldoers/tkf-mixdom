@@ -1,13 +1,19 @@
 """Tests for DP algorithms."""
 
+import ast
+import inspect
+
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 from tkfmixdom.jax.core.params import tkf91_trans, tkf92_trans, S, M, I, D, E
 from tkfmixdom.jax.core.ctmc import rate_matrix_jc69, transition_matrix
 from tkfmixdom.jax.dp.hmm import (forward_2d, backward_2d, forward_backward_2d, viterbi_2d, safe_log,
                                forward_2d_banded, forward_backward_2d_banded,
                                msa_to_band_center, _pad_to_bin)
+from tkfmixdom.jax.dp import hmm, hmm_beam, pair_kernels, wfst
+from tkfmixdom.jax.util.padding import NEG_INF
 
 
 @pytest.fixture
@@ -272,18 +278,167 @@ class TestZeroMassChart:
         # so the total counts the path's steps: a real statistic, not a zero.
         assert float(jnp.sum(expected_trans)) > 1.0
 
-    def test_the_gradient_stays_finite(self):
-        """The sentinel exists to keep gradients finite; the guard must too."""
-        Q, pi = rate_matrix_jc69(4)
-        state_types = jnp.array([S, M, I, D, E])
-        x = jnp.array([0, 1, 2, 3, 0, 1])
-        y = jnp.array([0, 2, 1, 3])
+    @pytest.mark.parametrize('ext,t', [(0.6, 0.4), (1.0, 0.4), (0.6, 0.0)])
+    def test_the_gradient_stays_finite(self, ext, t):
+        """The sentinel exists to keep gradients finite; the guard must too.
 
-        def ll(ins_rate):
-            sub_matrix = transition_matrix(Q, 0.4)
-            log_trans = safe_log(tkf92_trans(ins_rate, 0.031, 0.4, 0.6))
-            return forward_backward_2d(
-                log_trans, state_types, x, y, sub_matrix, pi)[0]
+        Posteriors and counts are in the objective because the guard is a
+        `jnp.where`, which can turn a finite gradient into a NaN.
+        """
+        def objective(ins_rate):
+            log_prob, posteriors, counts = self._run(ext, t, ins_rate)
+            return log_prob + jnp.sum(posteriors) + jnp.sum(counts)
 
-        g = jax.grad(ll)(0.03)
+        g = jax.grad(objective)(0.03)
         assert bool(jnp.isfinite(g)), f'gradient went to {g}'
+
+    @staticmethod
+    def _blocked_machine():
+        """TKF92 with every transition into End removed."""
+        Q, pi = rate_matrix_jc69(4)
+        log_trans = np.array(safe_log(tkf92_trans(0.03, 0.031, 0.4, 0.6)))
+        log_trans[:, E] = NEG_INF
+        return log_trans, np.array([S, M, I, D, E]), transition_matrix(Q, 0.4), pi
+
+    @pytest.mark.parametrize('length', [0, 1, 9])
+    @pytest.mark.parametrize('name', [
+        'forward_backward_1d', 'forward_backward_1d_associative',
+        'associative', 'sequential'])
+    def test_the_1d_forward_backward_reports_no_counts_without_mass(
+            self, name, length):
+        log_trans, state_types, _, _ = self._blocked_machine()
+        emit = np.full((12, 5), NEG_INF)
+        emit[:length, 1:4] = np.log(0.3)
+        if name in ('associative', 'sequential'):
+            result = hmm.forward_backward_1d_padded(
+                log_trans, emit, length, scan_mode=name)
+        elif length:
+            result = getattr(hmm, name)(log_trans, emit[:length])
+        else:
+            pytest.skip('only the padded kernel takes an empty table')
+        log_prob, posteriors, counts = result
+        assert log_prob < 0.5 * NEG_INF
+        assert not np.any(posteriors) and not np.any(counts)
+
+    @pytest.mark.parametrize('traversal', ['diagonal', 'associative', 'nested'])
+    def test_no_2d_traversal_or_window_reports_counts_without_mass(
+            self, traversal):
+        log_trans, state_types, sub_matrix, pi = self._blocked_machine()
+        x, y = np.array([0, 1, 2, 3, 0, 1]), np.array([0, 2, 1, 3])
+        args = (log_trans, state_types, x, y, sub_matrix, pi)
+        band = (np.rint(np.arange(7) * 4 / 6), 3)
+        for log_prob, posteriors, counts in (
+                forward_backward_2d(*args, traversal=traversal),
+                forward_backward_2d_banded(*args, *band, traversal=traversal)):
+            assert log_prob < 0.5 * NEG_INF
+            assert not np.any(posteriors) and not np.any(counts)
+
+    def test_the_beam_reports_no_posteriors_without_mass(self):
+        log_trans, state_types, sub_matrix, pi = self._blocked_machine()
+        log_prob, posteriors = hmm_beam.beam_forward_backward_2d(
+            log_trans, state_types, np.array([0, 1, 2]), np.array([0, 2]),
+            sub_matrix, pi)[:2]
+        assert log_prob < 0.5 * NEG_INF and not np.any(posteriors)
+
+    def test_the_wfst_reports_no_posteriors_without_mass(self):
+        shapes = ((3, 4, 4, 4, 4), (3, 4, 4, 4), (3, 4, 4, 4), (3, 4, 4))
+        log_prob, posteriors = wfst.sequence_posteriors(
+            wfst.Wfst(*(np.full(shape, -3.0) for shape in shapes),
+                      end=np.full((3, 4, 4), NEG_INF)),
+            np.array([0, 1, 2]), np.array([0, 2]))
+        assert log_prob < 0.5 * NEG_INF and not np.any(posteriors)
+
+    def test_every_forward_backward_guards_its_outputs(self):
+        """No DP in this package may subtract `log_prob` and skip the guard.
+
+        Read from the source, so that a new Forward-Backward cannot appear
+        unguarded. Four of five once were.
+        """
+        def names(tree):
+            return {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} | {
+                n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+
+        found = set()
+        for module in (hmm, hmm_beam, pair_kernels, wfst):
+            for f in ast.parse(inspect.getsource(module)).body:
+                if not isinstance(f, ast.FunctionDef):
+                    continue
+                normalizes = any(
+                    isinstance(n, ast.BinOp) and isinstance(n.op, ast.Sub)
+                    and 'log_prob' in names(n.right) for n in ast.walk(f))
+                if normalizes:
+                    found.add(f.name)
+                    # Returns to a kernel in hmm.py, which has the guard.
+                    if f.name != 'expected_transitions':
+                        assert 'zero_if_no_mass' in names(f), (
+                            f'{module.__name__}.{f.name} subtracts log_prob '
+                            f'and does not call zero_if_no_mass')
+        assert found == {
+            'forward_backward_1d_padded', '_forward_backward_2d_kernel',
+            '_posterior_kernel', '_sequence_posteriors',
+            'expected_transitions'}
+
+
+def _viterbi_by_loop(log_trans, state_types, x, y, sub_matrix, pi):
+    """Cell-by-cell numpy Viterbi score, sharing nothing with the scan."""
+    log_trans, state_types = np.asarray(log_trans), np.asarray(state_types)
+    log_sub = np.log(np.asarray(sub_matrix) + 1e-30)
+    log_pi = np.log(np.asarray(pi) + 1e-30)
+    V = np.full((len(x) + 1, len(y) + 1, len(state_types)), -1e30)
+    V[0, 0, S] = 0.0
+    for i in range(len(x) + 1):
+        for j in range(len(y) + 1):
+            for k, st in enumerate(state_types):
+                if st == M and i and j:
+                    V[i, j, k] = (np.max(V[i-1, j-1] + log_trans[:, k])
+                                  + log_pi[x[i-1]] + log_sub[x[i-1], y[j-1]])
+                elif st == I and j:
+                    V[i, j, k] = np.max(V[i, j-1] + log_trans[:, k]) + log_pi[y[j-1]]
+                elif st == D and i:
+                    V[i, j, k] = np.max(V[i-1, j] + log_trans[:, k]) + log_pi[x[i-1]]
+    return np.max(V[-1, -1] + log_trans[:, int(np.argmax(state_types == E))])
+
+
+def _tkf92_four_letter():
+    from tkfmixdom.jax.models.left_regular import make_tkf92_pair_hmm
+    Q, pi = rate_matrix_jc69(4)
+    return make_tkf92_pair_hmm(0.1, 0.15, 0.6, 0.5, Q, pi)
+
+
+# Lengths on a bin edge, off it on either axis alone, off it on both, and 1.
+@pytest.mark.parametrize("Lx,Ly", [(10, 12), (9, 12), (10, 11), (9, 13), (1, 16), (13, 1)])
+def test_viterbi_padding_does_not_change_the_answer(Lx, Ly):
+    log_trans, state_types, sub, pi = _tkf92_four_letter()
+    rng = np.random.default_rng(100 * Lx + Ly)
+    x, y = rng.integers(0, 4, Lx), rng.integers(0, 4, Ly)
+    score, path = viterbi_2d(log_trans, state_types, jnp.array(x), jnp.array(y), sub, pi)
+    want = _viterbi_by_loop(log_trans, state_types, x, y, sub, pi)
+    np.testing.assert_allclose(float(score), want, rtol=1e-12)
+
+    # The path must be a real path, and must itself earn the score.
+    assert path[0] == (0, 0, S) and path[-1][:2] == (Lx, Ly)
+    lt, types = np.asarray(log_trans), np.asarray(state_types)
+    log_sub, log_pi = np.log(np.asarray(sub)), np.log(np.asarray(pi))
+    step = {M: (1, 1), I: (0, 1), D: (1, 0)}
+    total = 0.0
+    for (i0, j0, k0), (i, j, k) in zip(path, path[1:]):
+        assert (i - i0, j - j0) == step[int(types[k])]
+        total += lt[k0, k] + (log_pi[y[j-1]] if types[k] == I else log_pi[x[i-1]])
+        if types[k] == M:
+            total += log_sub[x[i-1], y[j-1]]
+    total += lt[path[-1][2], int(np.argmax(types == E))]
+    np.testing.assert_allclose(total, want, rtol=1e-12)
+
+
+def test_viterbi_compiles_once_per_bin():
+    """New lengths inside a warm bin must reuse the compiled kernel."""
+    from tkfmixdom.jax.dp.hmm import _pad_to_bin, _viterbi_2d_kernel
+    log_trans, state_types, sub, pi = _tkf92_four_letter()
+    lengths = [n for n in range(26, 31)]
+    assert {_pad_to_bin(n) for n in lengths} == {30}
+    seq = np.random.default_rng(0).integers(0, 4, 30)
+    viterbi_2d(log_trans, state_types, seq, seq, sub, pi)
+    before = _viterbi_2d_kernel._cache_size()
+    for n in lengths:
+        viterbi_2d(log_trans, state_types, seq[:n], seq[:n], sub, pi)
+    assert _viterbi_2d_kernel._cache_size() == before
