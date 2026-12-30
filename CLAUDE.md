@@ -150,12 +150,16 @@ Outside `jax/`, three directories carry the `tkf` CLI and what it dispatches to:
     fragment-extension counts `F`/`E` from raw TKF92 chi counts, conformant
     over the `tkf91_stats` (66) and `tkf92_stats` (132) suites, which existed
     as vectors from the start and which no Rust test had read until now. The
-    M-steps themselves are not started. **There is no autodiff in Rust, and
-    the statistics are score functions**, so `jet.rs` carries value and first
-    and second partials in the two rates through the same expressions the
-    reference differentiates. Do not replace it with hand-derived formulas:
-    the second derivatives are read only at `lambda == mu`, so a wrong term
-    there moves 54 cases and nothing else. **The closed-form M-steps are
+    M-steps themselves are not started. **There is no autodiff in Rust**, so `jet.rs`
+    carries value and first and second partials in the two rates through the
+    same expressions the reference differentiates. **It exists only because the
+    reference differentiates rather than evaluating the closed forms, and it
+    should be deleted once the reference stops** (see the rule against autodiff
+    in the BDI statistics). An earlier version of this entry said "Do not
+    replace it with hand-derived formulas"; the hand-derived formulas are the
+    paper's whole point, and that instruction was wrong. While `Jet` stands, its
+    second derivatives are read only at `lambda == mu`, so a wrong term there
+    moves 54 cases and nothing else. **The closed-form M-steps are
     there too** (`mstep.rs`): the kappa-quadratic on the rates and the Beta
     posterior on the fragment extension, pinned by two new suites,
     `m_step_indel` (134) and `m_step_ext` (14), generated on 2026-12-29. The
@@ -259,19 +263,48 @@ helper; its series/quotient seam at |u| = 0.1 is the worst case, so do not
 quote a figure measured only inside the series.
 
 **This did not make the function accurate, and its docstring now says so.**
-Four groups carry defects unrelated to λ=μ, all pre-existing: ∂log(1-γ)/∂μ and
-∂log γ/∂μ **return the wrong sign below μt ≈ 1e-5** (2.6e8 relative at
-μt = 1e-8) by cancelling 1/μ against tα/Φ to reach an O(t²) answer; γ underflows
-to 0 once (μ-λ)t is large; Φ is formed as 1-α where `tkf_gamma` uses
--expm1(-μt); and 1-β is formed by subtraction where e^u/(1+μtr) is exact. The
-blast radius is small, and smaller than the review first supposed: the
+Four groups carried defects unrelated to λ=μ, all pre-existing. **Two of the
+four were repaired on 2026-12-29** (math-verifier reviewed, two lenses, both
+returning sound-with-nits): Φ is now `-expm1(-μt)` rather than 1-α, and
+β/(1-β) is now `λt·_expm1_ratio(-u)` rather than a quotient formed from β. Over
+a 927-case grid no group came out worse and three improved, ∂log(1-α)/∂μ by
+twelve orders (4.8e-2 to 5.2e-14).
+
+**Every one of these is lost precision in f64, never a wrong term.** Each
+expression was transcribed unchanged into 60-to-400-digit arithmetic and
+reproduced the true derivative, in one case to 1e-194 over 4,000 random draws.
+Catastrophic cancellation is the whole story, and the formulas are right. Say
+"precision" and not "bug" when describing them.
+
+Two remain. ∂log(1-γ)/∂μ and ∂log γ/∂μ cancel 1/μ against tα/Φ to reach an
+O(t²) answer; the Φ repair removed one factor of 1/μt from the loss, so it now
+goes as (μt)^-2 rather than (μt)^-3 (fitted p = 1.98 against 3.25) and the error
+first passes 100% at μt ≈ 3e-8 where it used to at 3e-6. And γ underflows to 0
+once (μ-λ)t is large, so `ratio_gam` saturates its guard.
+
+**Neither remaining repair is free, and both were tried and rejected on
+measurements.** Regrouping ∂log(1-γ)/∂μ as log r - log(1+μtr) - log φ fixes the
+small-μt end and reintroduces cancellation at large u; the large-u regrouping
+`(1/μ + t r'/r)/(1+μtr)` costs four orders *inside* the fitted range
+(2.1e-8 against 6.4e-12 at t=1) to buy accuracy at t ≥ 1e5. Rewriting
+(1-γ)/γ as `A/(1 - α(1+A))` cures a 9.4e+13 error at λ=0.9, μ=1, t=346 but
+returns inf below μt ≈ 1e-10 and NaN at t=0, and the clamp it removes is
+load-bearing: n[D,I] is zero on a zero-length branch, where 0 × 1e30
+annihilates and 0 × inf does not. Large u needs t ≈ 3e4 at the fitted rates;
+t = 0 is an ordinary zero-length branch with a conformance case. Do not adopt
+either without re-measuring both ends.
+
+The blast radius is small, and smaller than the review first supposed: the
 production statistics path takes its scores by autodiff
 (`_wfst_scores_smooth`), `_es_numerator` has no callers at all, and
 `train_pfam.py`'s only call sits inside an `if E_S < 0:` logging block, so
 `_score_derivatives_general` reaches production through `vjp.py`'s three
-backward passes alone. **The γ sign error is the one to fix next**;
-log(1-γ) = log r - log(1+μtr) - log φ has no cancellation and uses quantities
-already computed three lines above.
+backward passes alone. For the same reason **the Φ repair does not yet reach
+the statistics**: `_logP_wfst_smooth` still forms 1-α by subtraction and
+`jax.grad` differentiates that. `_score_derivatives_limit` also still forms it
+by subtraction, and stays that way deliberately, being the independent
+transcription of the published equal-rate table that one test reads as a second
+opinion.
 
 Two tests went vacuous and were left in place deliberately:
 `test_score_derivative_continuity` now measures a jump that is identically
@@ -535,6 +568,57 @@ test files" against 140 files and 1858 test definitions. Modules are **parsed,
 never imported**, so it runs with no JAX and lives in the cheapest CI job;
 test counts are definitions, so a parametrized test counts once and the
 numbers are deliberately not comparable with a pytest summary.
+
+### NEVER use autodiff for the BDI sufficient statistics
+
+**The closed-form sufficient statistics are the paper's central claim, and the
+code exists to demonstrate them.** `tex/body-tkf91.tex` shows that closed forms
+for the birth-death indel statistics E[B], E[D] and E[S] exist as functions of
+Pair HMM / WFST transition counts, and that they feed mostly-closed-form
+M-steps. The paper closes by acknowledging that autodiff gives the same numbers.
+That acknowledgement is not a licence for the implementation: the point of the
+code is to show that EM and the custom VJPs can run on the closed forms. An
+implementation that reaches the statistics with `jax.grad` demonstrates nothing
+the paper claims and leaves the closed forms as dead code that then rots.
+
+**This has been reverted by agents repeatedly.** Ian, 2026-12-29: "I had to keep
+fighting former agents on this. And they kept putting it back in."
+
+This rule is separate from the M-step rule below. That one is about how an
+argmax is found; this one is about how a derivative's VALUE is obtained.
+Autodiff is exact differentiation rather than a numerical approximation, so the
+M-step rule does not literally forbid it, and that reading is how it kept
+getting back in. Both rules hold.
+
+**Portability is the other half of the reason.** Everything except JAX lacks
+autodiff. `rust/tkf-train/src/jet.rs` is 443 lines of hand-rolled forward-mode
+second-order dual numbers that exist for exactly one reason: the reference
+obtains the statistics by differentiating, so the port had to reproduce
+differentiation instead of evaluating a formula. With closed-form statistics in
+the reference, `Jet` would not need to exist, and a WebGPU or C++ port would not
+face the same tax. An earlier version of this file told future agents "Do not
+replace it with hand-derived formulas"; that instruction was wrong on the
+merits and is withdrawn.
+
+When an analytic score derivative is unstable, **fix the expression**, do not
+route around it. Removing a 0/0 is nearly always possible by rewriting the
+quotient: for the beta terms, with `u = (mu-lam)t`, `r = expm1(u)/u` and
+`h = (e^u-1-u)/u^2`, the poles cancel symbolically and the result is good to
+1.8e-15. If you believe a closed form genuinely cannot be stabilised, say so and
+ask rather than substituting autodiff.
+
+Audited 2026-12-29. The forward-backward E-steps are clean: of 52 E-step
+functions, none computes statistics by autodiff. The indel M-steps are clean
+closed forms. The problem is confined to the conversion of transition counts
+into BDI statistics, where **all four routes in `bdi.py` used `jax.grad`**:
+`_wfst_scores_smooth`, `_bdi_general_core`, `_bdi_limit_core` and
+`_es_limit_analytic`. The last is misnamed: it cites `eq:ES-formula`'s limit and
+then takes it with a nested `jax.grad` rather than with the closed form in
+`tex/lhopital-limits.tex`. `bdi_stats_from_counts` is an alias for
+`tkf91_stats_from_counts` and is the live entry point, with 29 production call
+sites. The closed-form route (`_es_numerator`, `_wfst_scores_general`) was the
+DEAD code, which is how `_score_derivatives_general` kept 1/eps poles and a
+gated L'Hopital switch until they were removed on 2026-12-29.
 
 ### NEVER revert to gradient ascent or line search M-steps
 

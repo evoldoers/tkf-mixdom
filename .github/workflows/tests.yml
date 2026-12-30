@@ -219,6 +219,15 @@ jobs:
         working-directory: python
         run: python3 checks/near_equal_es_check.py
 
+      # The check above reads one field of one suite. E[B] and E[D] were judged
+      # by no oracle at all until this one, which covers all three over every
+      # case where lambda != mu. Both hold today; the script exists so that
+      # stays checked rather than assumed, and so that a re-baselining of the
+      # statistics vectors has something independent to be measured against.
+      - name: the E[B] and E[D] vectors hold against 60-digit arithmetic
+        working-directory: python
+        run: python3 checks/bdi_stats_oracle_check.py
+
       - name: CITATION.cff parses
         working-directory: .
         run: |

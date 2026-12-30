@@ -277,9 +277,11 @@ def score_derivatives(ins_rate, del_rate, t):
     formulas it switched away from were already wrong by 5.7e-9. The change
     also repairs t=0, which used to return 1/λ + 1/(μ-λ) in place of 1/λ.
 
-    This does not make the whole function accurate: four groups carry defects
-    that have nothing to do with λ=μ, listed in `_score_derivatives_general`.
-    The worst returns the wrong sign for ∂log γ/∂μ below μt ≈ 1e-5.
+    This does not make the whole function accurate: two groups still carry
+    defects that have nothing to do with λ=μ, listed in
+    `_score_derivatives_general`. The worst loses ∂log γ/∂μ entirely below
+    μt ≈ 3e-8, where it used to go at 3e-6. Two further defects were repaired
+    on 2026-12-29 and are recorded there as history, not as live faults.
 
     `_score_derivatives_limit` is kept as an independent transcription of
     lhopital-limits.tex, used by the tests as a second opinion at λ=μ.
@@ -293,30 +295,60 @@ def _score_derivatives_general(ins_rate, del_rate, t):
     """Score derivatives for every parameter group, with no equal-rate branch.
 
     The β pair is regular at λ=μ; see the derivation below. The rest are
-    transcribed directly and four of them carry known accuracy defects, none
-    introduced here and none singular in ε = μ-λ:
+    transcribed directly, and every expression here is algebraically exact:
+    each was transcribed into 60-to-400-digit arithmetic unchanged and
+    reproduced the true derivative, so what follows is lost precision in f64
+    evaluation and not a wrong term. Two such losses remain, neither
+    introduced here and neither singular in ε = μ-λ:
 
     - ∂log(1-γ)/∂μ, and so ∂log γ/∂μ, cancel 1/μ against tα/Φ to reach an
-      answer of order t², and return the wrong sign below μt ≈ 1e-5 (2.6e8
-      relative at μt = 1e-8). log(1-γ) = log r - log(1+μtr) - log φ, with
-      φ = Φ/(μt), is the form without the cancellation.
+      answer of order t². The Φ subtraction used to contribute one factor of
+      1/μt on top, so the loss went as (μt)^-3; with Φ from expm1 it goes as
+      (μt)^-2, measured p = 1.98 against the old 3.25 by a fit over six
+      decades. The error first passes 100% at μt ≈ 3e-8 where it used to at
+      3e-6, which at the fitted μ = 0.0317 is t ≈ 1e-6, four orders below the
+      0.01 at which `fit.py`'s default time grid starts.
+      Regrouping as log r - log(1+μtr) - log φ, φ = Φ/(μt), removes this pair
+      but reintroduces a cancellation at large u; see `ratio_gam` below.
     - γ itself underflows to 0 by cancellation once (μ-λ)t is large, so
       `ratio_gam` saturates its guard: γ is 7.4e-40 at (0.1, 1, 100) and
-      `tkf_gamma` returns 0.0 there.
-    - Φ is formed as 1-α where `tkf_gamma` deliberately uses -expm1(-μt) for
-      the same quantity: 8.3e-8 relative at μt = 1e-10.
-    - 1-β is formed by subtraction where e^u/(1+μtr) is exact and both pieces
-      are already local: 3.9e-9 relative at μt = 1e8.
+      `tkf_gamma` returns 0.0 there. The identity that removes it fails worse
+      at small μt and at t=0, so the guard stays; the reasoning is at
+      `ratio_gam`.
+
+    Two more were repaired on 2026-12-29, recorded here so a reader of the
+    history does not re-report them: Φ was formed as 1-α, costing 8.3e-8
+    relative at μt = 1e-10, and 1-β was formed by subtraction, costing 3.9e-9
+    at μt = 1e8. Across a 927-case grid no group is now worse than before that
+    change and three are better, ∂log(1-α)/∂μ by 12 orders.
 
     ∂log(1-κ)/∂· genuinely diverges at λ=μ and no rewriting removes it, the
     guard returning a sentinel; κ is formed as λ/μ where (μ-λ)/μ would not
     cancel, costing 2.2e-4 relative at |1-κ| = 1e-12.
     """
+    # β is no longer formed: its only use was β/(1-β), which has a closed form
+    # below that does not go through β. γ is still formed, because the matching
+    # rewrite of (1-γ)/γ was measured worse at small μt and at t=0; see there.
     alpha = jnp.exp(-del_rate * t)
-    beta = tkf_beta(ins_rate, del_rate, t)
     gamma = tkf_gamma(ins_rate, del_rate, t)
     kappa = ins_rate / del_rate
-    Phi = 1.0 - alpha
+    # Φ = 1-α as `-expm1(-μt)`, the form `tkf_gamma` already uses. The
+    # subtraction `1 - exp(-μt)` is itself exact by Sterbenz; what it exposes is
+    # the rounding of `exp(-μt)`, whose absolute error of up to ulp(1)/2 becomes
+    # Φ's entire error, relative size 1.11e-16/μt. Measured against 300-digit
+    # arithmetic: the subtraction is wrong by 3.0e-14 at μt = 1e-3, 1.6e-11 at
+    # 1e-6 and 2.2e-5 at 1e-12, where this form is correctly rounded and so
+    # sits at one or two ulp, 1.3e-16 to 1.7e-16, throughout. ∂log(1-γ)/∂μ
+    # divides by it, so at the fitted μ = 0.0317 this takes t = 1e-3 from
+    # 1.0e-3 to 4.7e-7, t = 0.1 from 8.4e-10 to 1.4e-11, and t = 1 from 2.2e-12
+    # to 1.7e-13; the two forms agree only from t ≈ 1e3 upward.
+    #
+    # `_logP_wfst_smooth` still forms the same quantity by subtraction, and
+    # that is the route the production statistics take, so none of this reaches
+    # them yet. `_score_derivatives_limit` does too, and stays that way on
+    # purpose: one test reads it as an independent transcription of the
+    # published equal-rate table, which sharing this rearrangement would spoil.
+    Phi = -jnp.expm1(-del_rate * t)
     Phi_safe = jnp.maximum(Phi, 1e-30)
 
     # log α
@@ -348,7 +380,12 @@ def _score_derivatives_general(ins_rate, del_rate, t):
     # large u both h and r grow like e^u, and (h-r)/r and e^u/r are each O(1)
     # where the ungrouped numerator and denominator are each about e^{2u} and
     # would overflow near the 300 cap.
-    u = jnp.minimum((del_rate - ins_rate) * t, 300.0)
+    # `u_raw` is kept uncapped for `ratio_beta` below, which reads it through
+    # `_expm1_ratio(-u_raw)`: that is bounded by 1/u for large u and so cannot
+    # overflow, while capping it would put β/(1-β) at λt/300 instead of
+    # λ/(μ-λ). Only the `exp(u)` on the next lines needs the cap.
+    u_raw = (del_rate - ins_rate) * t
+    u = jnp.minimum(u_raw, 300.0)
     r_u = _expm1_ratio(u)
     h_u = _expm1_ratio2(u)
     one_plus_mtr = 1.0 + del_rate * t * r_u
@@ -359,8 +396,29 @@ def _score_derivatives_general(ins_rate, del_rate, t):
     dlog_beta_dl = 1.0 / ins_rate + beta_dl_regular
     dlog_beta_dm = -t * (jnp.exp(u) / r_u) * (h_u / one_plus_mtr)
 
-    # log(1-β) = -β/(1-β) * d log β
-    ratio_beta = beta / jnp.maximum(1.0 - beta, 1e-30)
+    # log(1-β) = -β/(1-β) * d log β, with the ratio taken whole rather than
+    # from β. Since 1-β = (1 + u r)/(1 + μtr) and u r = expm1(u) exactly, the
+    # numerator is e^u and β/(1-β) = λtr/e^u = λt(1-e^{-u})/u, an identity for
+    # every real u. The point is not the subtraction, which is exact by
+    # Sterbenz, but that β is a quotient rounded near 1 when κ → 1 with
+    # μt ≳ 1/(1-κ), so 1-β inherits its whole absolute error as a relative one.
+    # At λ=μ=1, t=1e8 this takes the ratio from 3.9e-9 to exact, and over a
+    # 927-case grid the worst error in both entries of log(1-β) falls from
+    # 1.2e-5 to 1.6e-15. The old form is bounded at the fitted κ = 0.981 by
+    # 1-β ≥ 1-κ, which gives relerr(β)/(1-κ) ≈ 6e-15 if β were correctly
+    # rounded; `tkf_beta` chains about ten operations, so read that as an order
+    # rather than a bound. Against the old form this one loses by up to 7x in
+    # the 11th digit when κ sits within ulps of 1 at very large μt, and wins
+    # everywhere else.
+    #
+    # The floor on u_raw costs nothing for κ ≤ 1, where u_raw ≥ 0 and
+    # `_expm1_ratio` of a non-positive argument lies in (0,1]. It is there for
+    # κ > 1, which the model forbids and `tkf_beta` deliberately does not
+    # repair, but which `observed_ll` can still pass through: there u_raw < 0,
+    # the ratio overflows past u_raw ≈ -709, and an inf makes a zero count
+    # produce NaN that poisons every group in `vjp.py`'s gradient sum. That is
+    # the argument the γ clamp below rests on, so it applies here too.
+    ratio_beta = ins_rate * t * _expm1_ratio(-jnp.maximum(u_raw, -300.0))
     dlog_1mbeta = (-ratio_beta * dlog_beta_dl,
                    -ratio_beta * dlog_beta_dm)
 
@@ -370,7 +428,22 @@ def _score_derivatives_general(ins_rate, del_rate, t):
     dlog_1mgamma_dl = beta_dl_regular
     dlog_1mgamma_dm = 1.0 / del_rate + dlog_beta_dm - t * alpha / Phi_safe
 
-    # log γ = -(1-γ)/γ * d log(1-γ)
+    # log γ = -(1-γ)/γ * d log(1-γ).
+    #
+    # This one keeps its clamp, after the alternative was tried and measured
+    # worse where it matters. Writing A = μtr, the identity
+    # (1-γ)/γ = A/(1 - α(1+A)) holds, and it is far better at large u: at
+    # λ=0.9, μ=1, t=346 the form below is wrong by 9.4e+13 against that form's
+    # 5.6e-15, because γ is formed as 1 minus a quotient that differs from 1 by
+    # γ itself, so once γ drops under ulp(1) the subtraction returns 0 or one
+    # ulp. But 1 - α(1+A) is Φ - αA, a difference of two O(μt) quantities, and
+    # it collapses to exactly 0 in f64 for small μt where its true value is
+    # about (μt)²/2: at μt = 3e-14 the identity returns inf, and at t = 0 it is
+    # 0/0. The clamp below is load-bearing for the same case, since n[D,I] is
+    # zero on a zero-length branch and 0 × 1e30 annihilates where 0 × inf does
+    # not. Large u needs t ≈ 3e4 at the fitted rates and cannot arise; t = 0 is
+    # an ordinary zero-length branch and `bdi_primitives` carries a case for it.
+    # Trading the second for the first would be the wrong way round.
     ratio_gam = (1.0 - gamma) / jnp.maximum(gamma, 1e-30)
     dlog_gamma = (-ratio_gam * dlog_1mgamma_dl,
                   -ratio_gam * dlog_1mgamma_dm)
