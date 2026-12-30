@@ -124,6 +124,31 @@ fn err(e: impl core::fmt::Display) -> String {
     e.to_string()
 }
 
+/// Reject `lambda > mu` before `tkf-core` panics on it.
+///
+/// `tkf_core::tkf91_trans` and `tkf_core::tkf92_trans` assert this, because
+/// their rates normally come from an M-step that guarantees it. Here the rates
+/// come from JavaScript, where nothing does: `web/index.html` gives both inputs
+/// a `min` and no `max`, so typing an insertion rate above the deletion rate is
+/// one keystroke away. **A panic on the wasm32 target aborts the module**,
+/// which would leave the page with a dead instance rather than an error, so the
+/// check happens here and returns `Err` instead.
+///
+/// `lambda == mu` passes, matching the reference: there the End column is zero
+/// rather than negative, which is degenerate but representable.
+fn refuse_lambda_above_mu(ins_rate: f64, del_rate: f64, who: &str) -> Result<(), String> {
+    if ins_rate > del_rate {
+        return Err(format!(
+            "{who}: the insertion rate ({ins_rate}) exceeds the deletion rate \
+             ({del_rate}). This model assumes the ancestor's equilibrium length \
+             distribution, which is geometric with success probability 1 - \
+             lambda/mu, so past lambda = mu it is a signed measure rather than a \
+             distribution. Equal rates are permitted."
+        ));
+    }
+    Ok(())
+}
+
 fn js(e: String) -> JsError {
     JsError::new(&e)
 }
@@ -331,22 +356,48 @@ impl PairModel {
     }
 
     /// TKF91 at an insertion rate, a deletion rate and a branch length.
+    ///
+    /// # Errors
+    ///
+    /// If `ins_rate > del_rate`.
     #[wasm_bindgen]
-    #[must_use]
-    pub fn tkf91(ins_rate: f64, del_rate: f64, t: f64) -> PairModel {
-        PairModel {
-            machine: machine_from_trans(tkf_core::tkf91_trans(ins_rate, del_rate, t)),
-        }
+    pub fn tkf91(ins_rate: f64, del_rate: f64, t: f64) -> Result<PairModel, JsError> {
+        Self::build_tkf91(ins_rate, del_rate, t).map_err(js)
     }
 
     /// TKF92, which is TKF91 with fragments that extend with probability
     /// `ext`.
+    ///
+    /// # Errors
+    ///
+    /// If `ins_rate > del_rate`.
     #[wasm_bindgen]
-    #[must_use]
-    pub fn tkf92(ins_rate: f64, del_rate: f64, t: f64, ext: f64) -> PairModel {
-        PairModel {
+    pub fn tkf92(ins_rate: f64, del_rate: f64, t: f64, ext: f64) -> Result<PairModel, JsError> {
+        Self::build_tkf92(ins_rate, del_rate, t, ext).map_err(js)
+    }
+
+    /// The inner half of [`PairModel::tkf91`], reachable off the wasm32 target.
+    ///
+    /// # Errors
+    ///
+    /// If `ins_rate > del_rate`.
+    pub fn build_tkf91(ins_rate: f64, del_rate: f64, t: f64) -> Fallible<PairModel> {
+        refuse_lambda_above_mu(ins_rate, del_rate, "tkf91")?;
+        Ok(PairModel {
+            machine: machine_from_trans(tkf_core::tkf91_trans(ins_rate, del_rate, t)),
+        })
+    }
+
+    /// The inner half of [`PairModel::tkf92`], reachable off the wasm32 target.
+    ///
+    /// # Errors
+    ///
+    /// If `ins_rate > del_rate`.
+    pub fn build_tkf92(ins_rate: f64, del_rate: f64, t: f64, ext: f64) -> Fallible<PairModel> {
+        refuse_lambda_above_mu(ins_rate, del_rate, "tkf92")?;
+        Ok(PairModel {
             machine: machine_from_trans(tkf_core::tkf92_trans(ins_rate, del_rate, t, ext)),
-        }
+        })
     }
 
     /// How many states the machine has.
@@ -1100,7 +1151,7 @@ mod tests {
     #[test]
     fn a_pair_aligns_and_the_two_decodings_order_as_they_must() {
         let (x, y) = protein_pair();
-        let model = PairModel::tkf91(0.03, 0.04, 0.5);
+        let model = PairModel::build_tkf91(0.03, 0.04, 0.5).unwrap();
         let subst = SubstModel::lg08();
         assert_eq!(model.n_states(), 5);
 
@@ -1130,7 +1181,7 @@ mod tests {
     #[test]
     fn the_match_posteriors_are_probabilities_and_the_sparse_form_agrees() {
         let (x, y) = protein_pair();
-        let model = PairModel::tkf92(0.0311, 0.0317, 0.4, 0.674);
+        let model = PairModel::build_tkf92(0.0311, 0.0317, 0.4, 0.674).unwrap();
         let subst = SubstModel::lg08();
         let a = try_align(&model, &subst, &x, &y, 0.4).unwrap();
 
@@ -1181,7 +1232,7 @@ mod tests {
             .map(|s| alphabet_index(s, tkf_core::AMINO_ACIDS))
             .collect();
         let lengths: Vec<u32> = idx.iter().map(|s| s.len() as u32).collect();
-        let model = PairModel::tkf92(0.0311, 0.0317, 0.4, 0.674);
+        let model = PairModel::build_tkf92(0.0311, 0.0317, 0.4, 0.674).unwrap();
         let subst = SubstModel::lg08();
 
         let mut set = PosteriorSet::new();
@@ -1232,7 +1283,7 @@ mod tests {
             .iter()
             .map(|s| alphabet_index(s, tkf_core::AMINO_ACIDS))
             .collect();
-        let model = PairModel::tkf91(0.03, 0.04, 0.4);
+        let model = PairModel::build_tkf91(0.03, 0.04, 0.4).unwrap();
         let subst = SubstModel::lg08();
         let mut set = PosteriorSet::new();
         for a in 0..3 {
@@ -1260,7 +1311,7 @@ mod tests {
             .map(|s| alphabet_index(s, tkf_core::AMINO_ACIDS))
             .collect();
         let lengths: Vec<u32> = idx.iter().map(|s| s.len() as u32).collect();
-        let model = PairModel::tkf91(0.03, 0.04, 0.4);
+        let model = PairModel::build_tkf91(0.03, 0.04, 0.4).unwrap();
         let subst = SubstModel::lg08();
         let mut set = PosteriorSet::new();
         for a in 0..4 {
@@ -1294,7 +1345,7 @@ mod tests {
             .iter()
             .map(|s| alphabet_index(s, tkf_core::AMINO_ACIDS))
             .collect();
-        let model = PairModel::tkf91(0.03, 0.04, 0.4);
+        let model = PairModel::build_tkf91(0.03, 0.04, 0.4).unwrap();
         let subst = SubstModel::lg08();
         let mut set = PosteriorSet::new();
         for a in 0..4 {
@@ -1317,7 +1368,7 @@ mod tests {
 
     #[test]
     fn a_machine_can_be_supplied_whole_and_is_checked() {
-        let five = PairModel::tkf91(0.03, 0.04, 0.5);
+        let five = PairModel::build_tkf91(0.03, 0.04, 0.5).unwrap();
         let lt = five.log_transitions();
         let types = five.state_types();
         assert_eq!(lt.len(), 25);
@@ -1359,4 +1410,32 @@ mod tests {
         assert!(set.try_add(0, 1, 2, 3, &[0.1; 5]).is_err());
         assert_eq!(set.length(), 1);
     }
+    /// The rates arrive from JavaScript, so the rejection has to be an `Err`.
+    ///
+    /// `tkf-core` asserts the same precondition, but a panic on the wasm32
+    /// target aborts the module and leaves the page with a dead instance. The
+    /// host tests reach this through the inner layer, since `JsError::new`
+    /// itself panics off wasm32.
+    #[test]
+    fn the_pair_models_reject_lambda_above_mu() {
+        // `PairModel` has no `Debug`, so the error comes out by matching
+        // rather than `unwrap_err`.
+        match PairModel::build_tkf91(0.05, 0.03, 1.0) {
+            Ok(_) => panic!("tkf91 built a signed measure at lambda > mu"),
+            Err(e) => assert!(e.contains("exceeds the deletion rate"), "{e}"),
+        }
+        match PairModel::build_tkf92(0.05, 0.03, 1.0, 0.7) {
+            Ok(_) => panic!("tkf92 built a signed measure at lambda > mu"),
+            Err(e) => assert!(e.contains("exceeds the deletion rate"), "{e}"),
+        }
+    }
+
+    /// Equal rates are permitted, matching the reference and `tkf-core`.
+    #[test]
+    fn the_pair_models_accept_equal_rates() {
+        assert!(PairModel::build_tkf91(0.05, 0.05, 1.0).is_ok());
+        assert!(PairModel::build_tkf92(0.05, 0.05, 1.0, 0.7).is_ok());
+        assert!(PairModel::build_tkf92(0.0311, 0.0317, 0.4, 0.674).is_ok());
+    }
+
 }

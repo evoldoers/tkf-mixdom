@@ -535,19 +535,43 @@ class TestConditionedMStep:
         future change does want it in a trainer, that is a decision to take
         deliberately, with this test as the place it gets recorded.
         """
+        import ast
         import pathlib
-        import re
 
         root = pathlib.Path(__file__).resolve().parents[2] / 'tkfmixdom'
         # bdi.py defines it; conformance/ generates the vectors that pin it
         # against the Rust port, which is not a fit. Everything else counts.
         exempt = {'bdi.py'}
+
+        # The AST, not the text. `params.py`'s refusal message names this
+        # function as the route to use at kappa > 1, and a grep over source
+        # counts that as a call: the first version of this test failed on its
+        # own documentation. Only an import of the name or a call to it counts.
+        def reaches_it(tree):
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    if any(a.name == 'm_step_indel_conditioned'
+                           for a in node.names):
+                        return True
+                if isinstance(node, ast.Call):
+                    fn = node.func
+                    if isinstance(fn, ast.Name):
+                        if fn.id == 'm_step_indel_conditioned':
+                            return True
+                    elif isinstance(fn, ast.Attribute):
+                        if fn.attr == 'm_step_indel_conditioned':
+                            return True
+            return False
+
         callers = []
         for path in root.rglob('*.py'):
             if path.name in exempt or path.parent.name == 'conformance':
                 continue
-            text = path.read_text()
-            if re.search(r'\bm_step_indel_conditioned\b', text):
+            try:
+                tree = ast.parse(path.read_text())
+            except SyntaxError:
+                continue
+            if reaches_it(tree):
                 callers.append(str(path.relative_to(root)))
 
         assert not callers, (

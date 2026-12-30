@@ -97,3 +97,122 @@ def test_conservation_law():
 
     assert jnp.isclose(E_B - E_D, 0.0, atol=1e-4), f"E[B]-E[D]={E_B - E_D}, expected 0"
     assert E_S > 0, "E[S] should be positive"
+
+
+class TestLambdaAboveMuIsRefused:
+    """The joint Pair HMMs and the Singlet HMM assume the ancestor's equilibrium.
+
+    All four carry a `(1 - kappa)` factor into End, kappa = lambda/mu being the
+    success probability of the ancestor's own geometric length distribution.
+    Past kappa = 1 that factor is negative while every row still sums to 1, so
+    the result is a signed measure that nothing downstream can tell from a
+    distribution. Ian, 2026-12-30: "the pair hmm (which assumes a stationary
+    distribution) should refuse lambda>mu", and "lambda=mu shouldn't refuse,
+    only lambda>mu".
+    """
+
+    EXTS = jnp.array([0.7])
+    WEIGHTS = jnp.array([1.0])
+
+    def builders(self):
+        from tkfmixdom.jax.core.params import (mixfrag_singlet_trans,
+                                               mixfrag_trans)
+        return [
+            ('tkf91_trans', lambda l, m: tkf91_trans(l, m, 1.0)),
+            ('tkf92_trans', lambda l, m: tkf92_trans(l, m, 1.0, 0.7)),
+            ('mixfrag_trans',
+             lambda l, m: mixfrag_trans(l, m, 1.0, self.EXTS, self.WEIGHTS)),
+            ('mixfrag_singlet_trans',
+             lambda l, m: mixfrag_singlet_trans(l, m, self.EXTS, self.WEIGHTS)),
+        ]
+
+    def test_every_builder_refuses(self):
+        for name, build in self.builders():
+            with pytest.raises(ValueError, match='exceeds the deletion rate'):
+                build(0.05, 0.03)
+
+    def test_equal_rates_are_allowed_and_give_a_zero_end_column(self):
+        """kappa = 1 is degenerate but representable, so it is not refused.
+
+        There the factor is exactly zero rather than negative: the End column
+        vanishes, the chain never terminates, and a DP over it returns log 0,
+        which the reference reports as its -1e30 sentinel. That is an honest
+        answer to an improper model, and the conformance vectors and the
+        equal-rate tests depend on getting it rather than an exception.
+        """
+        for name, build in self.builders():
+            tau = build(0.05, 0.05)
+            assert jnp.allclose(tau[:, 4], 0.0), (
+                f'{name}: the End column is not zero at kappa = 1')
+            assert jnp.isfinite(tau).all(), f'{name}: not finite at kappa = 1'
+
+    def test_the_predicate_is_strict_with_no_epsilon(self):
+        """One ulp above is refused; one ulp below and exactly equal are not.
+
+        The line is drawn where the entries actually go negative, so there is
+        no tolerance band. A guard with an epsilon would refuse a band of
+        admissible models to spare a boundary that is already well-defined.
+        """
+        mu = 0.05
+        just_above = jnp.nextafter(jnp.float64(mu), jnp.float64(1.0))
+        just_below = jnp.nextafter(jnp.float64(mu), jnp.float64(0.0))
+        assert float(just_above) > mu > float(just_below)
+
+        for name, build in self.builders():
+            with pytest.raises(ValueError):
+                build(float(just_above), mu)
+            build(mu, mu)
+            build(float(just_below), mu)
+
+    def test_the_transducer_is_not_refused(self):
+        """`tkf91_trans_cond` divides the geometric prior out and stays open.
+
+        Ian, 2026-12-30: "only for the pair hmm, not for the WFST". The
+        conditioned transducer has no kappa in it at all, so what fails past
+        kappa = 1 is the ancestor's equilibrium and not the process conditioned
+        on the ancestor. That route stays available in exactly the regime the
+        joint one now refuses, which is what makes the refusal a redirection
+        rather than a dead end.
+        """
+        from tkfmixdom.jax.core.params import tkf91_trans_cond
+
+        for lam, mu in ((0.05, 0.03), (0.05, 0.05), (0.03, 0.05), (5.0, 0.05)):
+            tau = tkf91_trans_cond(lam, mu, 1.0)
+            assert jnp.isfinite(tau).all(), f'not finite at lambda={lam}, mu={mu}'
+            assert (tau >= 0.0).all(), (
+                f'the transducer went negative at lambda={lam}, mu={mu}, which '
+                f'would mean it carries the equilibrium factor after all')
+
+    def test_a_traced_rate_passes_through_unchecked(self):
+        """The hole the check cannot close, pinned so it is not mistaken for safety.
+
+        `tkf92_trans` runs under `vmap` and `jit` in `train/tkf92_svi_bw.py`,
+        where the rates are tracers and no value exists to compare: a Python
+        `if` on one raises `ConcretizationTypeError` rather than deciding
+        anything. A traced call therefore builds the matrix whatever the rates
+        are. Every caller that reaches these builders with concrete rates is
+        covered, which is every caller that can be, and this test records that
+        the jitted path is not.
+        """
+        import jax
+
+        jitted = jax.jit(lambda lam, mu: tkf91_trans(lam, mu, 1.0))
+        tau = jitted(0.05, 0.03)
+        assert jnp.isfinite(tau).all()
+        # The value it returns is exactly the signed measure the concrete path
+        # refuses, which is why this is recorded rather than relied upon.
+        assert float(tau[:, 4].min()) < 0.0
+
+    def test_the_refusal_names_the_route_that_stays_open(self):
+        """An error that only forbids leaves the caller stuck.
+
+        At kappa > 1 the conditioned likelihood is well-defined
+        (`tex/irreversible.tex`), so the message points at it rather than
+        implying the regime is unmodellable.
+        """
+        with pytest.raises(ValueError) as excinfo:
+            tkf91_trans(0.05, 0.03, 1.0)
+        message = str(excinfo.value)
+        assert 'tkf91_trans_cond' in message
+        assert 'm_step_indel_conditioned' in message
+        assert 'lambda == mu is' in message

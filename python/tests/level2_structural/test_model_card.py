@@ -6,6 +6,8 @@ what is pinned here is the guard: if the identity does not hold, the
 stripper refuses rather than writing a card that cannot reproduce the fit.
 """
 
+import pathlib
+
 import numpy as np
 import pytest
 
@@ -124,3 +126,47 @@ def test_cards_in_the_wheel_match_a_fresh_strip(tmp_path):
             f"{name}.npz holds {sorted(set(stored.files) ^ set(KEEP))} "
             f"against the stripper's KEEP list; rebuild it with "
             f"python -m tkfmixdom.scripts.make_model_card")
+
+
+def test_every_shipped_parameter_set_has_lambda_below_mu():
+    """A card with lambda > mu would now fail at load, not silently mislead.
+
+    Since 2026-12-30 the four joint Pair HMM builders refuse lambda > mu, the
+    `(1 - kappa)` factor into End going negative past kappa = 1. The committed
+    cards and reference fits are what `tkf align --model d3f1` loads, so a
+    future card built from a checkpoint where some domain type inverted would
+    turn into a ValueError at inference time rather than at the point the card
+    was made. The M-steps guarantee mu > lambda, so this should never fire; it
+    fires on the one thing that could get past them, which is a card built by
+    some other route.
+
+    Checked here rather than in `make_model_card.py` because the question is
+    about what is committed, not about what the stripper does to it.
+    """
+    root = pathlib.Path(__file__).resolve().parents[2]
+    sets = sorted((root / 'tkfmixdom' / 'models').glob('*.npz'))
+    sets += sorted((root / 'params' / 'best').glob('*.npz'))
+    assert len(sets) >= 6, f'only found {len(sets)} parameter sets'
+
+    # ('lam', 'mu') is the cherry-EM fits' spelling; the cards use the
+    # 'main_'/'dom_' prefixes, and dom_* carries one entry per domain type.
+    pairs = [('lam', 'mu'), ('main_ins', 'main_del'), ('dom_ins', 'dom_del')]
+    checked = 0
+    for path in sets:
+        stored = np.load(path, allow_pickle=True)
+        for ins_key, del_key in pairs:
+            if ins_key not in stored.files or del_key not in stored.files:
+                continue
+            ins = np.atleast_1d(stored[ins_key]).ravel()
+            dele = np.atleast_1d(stored[del_key]).ravel()
+            assert ins.shape == dele.shape, (
+                f'{path.name}: {ins_key} and {del_key} disagree in shape')
+            for i, (a, b) in enumerate(zip(ins, dele)):
+                checked += 1
+                assert a < b, (
+                    f'{path.name}: {ins_key}[{i}] = {a} is not below '
+                    f'{del_key}[{i}] = {b}, so building a joint Pair HMM from '
+                    f'this parameter set now raises')
+    assert checked >= 14, (
+        f'only {checked} rate pairs were examined; the key spellings above '
+        f'have probably drifted from what the files use')

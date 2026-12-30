@@ -1104,16 +1104,63 @@ three ways and the third is the one that matters: it floors the numerators at
 `prior_beta`, and **it forces `del >= ins + 1e-10`**. So the piece that existed
 was precisely the piece that cannot express the regime it is needed for.
 
-**Which objects assume the stationary length distribution.** Measured at
-lambda=0.05, mu=0.03, t=1, the joint Pair HMMs carry negative entries into End:
-`tkf91_trans` -0.6507, `tkf92_trans` -0.6346, `mixfrag_trans` -0.6346,
-`mixfrag_singlet_trans` -0.6667, every row still summing to 1, so they are
-signed measures rather than distributions. `tkf91_trans_cond` has no kappa at
-all and stays non-negative. **Do not read those negative entries as a reason to
-refuse kappa > 1 in the statistics**: alpha, beta and gamma are each in [0,1]
-for kappa up to 100, so the conditioned process is a probability model, and
-what fails is the ancestor's own equilibrium. The joint Pair HMM refusing
-lambda > mu is a separate change, not yet made.
+**The joint Pair HMM refuses lambda > mu** (2026-12-30). Measured at
+lambda=0.05, mu=0.03, t=1, the four joint builders carry negative entries into
+End: `tkf91_trans` -0.6507, `tkf92_trans` -0.6346, `mixfrag_trans` -0.6346,
+`mixfrag_singlet_trans` -0.6667, every row still summing to 1, so nothing
+downstream can tell the result from a distribution. All four now raise.
+`tkf91_trans_cond` has no kappa at all and does not, Ian having put the line
+there: "only for the pair hmm, not for the WFST". **Do not read those negative
+entries as a reason to refuse kappa > 1 in the statistics**: alpha, beta and
+gamma are each in [0,1] for kappa up to 100, so the conditioned process is a
+probability model, and what fails is the ancestor's own equilibrium.
+
+**lambda == mu is allowed, and the predicate is a strict `>` with no epsilon.**
+Ian, 2026-12-30: "lambda=mu shouldn't refuse, only lambda>mu." At kappa = 1 the
+factor is exactly zero rather than negative: the End column vanishes, the chain
+never terminates, and the DP returns log 0, which the reference reports as its
+-1e30 sentinel. That is an honest answer to an improper model, and the
+conformance vectors and every equal-rate test depend on getting it rather than
+an exception. The line is drawn where the entries actually go negative, so a
+tolerance band would refuse admissible models to spare a boundary that is
+already well-defined.
+
+**The Python check is concrete-only and cannot be otherwise.** `tkf92_trans`
+runs under `vmap` and `jit` in `train/tkf92_svi_bw.py`, where the rates are
+tracers: `float()` on one raises `ConcretizationTypeError` and a Python `if`
+decides nothing. A traced call therefore builds the matrix whatever the rates
+are, and `test_a_traced_rate_passes_through_unchecked` pins that hole open
+rather than leaving it to be mistaken for coverage. Every caller reaching these
+builders with concrete rates is covered, which is every caller that can be.
+
+**Rust panics where `tkf-core` is reached and returns `Err` where JavaScript
+is.** `refuse_lambda_above_mu` in `tkf-core/src/lib.rs` asserts, which is the
+opposite of `subst::GtrFactor::new`, and the difference is the source of the
+input: `S` and `pi` are read from data, while the rates come from an M-step
+that guarantees `mu > lambda`, so reaching the assert is a programming error.
+`tkf-wasm` is the one place rates arrive from outside, and `web/index.html`
+gives both inputs a `min` and **no `max`**, so an insertion rate above the
+deletion rate is one keystroke away. **A panic on the wasm32 target aborts the
+module**, which would leave the page with a dead instance rather than an error,
+so `PairModel::tkf91` and `::tkf92` became fallible and check first;
+`web/app.js` already wraps both construction sites in try/catch, so the user
+sees the message and the module stays usable. `tests/node.mjs` proves that
+against a real built module, which `cargo test` cannot reach.
+
+**No conformance vector covers lambda > mu**, in none of the 12 rate cases, so
+the refusal moved nothing: `--check` is clean at 985 cases over 14 suites. The
+behavior is pinned by native tests on both sides instead, which is the only
+option, a vector being a recorded value and the reference now declining to
+produce one.
+
+**Two trainers default to kappa exactly 1 and are untouched by this.**
+`tkf92_svi_bw.py:529` and `mixfrag_svi_bw.py:304` both default to
+`init_lam=0.05, init_mu=0.05`, build the joint matrix and floor the log at
+1e-30, so a caller who omits the inits gets a finite but meaningless first
+E-step. That is the equal-rate case, which is permitted, so refusing
+lambda > mu does not catch it. The one production caller passes fitted rates
+(`scripts/train_mixfrag_s.py:235`, `:382`), so it stays latent. Raised, not
+changed.
 
 ### NEVER revert to gradient ascent or line search M-steps
 

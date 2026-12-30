@@ -24,6 +24,61 @@ STATE_NAMES = ['S', 'M', 'I', 'D', 'E']
 N_STATES = 5
 
 
+def _refuse_lambda_above_mu(ins_rate, del_rate, who):
+    """Refuse lambda > mu in a model that assumes the equilibrium length distribution.
+
+    The joint Pair HMMs and the Singlet HMM all carry a `(1 - kappa)` factor
+    into End, kappa = lambda/mu being the success probability of the ancestor's
+    own geometric length distribution. Past kappa = 1 that factor goes negative:
+    measured at lambda=0.05, mu=0.03, t=1, `tkf91_trans` carries -0.6507 into
+    End, `tkf92_trans` and `mixfrag_trans` -0.6346, and
+    `mixfrag_singlet_trans` -0.6667. Every row still sums to 1, so nothing
+    downstream can tell the result from a distribution; it is a signed measure,
+    and a DP over it returns a number that looks like a probability and is not.
+
+    **lambda == mu is allowed.** There the factor is exactly zero rather than
+    negative, which is degenerate but representable: the End column vanishes,
+    the chain never terminates, and the DP returns log 0, which the reference
+    reports as its -1e30 sentinel. That is an honest answer to an improper
+    model, and the conformance vectors and the equal-rate tests depend on
+    getting it. The line is drawn where the entries actually go negative, so
+    the predicate is a strict `lambda > mu` with no epsilon.
+
+    **The transducer is not refused.** `tkf91_trans_cond` divides the geometric
+    prior out, has no kappa in it at all, and stays non-negative for every
+    kappa; alpha, beta and gamma are each in [0,1] for kappa up to 100. What
+    fails past kappa = 1 is the ancestor's equilibrium, not the process
+    conditioned on the ancestor, so the conditioned route stays open and is the
+    one to use in that regime, together with `m_step_indel_conditioned`.
+
+    **The check is concrete-only, by necessity.** `tkf92_trans` runs under
+    `vmap` and `jit` in `train/tkf92_svi_bw.py`, where the rates are tracers
+    and no value exists to compare: a Python `if` on one raises
+    `ConcretizationTypeError` rather than deciding anything. So a traced call
+    passes through unchecked. That is a real hole and it is the hole JAX
+    leaves; every caller that reaches these builders with concrete rates is
+    covered, which is every caller that can be.
+    """
+    try:
+        lam = float(ins_rate)
+        mu = float(del_rate)
+    except Exception:
+        # Traced, or not a scalar. Nothing to test.
+        return
+    if lam > mu:
+        raise ValueError(
+            f"{who}: the insertion rate exceeds the deletion rate "
+            f"(lambda={lam!r} > mu={mu!r}, kappa={lam / mu if mu else float('inf')!r}). "
+            f"This model assumes the ancestor's equilibrium length "
+            f"distribution, which is geometric with success probability "
+            f"1 - kappa, so past kappa = 1 it is a signed measure rather than "
+            f"a distribution and its End column goes negative. lambda == mu is "
+            f"permitted and gives a zero End column. For kappa > 1 use the "
+            f"ancestor-length-conditioned route instead: tkf91_trans_cond for "
+            f"the transducer and m_step_indel_conditioned for the rates."
+        )
+
+
 # --- TKF91 Pair HMM transition matrix ---
 
 def tkf91_trans(ins_rate, del_rate, t):
@@ -31,6 +86,7 @@ def tkf91_trans(ins_rate, del_rate, t):
 
     Row/col order: S, M, I, D, E.
     """
+    _refuse_lambda_above_mu(ins_rate, del_rate, "tkf91_trans")
     alpha = tkf_alpha(del_rate, t)
     beta = tkf_beta(ins_rate, del_rate, t)
     gamma = tkf_gamma(ins_rate, del_rate, t)
@@ -94,6 +150,7 @@ def tkf92_trans(ins_rate, del_rate, t, ext):
 
     Like TKF91 but M, I, D have fragment extension self-loops with probability ext.
     """
+    _refuse_lambda_above_mu(ins_rate, del_rate, "tkf92_trans")
     tau91 = tkf91_trans(ins_rate, del_rate, t)
     tau = jnp.zeros((5, 5))
 
@@ -149,6 +206,7 @@ def mixfrag_trans(ins_rate, del_rate, t, exts, weights):
     exts=[ext], weights=[1].  Each emitting row sums to 1 (the joint TKF91
     matrix is row-stochastic and the w_g collapse via sum_g w_g = 1).
     """
+    _refuse_lambda_above_mu(ins_rate, del_rate, "mixfrag_trans")
     exts = jnp.asarray(exts)
     weights = jnp.asarray(weights)
     tau91 = tkf91_trans(ins_rate, del_rate, t)            # 5x5 TKF91 base
@@ -186,6 +244,7 @@ def mixfrag_singlet_trans(ins_rate, del_rate, exts, weights):
     n ~ Geom(kappa), kappa = ins_rate/del_rate) by the same fragtype rule as
     the Pair HMM.  Each I_f row sums to 1.
     """
+    _refuse_lambda_above_mu(ins_rate, del_rate, "mixfrag_singlet_trans")
     exts = jnp.asarray(exts)
     weights = jnp.asarray(weights)
     kappa = tkf_kappa(ins_rate, del_rate)

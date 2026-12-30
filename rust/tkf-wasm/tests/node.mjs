@@ -169,3 +169,27 @@ if (failures > 0) {
   process.exit(1)
 }
 console.log(`all ${checks} checks passed against the built module`)
+
+// The Pair HMM refuses lambda > mu, and must do it as a thrown error rather
+// than an aborted module: `tkf-core` asserts the same precondition, and a panic
+// on the wasm32 target would leave the page with a dead instance. `web/app.js`
+// already wraps both construction sites in try/catch, so this is what the user
+// sees as a message instead of a hang.
+let refused = false
+try {
+  tkf.PairModel.tkf92(0.05, 0.03, 0.4, 0.674)
+} catch (e) {
+  refused = String(e.message || e).includes('exceeds the deletion rate')
+}
+check('tkf92 refuses lambda > mu as a catchable error', refused, refused)
+
+// Equal rates are degenerate but representable, so they build.
+const equal = tkf.PairModel.tkf92(0.05, 0.05, 0.4, 0.674)
+check('tkf92 accepts equal rates', equal.nStates === 5, equal.nStates)
+equal.free()
+
+// The module is still usable after a refusal, which is the whole point of
+// returning Err instead of panicking.
+const after = tkf.PairModel.tkf92(0.0311, 0.0317, 0.4, 0.674)
+check('the module still works after a refusal', after.nStates === 5, after.nStates)
+after.free()

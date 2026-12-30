@@ -329,12 +329,64 @@ pub fn tkf_gamma(ins_rate: f64, del_rate: f64, t: f64) -> f64 {
     numerator / ((1.0 + mr) * phi)
 }
 
+/// Refuse `lambda > mu` in a model that assumes the equilibrium length
+/// distribution.
+///
+/// The joint Pair HMMs carry a `(1 - kappa)` factor into End, kappa =
+/// lambda/mu being the success probability of the ancestor's own geometric
+/// length distribution. Past kappa = 1 that factor goes negative: at
+/// lambda=0.05, mu=0.03, t=1 the reference's `tkf91_trans` carries -0.6507
+/// into End and `tkf92_trans` -0.6346. Every row still sums to 1, so nothing
+/// downstream can tell the result from a distribution; it is a signed measure,
+/// and a DP over it returns a number that looks like a probability and is not.
+///
+/// **`lambda == mu` is allowed.** There the factor is exactly zero rather than
+/// negative, which is degenerate but representable: the End column vanishes
+/// and a DP over it finds no path, which `dp.rs` already refuses outright by
+/// its own zero-mass check. The conformance vectors and the equal-rate tests
+/// depend on getting that rather than a panic, so the predicate is a strict
+/// `lambda > mu` with no epsilon.
+///
+/// **The transducer is not refused.** `tkf91_trans_cond` divides the geometric
+/// prior out, has no kappa in it, and stays non-negative for every kappa, so
+/// what fails past kappa = 1 is the ancestor's equilibrium and not the process
+/// conditioned on the ancestor. That route stays open in exactly this regime,
+/// as does `m_step_indel_conditioned` in `tkf-train`.
+///
+/// This panics rather than returning a `Result`, which is the opposite of
+/// `subst::GtrFactor::new`, and the difference is the source of the input.
+/// `S` and `pi` are read from data and a caller can reasonably be handed a bad
+/// pair, so those are validated. The rates come from an M-step that
+/// guarantees `mu > lambda`, and `tkf-train`'s `m_step_indel` clamps kappa
+/// below 1 to keep it that way, so reaching here is a programming error.
+/// `tkf-wasm` is the one place rates arrive from outside; its inner layer
+/// checks them and returns `Err` before calling, because a panic on the wasm32
+/// target aborts the module.
+///
+/// # Panics
+///
+/// If `ins_rate > del_rate`.
+fn refuse_lambda_above_mu(ins_rate: f64, del_rate: f64, who: &str) {
+    assert!(
+        ins_rate <= del_rate,
+        "{who}: the insertion rate exceeds the deletion rate (lambda={ins_rate} \
+         > mu={del_rate}). This model assumes the ancestor's equilibrium length \
+         distribution, which is geometric with success probability 1 - kappa, so \
+         past kappa = 1 it is a signed measure rather than a distribution and its \
+         End column goes negative. lambda == mu is permitted and gives a zero End \
+         column. For kappa > 1 use the ancestor-length-conditioned route instead: \
+         tkf91_trans_cond for the transducer and m_step_indel_conditioned for the \
+         rates."
+    );
+}
+
 /// The TKF91 Pair HMM transition matrix.
 ///
 /// Rows S, M and I share a distribution; row D differs only in using
 /// `gamma` where the others use `beta`. Row E is absorbing and stays zero,
 /// which is the convention the reference uses.
 pub fn tkf91_trans(ins_rate: f64, del_rate: f64, t: f64) -> Trans {
+    refuse_lambda_above_mu(ins_rate, del_rate, "tkf91_trans");
     let alpha = tkf_alpha(del_rate, t);
     let beta = tkf_beta(ins_rate, del_rate, t);
     let gamma = tkf_gamma(ins_rate, del_rate, t);
@@ -387,6 +439,7 @@ pub fn tkf91_trans_cond(ins_rate: f64, del_rate: f64, t: f64) -> Trans {
 /// TKF91 distribution. The S row starts the first fragment and so is
 /// TKF91's unchanged.
 pub fn tkf92_trans(ins_rate: f64, del_rate: f64, t: f64, ext: f64) -> Trans {
+    refuse_lambda_above_mu(ins_rate, del_rate, "tkf92_trans");
     let tau91 = tkf91_trans(ins_rate, del_rate, t);
     let mut tau: Trans = [[0.0; 5]; 5];
 
@@ -521,4 +574,62 @@ mod tests {
             assert!(cond[src][E] > 0.0 && cond[src][E].is_finite());
         }
     }
+    #[test]
+    #[should_panic(expected = "the insertion rate exceeds the deletion rate")]
+    fn tkf91_refuses_lambda_above_mu() {
+        let _ = tkf91_trans(0.05, 0.03, 1.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "the insertion rate exceeds the deletion rate")]
+    fn tkf92_refuses_lambda_above_mu() {
+        let _ = tkf92_trans(0.05, 0.03, 1.0, 0.7);
+    }
+
+    /// kappa = 1 is degenerate but representable, so it is not refused.
+    ///
+    /// The End column is zero there rather than negative, and the conformance
+    /// vectors and the equal-rate tests depend on getting that matrix rather
+    /// than a panic. The predicate is a strict `lambda > mu` with no epsilon,
+    /// so one ulp either side falls on its own side of the line.
+    #[test]
+    fn equal_rates_are_allowed_and_end_is_zero() {
+        for &(lam, mu) in &[(0.05, 0.05), (0.03, 0.03), (1.0, 1.0)] {
+            for tau in [tkf91_trans(lam, mu, 1.0), tkf92_trans(lam, mu, 1.0, 0.7)] {
+                for (row, entries) in tau.iter().enumerate() {
+                    assert_eq!(
+                        entries[E], 0.0,
+                        "lambda = mu = {lam}: row {row} can still reach End"
+                    );
+                }
+                assert!(tau.iter().all(|r| r.iter().all(|v| v.is_finite())));
+            }
+        }
+        // One ulp below is admissible and must build.
+        let mu: f64 = 0.05;
+        let _ = tkf91_trans(f64::from_bits(mu.to_bits() - 1), mu, 1.0);
+    }
+
+    /// The transducer stays open in exactly the regime the Pair HMM refuses.
+    ///
+    /// `tkf91_trans_cond` divides the geometric prior out and carries no kappa,
+    /// so what fails past kappa = 1 is the ancestor's equilibrium rather than
+    /// the process conditioned on the ancestor. If this ever panics or goes
+    /// negative, the refusal above has become a dead end instead of a
+    /// redirection.
+    #[test]
+    fn the_transducer_is_not_refused() {
+        for &(lam, mu) in &[(0.05, 0.03), (0.05, 0.05), (0.03, 0.05), (5.0, 0.05)] {
+            let tau = tkf91_trans_cond(lam, mu, 1.0);
+            for (row, entries) in tau.iter().enumerate() {
+                for (col, &v) in entries.iter().enumerate() {
+                    assert!(
+                        v >= 0.0 && v.is_finite(),
+                        "lambda={lam}, mu={mu}: entry [{row}][{col}] is {v}"
+                    );
+                }
+            }
+        }
+    }
+
 }
