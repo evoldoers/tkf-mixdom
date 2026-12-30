@@ -143,7 +143,7 @@ Outside `jax/`, three directories carry the `tkf` CLI and what it dispatches to:
 
 ### Conformance vectors and the Rust port (stage 3, started December 2026)
 
-- `tkfmixdom/conformance/` — generates JSON vectors from the JAX reference (`python -m tkfmixdom.conformance.generate`): 586 cases in thirteen suites, with per-suite and per-field tolerances, plus a per-(suite, field) cross-build floor that `--check` alone applies. This line read "275 cases in five suites", which it has not been for some time: re-count rather than edit the number by hand. **The vectors are generated, never hand-edited**; `tests/level4_rigorous/test_conformance_vectors.py` regenerates and diffs them, so a numerics change surfaces as a changed vector file.
+- `tkfmixdom/conformance/` — generates JSON vectors from the JAX reference (`python -m tkfmixdom.conformance.generate`): 646 cases in thirteen suites, with per-suite and per-field tolerances, plus a per-(suite, field) cross-build floor that `--check` alone applies. This line read "275 cases in five suites", which it has not been for some time: re-count rather than edit the number by hand. **The vectors are generated, never hand-edited**; `tests/level4_rigorous/test_conformance_vectors.py` regenerates and diffs them, so a numerics change surfaces as a changed vector file.
 - `rust/` — the Rust workspace. `tkf-core` (BDI primitives, TKF91/TKF92 transition matrices) and `tkf-align` (emissions, banded anti-diagonal forward-backward, posteriors, expected transition counts) are done and conformant, both compile for the wasm32 target, and both read the vectors directly at `cargo test` time with no Python involved. `tkf-align` now has conformant Viterbi decoding (43 cases, score and exact path, including a `tied-match-states` case built to pin the lowest-index tie rule, since the TKF cases produce no ties) conformant MEA (16 cases: the pairwise DP, UPGMA, and the progressive merge end to end, with refinement) and the conformant consistency transform (9 cases). All four decoders of `fsa_anneal.py`'s progressive path are therefore ported; a checkpointed memory policy is not. **Compiling for wasm32 is not the same as producing a loadable module**: `tkf-core` and `tkf-align` declare no `[lib] crate-type`, so for them the wasm32 build emits `.rlib` files and no `.wasm` at all, and the `cargo build --target wasm32` step in CI checks only that the code holds no assumption that target breaks. **`tkf-wasm` is what emits the module** (added 2026-12-29): it declares `cdylib`, and `wasm-pack build` writes a 146 KB `.wasm` with a JavaScript loader and generated TypeScript. `tkf-gpu` has a batched `f32` forward-backward in WGSL and no decoders; its scale is a power of two per state, for a reason `rust/README.md` gives, and its device tests take turns because NVIDIA's driver can hang when one thread destroys a device another is working beside. `tkf-cli` is not started. `rust/README.md` has the detail.
   - **`tkf-train` holds the BDI sufficient statistics** (added 2026-12-29):
     `E[B]`, `E[D]`, `E[S]` from TKF91 counts and the same plus the
@@ -211,7 +211,15 @@ Outside `jax/`, three directories carry the `tkf` CLI and what it dispatches to:
       5e-10**, and away from it to 5e-13. The suite declares 1e-10, so the
       near-equal cases are compared under a tolerance tighter than the numbers
       themselves; `tkf-train` meets it everywhere else, and those cases get
-      `NEAR_EQUAL_ES_TOL`, which is **5e-10**.
+      `NEAR_EQUAL_ES_TOL`, which **rose from 5e-10 to 1e-9 on 2026-12-30**
+      when `delete-then-insert` was added. On
+      `near-equal-delete-then-insert` at |1-kappa| = 2e-5, against 300-digit
+      arithmetic, `tkf-train` is 5.20e-10 from the true E[S] and the reference
+      is 1.95e-10, erring in OPPOSITE directions, so their mutual gap is
+      6.66e-10. A tolerance comparing the two cannot be tighter than the sum of
+      their distances from truth. Both are at the identity's floor there and
+      neither is wrong; do not lower it again without re-measuring these cases
+      against exact arithmetic.
       `python/checks/near_equal_es_check.py` is the standard-library oracle
       that measures this, and CI runs it as a guard.
 
@@ -321,11 +329,44 @@ reproduced the true derivative, in one case to 1e-194 over 4,000 random draws.
 Catastrophic cancellation is the whole story, and the formulas are right. Say
 "precision" and not "bug" when describing them.
 
-Two remain. ∂log(1-γ)/∂μ and ∂log γ/∂μ cancel 1/μ against tα/Φ to reach an
-O(t²) answer; the Φ repair removed one factor of 1/μt from the loss, so it now
-goes as (μt)^-2 rather than (μt)^-3 (fitted p = 1.98 against 3.25) and the error
-first passes 100% at μt ≈ 3e-8 where it used to at 3e-6. And γ underflows to 0
-once (μ-λ)t is large, so `ratio_gam` saturates its guard.
+**One of the two remaining was repaired on 2026-12-30** (math-verifier
+reviewed). ∂log(1-γ)/∂μ and ∂log γ/∂μ cancelled 1/μ against tα/Φ to reach an
+O(t²) answer. That pair is `(Φ - μtα)/(μΦ)` exactly, and with m = μt the
+numerator is `m²(1 - (1+m)·R₂(-m))` for `R₂(x) = (e^x-1-x)/x²`, which is
+sympy-verified identically and carries no subtraction, so the pair is
+`μt²(1 - (1+m)R₂(-m))/Φ`. Worst relative error over μt from 1e-12 to 1e3 falls
+from **2.30e-06 to 1.22e-15** for the pair itself.
+
+**That fixes one of the entry's two cancellations and not both.** The entry is
+`P + dlog_beta_dm` with P the repaired pair, and those two are about +t/2 and
+-t/2 where their sum is O(t²), so a second cancellation remains. The identity
+is exact, and the apparent third route, `-t·R₂(u)·e^u/(r(1+mr))`, turns out to
+be `dlog_beta_dm` itself, so it offers nothing: `r' = r - R₂(u)` and
+`r' - r² = -R₂(u)e^u` reduce it to the expression already there. The entry's
+measured worst is now **2.9e-10** at λ=0.001, μ=0.002, t=1e-3, against 1.60e-08
+before. Combining P with `dlog_beta_dm` analytically has not been attempted. The closed form cancels at the other end,
+(1+m)R₂(-m) approaching 1 as m grows, so the two are seamed at m = 1; the seam
+is flat, 0.5 through 8 all giving 1.224e-15 and only m = 20 degrading to
+5.6e-15. Neither branch overflows outside its own region, so this `where`
+needs no clamp, unlike `_G_diff`.
+
+**A conformance case found it, and no earlier case could have.** The
+`delete-then-insert` count matrix (`n[S,D] = n[D,I] = n[I,E] = 1`, a genuine
+flow-conserving path) is the first vector in the suite to put any weight on the
+γ groups: γ is the probability of inserting after a deletion, and every other
+count matrix multiplies it by zero. At λ=0.001, μ=0.002, t=0.1 this entry was
+wrong by 1.60e-08 while every other entry of `score_derivatives` sat at machine
+precision, which carried a 2.00e-08 relative error into E[S], 200x the suite
+tolerance. It is now 1.07e-12. **Both the γ first and second derivatives were
+defective for want of a single vector**; when adding a suite, check which
+groups its cases actually weight.
+
+Still remaining: γ underflows to 0 once (μ-λ)t is large, so `ratio_gam`
+saturates its guard. Rewriting it as `m·r/N` with
+`N = -m·u·R₂(u) + m²(r - (1+mr)R₂(-m))`, which is cancellation-free, fixes the
+small-μt end (7.49e-08 to 3.04e-16 at μt = 2e-8) and does NOT fix large u
+(λ=0.9, μ=1, t=346 goes 9.41e+13 to 9.76e-01; λ=0.1, μ=1, t=100 stays at 1.0),
+because γ genuinely underflows there. Measured and not adopted.
 
 **Neither remaining repair is free, and both were tried and rejected on
 measurements.** Regrouping ∂log(1-γ)/∂μ as log r - log(1+μtr) - log φ fixes the
@@ -869,7 +910,8 @@ themselves.
 **`tkf-train` now evaluates the same closed forms** (`rust/tkf-train/src/scores.rs`),
 so the port no longer reproduces differentiation. That cut the worst
 Rust-against-reference disagreement about thirtyfold and let
-`NEAR_EQUAL_ES_TOL` fall from 3e-9 to 5e-10. `Jet` survives for the
+`NEAR_EQUAL_ES_TOL` fall from 3e-9 to 5e-10, where it stayed until the
+`delete-then-insert` cases took it to 1e-9 (above). `Jet` survives for the
 equal-rate second derivatives alone, and `tkf91_stats_from_counts` builds one
 only inside that branch.
 

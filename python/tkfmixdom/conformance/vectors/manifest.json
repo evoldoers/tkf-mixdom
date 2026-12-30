@@ -19,7 +19,7 @@
    "tolerance": 1e-12
   },
   "m_step_indel": {
-   "cases": 146,
+   "cases": 170,
    "tolerance": 1e-12
   },
   "mea": {
@@ -39,7 +39,7 @@
    "tolerance": 1e-13
   },
   "tkf91_stats": {
-   "cases": 72,
+   "cases": 84,
    "tolerance": 1e-10
   },
   "tkf91_trans": {
@@ -47,7 +47,7 @@
    "tolerance": 1e-13
   },
   "tkf92_stats": {
-   "cases": 144,
+   "cases": 168,
    "tolerance": 1e-10
   },
   "tkf92_trans": {

@@ -955,3 +955,100 @@ def test_log_one_minus_beta_matches_exact_arithmetic():
             assert rel < 1e-13, (
                 f'log_1mbeta {which} at mu={mu}, t={t}: {g!r} against '
                 f'{want!r}, {rel:.3e} relative')
+
+
+def test_the_gamma_mu_derivative_matches_exact_arithmetic():
+    """d log(1-gamma)/dmu and d log gamma/dmu, against 200-digit arithmetic.
+
+    The textbook form 1/mu + dlog_beta_dm - t*alpha/Phi cancels its first and
+    third terms as mu*t falls, Phi being about mu*t there, so the pair has to
+    reach an O(t^2) answer out of two O(1/mu) terms. It is (Phi - mu*t*alpha)
+    /(mu*Phi) exactly, whose numerator is m^2*(1 - (1+m)*R2(-m)) for m = mu*t,
+    and that form carries no subtraction.
+
+    This was the second of the two defects CLAUDE.md recorded as surviving. It
+    was found by the delete-then-insert conformance case, the first vector in
+    the suite to weight the gamma groups at all: at lambda=0.001, mu=0.002,
+    t=0.1 this entry was wrong by 1.60e-08 while every other entry of the table
+    sat at machine precision.
+    """
+    from mpmath import mp, mpf, expm1, exp, log
+    from tkfmixdom.jax.core.bdi import score_derivatives
+
+    mp.dps = 200
+
+    def truth(lam, mu, t, key):
+        L, T = mpf(lam), mpf(t)
+
+        def f(m):
+            Phi = -expm1(-m * T)
+            u = (m - L) * T
+            r = expm1(u) / u if u != 0 else mpf(1)
+            mr = m * T * r
+            gam = 1 - mr / ((1 + mr) * Phi)
+            return log(1 - gam) if key == 'log_1mgamma' else log(gam)
+
+        h = mpf(mu) * mpf('1e-60')
+        M = mpf(mu)
+        return (f(M + h) - f(M - h)) / (2 * h)
+
+    # Spans the seam at m = mu*t = 1 and four decades either side of it.
+    settings = ((0.001, 0.002, 0.1), (0.001, 0.002, 1e-3), (0.0311, 0.0317, 0.4),
+                (0.05, 0.05, 1e-4), (0.9, 1.0, 1.0), (0.9, 1.0, 2.0),
+                (0.05, 0.05, 20.0), (1.0, 2.0, 1e-5))
+    worst = 0.0
+    for lam, mu, t in settings:
+        got = score_derivatives(lam, mu, t)
+        for key in ('log_1mgamma', 'log_gamma'):
+            want = truth(lam, mu, t, key)
+            have = mpf(float(got[key][1]))
+            rel = float(abs(have - want) / abs(want))
+            worst = max(worst, rel)
+            assert rel < 1e-9, (
+                f'{key} d/dmu at lam={lam}, mu={mu}, t={t}: {float(have)!r} '
+                f'against {float(want)!r}, {rel:.3e} relative')
+    # Measured worst 2.9e-10, at lam=0.001, mu=0.002, t=1e-3. The bound is 1e-9
+    # rather than machine precision because the repair fixes ONE of the two
+    # cancellations in this entry and not both. Writing the entry as
+    # P + dlog_beta_dm, with P the repaired pair, the two are about +t/2 and
+    # -t/2 where their sum is O(t^2): the identity
+    # dlog_1mgamma_dm = P + dlog_beta_dm is exact (and the apparent third
+    # route, -t*R2(u)*e^u/(r(1+mr)), is dlog_beta_dm itself, so it offers
+    # nothing new), and the residual cancellation is in the mathematics rather
+    # than in the grouping. Combining P with dlog_beta_dm analytically would
+    # need a single expression for a quantity whose leading term cancels;
+    # nobody has done it. What the repair bought is the regime the project
+    # actually runs in: at the conformance case lam=0.001, mu=0.002, t=0.1 the
+    # entry went from 1.60e-08 to 8.7e-13, and E[S] with it from 2.00e-08 to
+    # 1.07e-12 relative.
+    assert worst < 1e-9, f'worst was {worst:.3e}'
+
+
+def test_the_gamma_mu_pair_is_finite_in_value_and_gradient():
+    """The seamed pair stays finite, both ways, over a wide grid.
+
+    `jnp.where` evaluates both sides, and this file has a history of a correct
+    value with a NaN gradient from the branch the forward pass discards
+    (`_G_diff`, fixed 2026-12-29). The claim for this seam is that no clamp is
+    needed, neither branch going out of range outside its own region: the
+    direct one tends to 1/mu - 1/mu and the series one to a 1/m^2 ratio. That
+    claim is only worth anything if the gradient is checked too.
+    """
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from tkfmixdom.jax.core.bdi import score_derivatives
+
+    def entry(mu, t, key, i):
+        return score_derivatives(0.5 * mu, mu, t)[key][i]
+
+    bad = []
+    for mu in np.logspace(-8, 8, 17):
+        for t in np.logspace(-8, 8, 17):
+            for key in ('log_1mgamma', 'log_gamma'):
+                g = float(jax.grad(entry, argnums=0)(float(mu), float(t), key, 1))
+                v = float(entry(float(mu), float(t), key, 1))
+                if not (np.isfinite(g) and np.isfinite(v)):
+                    bad.append((float(mu), float(t), key, v, g))
+    assert not bad, (
+        f'{len(bad)} of 578 cells non-finite, first five: {bad[:5]}')

@@ -266,6 +266,24 @@ COUNT_CASES = [
                      [0, 0, 0, 0, 0], [0, 0, 0, 3, 1], [0, 0, 0, 0, 0]]),
     ("empty", [[0, 0, 0, 0, 1], [0, 0, 0, 0, 0],
                [0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0]]),
+    # S -> D -> I -> E. The only case here with a Delete-to-Insert
+    # transition, and so the only one that puts any weight on the log gamma
+    # group: gamma is the probability of inserting after a deletion, and
+    # every other matrix above multiplies it by zero. That gap let a real
+    # defect survive a conformant port. The group's second derivatives were
+    # reached from log(1-gamma) by the chain rule until 2026-12-29, which
+    # carries a factor (1-gamma)/gamma ~ 2/s against a bracket cancelling to
+    # O(s) and so loses the answer as s = mu*t falls: 4.68e+02 relative at
+    # s = 1e-6, against 250-digit arithmetic. On this matrix at mu = 0.05,
+    # t = 1e-4 the old route moves E[S] by 2.86e-06 relative, 2800x the
+    # suite's tolerance, so these cases would have caught it.
+    #
+    # It conserves flow, which the equal-rate limit requires: inflow equals
+    # outflow at each of M (0), I (1) and D (1), because it is a genuine
+    # single path and not a hand-made matrix.
+    ("delete-then-insert", [[0, 0, 0, 1, 0], [0, 0, 0, 0, 0],
+                            [0, 0, 0, 0, 1], [0, 0, 1, 0, 0],
+                            [0, 0, 0, 0, 0]]),
 ]
 
 

@@ -825,7 +825,40 @@ def _score_derivatives_general(ins_rate, del_rate, t):
     # ∂log β/∂λ with the 1/λ removed. Taken from `beta_dl_regular` rather than
     # by subtracting, which would cancel to nothing for small λ.
     dlog_1mgamma_dl = beta_dl_regular
-    dlog_1mgamma_dm = 1.0 / del_rate + dlog_beta_dm - t * alpha / Phi_safe
+
+    # The μ-derivative's 1/μ and tα/Φ cancel: Φ is about μt for small μt, so
+    # tα/Φ is about 1/μ and the pair has to reach an O(t²) answer out of two
+    # O(1/μ) terms. Their difference is (Φ - μtα)/(μΦ) exactly, and with
+    # m = μt the numerator is
+    #
+    #     Φ - mα = m²(1 - (1+m)·R₂(-m)),    R₂(x) = (e^x - 1 - x)/x²,
+    #
+    # which is sympy-verified identically and formed without a subtraction,
+    # `_expm1_ratio2` being the helper the β derivatives already use. Dividing
+    # m²/μ gives μt², so the pair is μt²(1 - (1+m)R₂(-m))/Φ.
+    #
+    # This was the second of the two defects CLAUDE.md recorded as surviving.
+    # Against 250-digit arithmetic over μt from 1e-12 to 1e3 the pair's worst
+    # relative error falls from **2.30e-06 to 1.22e-15**, and at μt = 1e-10 from
+    # 2.30e-06 to 1.13e-17. It was found by the `delete-then-insert`
+    # conformance case, which is the first vector to put any weight on the γ
+    # groups at all: at λ=0.001, μ=0.002, t=0.1 this entry was wrong by 1.60e-08
+    # while every other entry of the table sat at machine precision, and that
+    # carried a 2.00e-08 relative error into E[S].
+    #
+    # The closed form cancels at the OTHER end, `(1+m)R₂(-m)` approaching 1 as m
+    # grows, so the two are seamed at m = 1. The seam is flat: anywhere from 0.5
+    # to 8 gives the same 1.224e-15 worst case, and only past m = 20 does it
+    # degrade (5.6e-15). Neither branch overflows outside its own region, the
+    # direct one tending to 1/μ - 1/μ and the series one to 1/m², so unlike
+    # `_G_diff` this `where` needs no clamp to keep the discarded side in range.
+    m_mu = del_rate * t
+    pair_series = del_rate * t * t * (
+        1.0 - (1.0 + m_mu) * _expm1_ratio2(-m_mu)) / Phi_safe
+    pair_direct = 1.0 / del_rate - t * alpha / Phi_safe
+    mu_pair = jnp.where(m_mu <= 1.0, pair_series, pair_direct)
+
+    dlog_1mgamma_dm = mu_pair + dlog_beta_dm
 
     # log γ = -(1-γ)/γ * d log(1-γ).
     #
