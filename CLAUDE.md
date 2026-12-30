@@ -211,15 +211,32 @@ Outside `jax/`, three directories carry the `tkf` CLI and what it dispatches to:
       5e-10**, and away from it to 5e-13. The suite declares 1e-10, so the
       near-equal cases are compared under a tolerance tighter than the numbers
       themselves; `tkf-train` meets it everywhere else, and those cases get
-      `NEAR_EQUAL_ES_TOL`, which **rose from 5e-10 to 1e-9 on 2026-12-30**
-      when `delete-then-insert` was added. On
-      `near-equal-delete-then-insert` at |1-kappa| = 2e-5, against 300-digit
-      arithmetic, `tkf-train` is 5.20e-10 from the true E[S] and the reference
-      is 1.95e-10, erring in OPPOSITE directions, so their mutual gap is
-      6.66e-10. A tolerance comparing the two cannot be tighter than the sum of
-      their distances from truth. Both are at the identity's floor there and
-      neither is wrong; do not lower it again without re-measuring these cases
-      against exact arithmetic.
+      `NEAR_EQUAL_ES_TOL`, which is **5e-10** and stays there.
+
+      **One case needs more and gets it by name**, not by raising the shared
+      constant: `NEAR_EQUAL_ES_GAMMA_TOL` is 1e-9 and applies to the three
+      `near-equal-delete-then-insert` cases listed in `WIDE_ES_CASES`. Raising
+      the shared one would have loosened every other near-equal case in both
+      suites to buy the one, which is the shape of defect this repository has
+      already shipped and fixed once in `CROSS_BUILD_FLOOR`.
+      `the_wide_es_exception_is_not_stale` fails if a listed name matches no
+      case, because a first draft of that list carried an `-ext0.9` case that
+      does not exist and nothing would have reported it.
+
+      Measured in one run against 300-digit arithmetic, true E[S] =
+      0.93103330168747011: `tkf-train` is **4.8418e-10 below** it, the reference
+      **1.8195e-10 above**, and those sum to **6.6613e-10**, which equals the
+      measured difference between the two to 1e-25. All three are absolute,
+      which is what the Rust comparison uses where |E[S]| < 1; relatively they
+      are 5.2005e-10, 1.9543e-10 and 7.1548e-10. **Quote these in one unit or
+      not at all**: an earlier version of this entry gave the gap as absolute
+      and the two distances as relative, so its three numbers did not add up,
+      and the lambda session caught the arithmetic rather than the reasoning.
+      Neither side is wrong; a tolerance comparing two implementations cannot be
+      tighter than the sum of their distances from truth. Storing the 300-digit
+      value in the vector and holding each side to truth would be better, a
+      mutual tolerance being unable to say which side moved; deferred, not
+      rejected.
       `python/checks/near_equal_es_check.py` is the standard-library oracle
       that measures this, and CI runs it as a guard.
 
@@ -910,8 +927,8 @@ themselves.
 **`tkf-train` now evaluates the same closed forms** (`rust/tkf-train/src/scores.rs`),
 so the port no longer reproduces differentiation. That cut the worst
 Rust-against-reference disagreement about thirtyfold and let
-`NEAR_EQUAL_ES_TOL` fall from 3e-9 to 5e-10, where it stayed until the
-`delete-then-insert` cases took it to 1e-9 (above). `Jet` survives for the
+`NEAR_EQUAL_ES_TOL` fall from 3e-9 to 5e-10, where it remains; the
+`delete-then-insert` cases get a named 1e-9 exception instead (above). `Jet` survives for the
 equal-rate second derivatives alone, and `tkf91_stats_from_counts` builds one
 only inside that branch.
 
