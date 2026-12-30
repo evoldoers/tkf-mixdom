@@ -36,7 +36,7 @@ class StoIndex:
             self._offsets = None
             with gzip.open(filepath, 'rt') as f:
                 for line in f:
-                    line = line.rstrip('\n')
+                    line = line.strip()
                     if not line or line.startswith('#') or line.startswith('//'):
                         continue
                     parts = line.split(None, 1)
@@ -56,7 +56,7 @@ class StoIndex:
                     if line[0:1] in (b'#', b'/', b'\n', b'\r'):
                         continue
                     # Sequence line: "NAME/range  SEQUENCE"
-                    stripped = line.rstrip(b'\n\r')
+                    stripped = line.rstrip()
                     parts = stripped.split(None, 1)
                     if len(parts) == 2:
                         name = parts[0].decode('ascii', errors='replace')

@@ -47,9 +47,12 @@ import numpy as np
 # JAX-free helpers shared with the TKF92 builder (importing this module does NOT
 # import jax, so it is safe for spawn/fork multiprocessing workers).
 from .build_tkf92_cherry_counts import (
-    AA, AA_TO_IDX, GAP_CHARS, TAU_MIN, TAU_MAX,
-    geom_bin_edges, discretize_tau, parse_stockholm, parse_newick,
-    extract_cherries, _family_paths,
+    AA, TAU_MIN, TAU_MAX,
+    geom_bin_edges, discretize_tau, parse_newick,
+    extract_cherries, _family_paths, require_current_rule,
+)
+from tkfmixdom.jax.util.training_alignment import (
+    RESIDUE_RULE, has_wildcard, parse_stockholm, row_codes,
 )
 
 # scalars[:, 0]=start-with-match, [:, 1]=end-with-match, [:, 2]=empty cherry.
@@ -143,27 +146,11 @@ def count_cherry_mixfrag(
         cur_kind = None
         cur_k = cur_del = cur_ins = 0
 
-    for ca, cb in zip(seq_a, seq_b):
-        ca_gap = ca in GAP_CHARS
-        cb_gap = cb in GAP_CHARS
-        if ca_gap and cb_gap:
+    for ai, bi in zip(row_codes(seq_a).tolist(), row_codes(seq_b).tolist()):
+        if ai < 0 and bi < 0:
             continue
-        if not ca_gap and not cb_gap:
-            ai = AA_TO_IDX.get(ca.upper())
-            bi = AA_TO_IDX.get(cb.upper())
-            if ai is None or bi is None:
-                continue
-            t = 'M'
-        elif ca_gap and not cb_gap:                    # insertion (descendant)
-            bi = AA_TO_IDX.get(cb.upper())
-            if bi is None:
-                continue
-            t = 'I'
-        else:                                          # deletion (ancestral)
-            ai = AA_TO_IDX.get(ca.upper())
-            if ai is None:
-                continue
-            t = 'D'
+        # insertion: descendant only; deletion: ancestor only
+        t = 'M' if ai >= 0 and bi >= 0 else 'I' if ai < 0 else 'D'
 
         if first_type is None:
             first_type = t
@@ -240,7 +227,7 @@ def process_family(args) -> dict:
     edges, centers = geom_bin_edges(n_tau_bins, TAU_MIN, TAU_MAX)
 
     try:
-        seqs = parse_stockholm(str(msa_path))
+        seqs = dict(zip(*parse_stockholm(str(msa_path))))
     except Exception as e:
         return {"family": family, "status": "parse_msa_error", "error": str(e)}
     if len(seqs) < 2:
@@ -254,6 +241,12 @@ def process_family(args) -> dict:
         return {"family": family, "status": "parse_tree_error", "error": str(e)}
     if not cherries:
         return {"family": family, "status": "no_cherries"}
+    # A cherry with a refused sequence goes before the cap, so it takes no place.
+    n_cherries = len(cherries)
+    wild = {name for name, row in seqs.items() if has_wildcard(row)}
+    cherries = [c for c in cherries if c[0] not in wild and c[1] not in wild]
+    n_refused = n_cherries - len(cherries)
+
     if max_pairs is not None:
         cherries = cherries[:max_pairs]              # smallest-tau first
 
@@ -284,7 +277,9 @@ def process_family(args) -> dict:
         n_used += 1
 
     if n_used == 0:
-        return {"family": family, "status": "no_usable_cherries"}
+        out_path.unlink(missing_ok=True)    # what an earlier run counted
+        return {"family": family, "status": "no_usable_cherries",
+                "n_refused": n_refused}
 
     mr_idx, mr_val = _dict_to_coords(match_run, 2)
     gm_idx, gm_val = _dict_to_coords(gap_to_match, 3)
@@ -302,9 +297,10 @@ def process_family(args) -> dict:
         n_tau_bins=np.int64(n_tau_bins),
         n_pairs=np.int64(n_used),
         family=np.array(family),
+        residue_rule=np.array(RESIDUE_RULE),
     )
     return {"family": family, "status": "ok", "n_pairs": n_used,
-            "n_skipped": n_skipped, "n_match": tot_m,
+            "n_skipped": n_skipped, "n_refused": n_refused, "n_match": tot_m,
             "n_insert": tot_i, "n_delete": tot_d}
 
 
@@ -325,6 +321,7 @@ def load_family_counts(path) -> dict:
         "tau_edges": z["tau_edges"],
         "n_tau_bins": int(z["n_tau_bins"]),
         "n_pairs": int(z["n_pairs"]),
+        "residue_rule": str(z["residue_rule"]) if "residue_rule" in z else None,
     }
     out["match_run"] = {tuple(int(x) for x in k): int(v)
                         for k, v in zip(z["match_run_idx"], z["match_run_val"])}
@@ -341,6 +338,9 @@ def aggregate_counts(paths) -> dict:
     agg = None
     for p in paths:
         f = load_family_counts(p)
+        if agg is not None and f["residue_rule"] != agg["residue_rule"]:
+            raise ValueError(f"{p} was counted under another rule for wildcards "
+                             f"than {paths[0]}; count one of them again")
         if agg is None:
             agg = {
                 "match_counts": f["match_counts"].astype(np.int64).copy(),
@@ -348,6 +348,7 @@ def aggregate_counts(paths) -> dict:
                 "scalars": f["scalars"].astype(np.int64).copy(),
                 "tau_centers": f["tau_centers"], "tau_edges": f["tau_edges"],
                 "n_tau_bins": f["n_tau_bins"], "n_pairs": 0,
+                "residue_rule": f["residue_rule"],
                 "match_run": {}, "gap_to_match": {}, "gap_to_end": {},
             }
         agg["match_counts"] += f["match_counts"]
@@ -417,15 +418,20 @@ def main():
              args.n_tau_bins, args.max_pairs_per_fam, not args.no_resume)
             for fam in families]
 
+    if not args.no_resume:
+        require_current_rule(families, out_dir)
+
     t0 = time.time()
     status_counts: dict = {}
     total_pairs = 0
+    total_refused = 0
 
     def _accumulate(res):
-        nonlocal total_pairs
+        nonlocal total_pairs, total_refused
         status_counts[res["status"]] = status_counts.get(res["status"], 0) + 1
         if res["status"] == "ok":
             total_pairs += res.get("n_pairs", 0)
+        total_refused += res.get("n_refused", 0)
 
     def _progress(i):
         el = time.time() - t0
@@ -451,8 +457,8 @@ def main():
 
     elapsed = time.time() - t0
     print(f"\n[done] wallclock={elapsed:.1f}s ({elapsed/60:.2f} min)", flush=True)
-    print(f"[done] total cherries: {total_pairs}; status={status_counts}",
-          flush=True)
+    print(f"[done] total cherries: {total_pairs}; refused for a wildcard: "
+          f"{total_refused}; status={status_counts}", flush=True)
 
 
 if __name__ == "__main__":

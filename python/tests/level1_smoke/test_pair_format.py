@@ -11,7 +11,8 @@ Tests:
 
 import json
 import os
-import tempfile
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -205,202 +206,84 @@ class TestConsistencyWithMSA:
 # End-to-end: precompile + load on real Pfam families
 # ============================================================
 
-PFAM_DIR = os.path.join(os.path.dirname(__file__), '..', 'pfam')
+FIXTURES = os.path.join(os.path.dirname(__file__), '..', 'fixtures')
+FAMILIES = ['PF00014', 'PF00018', 'PF00046']
 
 
-@pytest.mark.skipif(
-    not os.path.exists(os.path.join(PFAM_DIR, 'PF00001.sto')),
-    reason='Pfam test data not available'
-)
-class TestPrecompileAndLoad:
-    """Test precompile_pairs and PairDataLoader on real Pfam families."""
+@pytest.fixture(scope='module')
+def shards(tmp_path_factory):
+    """Shards of three small families, made by the script's command line."""
+    pytest.importorskip('zstandard')
+    out = str(tmp_path_factory.mktemp('shards'))
+    subprocess.run(
+        [sys.executable, '-m', 'tkfmixdom.scripts.precompile_pairs',
+         '--msa-dir', FIXTURES, '--families', ','.join(FAMILIES),
+         '--pairs-per-shard', '40', '--out', out],
+        check=True, capture_output=True, text=True)
+    return out
 
-    def _get_reference_pairs(self, msa_file):
-        """Get pairs the same way train_pfam does, for comparison."""
-        import sys
-        sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
-        from tkfmixdom.scripts.precompile_pairs import (
-            parse_stockholm, _aligned_pair_to_int_arrays,
-            alignment_to_states_pure, select_cherries, p_distance,
-            pdist_to_evo_time, _aa_composition, ungap, AA_TO_IDX
-        )
 
-        names, seqs = parse_stockholm(msa_file)
-        n = len(seqs)
-        if n < 2:
-            return []
+def test_shards_hold_every_pair_both_ways(shards):
+    from tkfmixdom.jax.simulate.msa import alignment_to_states
+    from tkfmixdom.jax.util.pair_loader import PairStream
+    from tkfmixdom.jax.util.training_alignment import (
+        RESIDUE_RULE, aligned_pair, cherry_pairs, parse_stockholm)
 
-        if n <= 50:
-            def dist_fn(i, j, _seqs=seqs):
-                return p_distance(_seqs[i], _seqs[j])
-        else:
-            comps = np.array([_aa_composition(ungap(s)) for s in seqs])
-            def dist_fn(i, j, _c=comps):
-                return float(np.sum((_c[i] - _c[j]) ** 2))
+    want = []
+    for fam in FAMILIES:
+        _, rows = parse_stockholm(os.path.join(FIXTURES, fam + '.sto.gz'))
+        for i, j, t in cherry_pairs(rows)[0]:
+            a, b = aligned_pair(rows[i], rows[j])
+            for anc, desc in ((a, b), (b, a)):
+                states, x, y = alignment_to_states(anc, desc)
+                want.append((fam, rle_encode(states), [int(c) for c in x],
+                             [int(c) for c in y], round(t, 6)))
 
-        cherries = select_cherries(n, dist_fn)
-        pairs = []
-        for idx1, idx2 in cherries:
-            aln_i, aln_j = _aligned_pair_to_int_arrays(seqs[idx1], seqs[idx2])
-            if len(aln_i) == 0:
-                continue
-            states, anc_chars, desc_chars = alignment_to_states_pure(aln_i, aln_j)
-            if not states:
-                continue
-            pd = p_distance(seqs[idx1], seqs[idx2])
-            t_est = pdist_to_evo_time(pd)
-            pairs.append((states, anc_chars, desc_chars, t_est))
-            # Reverse direction
-            rev_states, rev_anc, rev_desc = alignment_to_states_pure(aln_j, aln_i)
-            pairs.append((rev_states, rev_anc, rev_desc, t_est))
-        return pairs
+    with open(os.path.join(shards, 'manifest.json')) as f:
+        manifest = json.load(f)
+    assert manifest['complete'] and manifest['n_families'] == len(FAMILIES)
+    assert manifest['source']['residue_rule'] == RESIDUE_RULE
+    assert manifest['source']['n_refused_sequences'] == 0
+    assert len(manifest['shard_files']) > 1
 
-    def test_precompile_three_families(self):
-        """Precompile 3 families and verify round-trip correctness."""
-        import subprocess
-        with tempfile.TemporaryDirectory() as tmpdir:
-            result = subprocess.run(
-                [
-                    'python', 'precompile_pairs.py',
-                    '--msa-dir', 'pfam/',
-                    '--families', 'PF00001,PF00002,PF00003',
-                    '--out', tmpdir,
-                ],
-                capture_output=True, text=True,
-                cwd=os.path.join(os.path.dirname(__file__), '..'),
-                env={**os.environ, 'JAX_PLATFORMS': 'cpu'},
-            )
-            assert result.returncode == 0, f"precompile failed:\n{result.stderr}"
+    stream = PairStream(shards)
+    records = [r for name in manifest['shard_files'] for r in stream._read_shard(name)]
+    assert all(validate_record(r) == (True, '') for r in records)
+    got = [(r['fam'], r['a'], decode_pair(r)[3], decode_pair(r)[4], r['t'])
+           for r in records]
+    assert len(got) == manifest['n_pairs']
+    assert sorted(got) == sorted(want)
 
-            # Check manifest
-            manifest_path = os.path.join(tmpdir, 'manifest.json')
-            assert os.path.exists(manifest_path)
-            with open(manifest_path) as f:
-                manifest = json.load(f)
 
-            assert manifest['n_pairs'] > 0
-            assert manifest['n_families'] > 0
-            assert len(manifest['shard_files']) > 0
+def test_workers_make_the_same_shards(shards, tmp_path):
+    from tkfmixdom.jax.util.pair_loader import PairStream
 
-            # Verify shard files exist and are valid zstd
-            import zstandard as zstd
-            total_records = 0
-            for shard_name in manifest['shard_files']:
-                shard_path = os.path.join(tmpdir, shard_name)
-                assert os.path.exists(shard_path), f"Missing shard: {shard_name}"
-                with open(shard_path, 'rb') as f:
-                    compressed = f.read()
-                dctx = zstd.ZstdDecompressor()
-                data = dctx.decompress(compressed)
-                lines = data.decode('utf-8').strip().split('\n')
-                for line in lines:
-                    rec = json.loads(line)
-                    ok, msg = validate_record(rec)
-                    assert ok, f"Invalid record: {msg}"
-                    total_records += 1
+    subprocess.run(
+        [sys.executable, '-m', 'tkfmixdom.scripts.precompile_pairs',
+         '--msa-dir', FIXTURES, '--families', ','.join(FAMILIES),
+         '--workers', '2', '--out', str(tmp_path)],
+        check=True, capture_output=True, text=True)
 
-            assert total_records == manifest['n_pairs']
+    def records(out):
+        stream = PairStream(str(out))
+        return sorted(json.dumps(r, sort_keys=True) for name in stream.shard_files
+                      for r in stream._read_shard(name))
+    assert records(tmp_path) == records(shards)
 
-    def test_round_trip_matches_direct(self):
-        """Verify encoded/decoded pairs match direct Stockholm parsing."""
-        import subprocess
-        with tempfile.TemporaryDirectory() as tmpdir:
-            subprocess.run(
-                [
-                    'python', 'precompile_pairs.py',
-                    '--msa-dir', 'pfam/',
-                    '--families', 'PF00001',
-                    '--out', tmpdir,
-                ],
-                capture_output=True, text=True,
-                cwd=os.path.join(os.path.dirname(__file__), '..'),
-                env={**os.environ, 'JAX_PLATFORMS': 'cpu'},
-            )
 
-            # Load precompiled records
-            import zstandard as zstd
-            with open(os.path.join(tmpdir, 'manifest.json')) as f:
-                manifest = json.load(f)
+def test_pair_data_loader(shards):
+    """PairDataLoader yields every pair, in batches of one bin size."""
+    from tkfmixdom.jax.util.padding import pad_to_training_bin
+    from tkfmixdom.jax.util.pair_loader import PairDataLoader
 
-            precompiled = []
-            for shard_name in manifest['shard_files']:
-                with open(os.path.join(tmpdir, shard_name), 'rb') as f:
-                    compressed = f.read()
-                data = zstd.ZstdDecompressor().decompress(compressed)
-                for line in data.decode('utf-8').strip().split('\n'):
-                    rec = json.loads(line)
-                    _, _, states, anc_chars, desc_chars, t_est, *_ = decode_pair(rec)
-                    precompiled.append((states, anc_chars, desc_chars, t_est))
-
-            # Get reference pairs
-            msa_file = os.path.join(PFAM_DIR, 'PF00001.sto')
-            reference = self._get_reference_pairs(msa_file)
-
-            assert len(precompiled) == len(reference), \
-                f"Pair count mismatch: {len(precompiled)} vs {len(reference)}"
-
-            # Sort both by (t_est, states) for comparison
-            def sort_key(p):
-                return (round(p[3], 6), str(p[0]), str(p[1]), str(p[2]))
-
-            precompiled_sorted = sorted(precompiled, key=sort_key)
-            reference_sorted = sorted(reference, key=sort_key)
-
-            for i, (pre, ref) in enumerate(
-                    zip(precompiled_sorted, reference_sorted)):
-                assert pre[0] == ref[0], f"Pair {i}: states differ"
-                assert pre[1] == ref[1], f"Pair {i}: anc_chars differ"
-                assert pre[2] == ref[2], f"Pair {i}: desc_chars differ"
-                assert abs(pre[3] - ref[3]) < 1e-5, \
-                    f"Pair {i}: t_est differ: {pre[3]} vs {ref[3]}"
-
-    def test_pair_data_loader(self):
-        """Test PairDataLoader yields correct batches grouped by bin size."""
-        import subprocess
-        from tkfmixdom.jax.util.pair_loader import PairDataLoader
-        from tkfmixdom.jax.util.padding import pad_to_bin
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            subprocess.run(
-                [
-                    'python', 'precompile_pairs.py',
-                    '--msa-dir', 'pfam/',
-                    '--families', 'PF00001,PF00002,PF00003',
-                    '--out', tmpdir,
-                ],
-                capture_output=True, text=True,
-                cwd=os.path.join(os.path.dirname(__file__), '..'),
-                env={**os.environ, 'JAX_PLATFORMS': 'cpu'},
-            )
-
-            loader = PairDataLoader(tmpdir, batch_size=8, seed=123)
-            stats = loader.stats()
-            assert stats['n_pairs'] > 0
-
-            total_pairs = 0
-            for batch in loader:
-                assert 'states_list' in batch
-                assert 'anc_chars_list' in batch
-                assert 'desc_chars_list' in batch
-                assert 't_est' in batch
-                assert 'bin_size' in batch
-                assert 'lengths' in batch
-
-                bs = len(batch['states_list'])
-                assert bs <= 8
-                assert bs == len(batch['anc_chars_list'])
-                assert bs == len(batch['desc_chars_list'])
-                assert bs == len(batch['t_est'])
-
-                # All items in this batch should map to the same bin
-                for length in batch['lengths']:
-                    assert pad_to_bin(length) == batch['bin_size']
-
-                # Verify states are valid
-                for states in batch['states_list']:
-                    assert all(s in (M_STATE, I_STATE, D_STATE) for s in states)
-
-                total_pairs += bs
-
-            # Total pairs yielded should match manifest
-            assert total_pairs == stats['n_pairs']
+    loader = PairDataLoader(shards, batch_size=8, seed=123)
+    total = 0
+    for batch in loader:
+        n = len(batch['states_list'])
+        assert 0 < n <= 8
+        for key in ('anc_chars_list', 'desc_chars_list', 't_est', 'lengths'):
+            assert len(batch[key]) == n
+        assert batch['lengths'] == [len(s) for s in batch['states_list']]
+        assert {pad_to_training_bin(k) for k in batch['lengths']} == {batch['bin_size']}
+        total += n
+    assert total == loader.stats()['n_pairs'] > 0

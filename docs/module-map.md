@@ -11,9 +11,9 @@ meant to match one.
 
 | | |
 |---|---|
-| Python modules | 141 |
-| Python test files | 148 |
-| Python test definitions | 1925 |
+| Python modules | 142 |
+| Python test files | 149 |
+| Python test definitions | 1947 |
 | Rust crates | 5 |
 | Rust test definitions | 182 |
 
@@ -237,6 +237,7 @@ Timing, shared helpers.
 | `precision.py` | Double precision for functions that promise it. |
 | `sto_index.py` | Fast random-access to Stockholm alignment sequences via byte-offset index. |
 | `timing.py` | Timing and benchmarking infrastructure. |
+| `training_alignment.py` | How every training reader turns an alignment into residues and cherry pairs. |
 
 ### `tkfmixdom/models/`
 
@@ -292,7 +293,7 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 
 ### `tests/level1_smoke/`
 
-29 files, 224 test definitions.
+30 files, 246 test definitions.
 
 | File | Tests |
 |---|---|
@@ -323,6 +324,7 @@ Six levels; `python/tests/TESTING.md` explains what each is for.
 | `test_round_robin_pairs.py` | 4 |
 | `test_t_grad_phase5b.py` | 10 |
 | `test_train_pfam_loads_mixdom2_warm_init.py` | 2 |
+| `test_training_alignment.py` | 22 |
 | `test_unit_normalized_warning.py` | 4 |
 | `test_wildcard.py` | 8 |
 

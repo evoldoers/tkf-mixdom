@@ -80,7 +80,6 @@ from jax.scipy.linalg import expm
 # ============================================================
 AMINO_ACIDS = "ACDEFGHIKLMNPQRSTVWY"
 AA = len(AMINO_ACIDS)  # 20
-AA_TO_IDX = {a: i for i, a in enumerate(AMINO_ACIDS)}
 BOS_IDX = AA       # 20
 EOS_IDX = AA + 1   # 21
 VOCAB = AA + 2     # 22
@@ -118,6 +117,9 @@ TAU_MAX = 10.0
 # `tkfmixdom.jax.core.ctmc.build_rate_matrix_unit_normalized` — see
 # that function's docstring for why callers should usually NOT use it.
 # ============================================================
+from tkfmixdom.jax.util.training_alignment import (
+    RESIDUE_RULE, aligned_pair, cherry_pairs, parse_stockholm, row_codes,
+)
 from tkfmixdom.jax.distill.maraschino import (
     _PAML_ORDER, _PAML_TO_ALPHA, _LG_S_LOWER, _LG_PI,
     _lower_tri_to_sym, get_lg08,
@@ -230,73 +232,6 @@ from tkfmixdom.jax.distill.maraschino import (
 # Part A: Parse Stockholm MSAs, extract cherries, count adjacencies
 # ============================================================
 
-def parse_stockholm(filepath):
-    """Parse a Stockholm alignment file (plain or gzipped). Returns dict {name: aligned_sequence}."""
-    import gzip
-    seqs = {}
-    opener = gzip.open if filepath.endswith('.gz') else open
-    with opener(filepath, 'rt') as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith('#') or line.startswith('//'):
-                continue
-            parts = line.split()
-            if len(parts) >= 2:
-                name, seq = parts[0], parts[1]
-                if name in seqs:
-                    seqs[name] += seq
-                else:
-                    seqs[name] = seq
-    return seqs
-
-
-def aa_composition(seq):
-    """Compute amino acid composition vector (20-dim) from ungapped sequence."""
-    comp = np.zeros(AA)
-    for c in seq:
-        if c in AA_TO_IDX:
-            comp[AA_TO_IDX[c]] += 1
-    total = comp.sum()
-    if total > 0:
-        comp /= total
-    return comp
-
-
-def ungap(seq):
-    """Remove gap characters from sequence."""
-    return ''.join(c for c in seq if c in AA_TO_IDX)
-
-
-def p_distance(seq1, seq2):
-    """Compute p-distance between two aligned sequences (fraction of mismatches at aligned positions)."""
-    matches = 0
-    mismatches = 0
-    for a, b in zip(seq1, seq2):
-        if a in AA_TO_IDX and b in AA_TO_IDX:
-            if a == b:
-                matches += 1
-            else:
-                mismatches += 1
-    total = matches + mismatches
-    if total == 0:
-        return 1.0
-    return mismatches / total
-
-
-def pdist_to_evo_time(pdist, alpha_gamma=1.0, n_classes=4):
-    """Convert p-distance to evolutionary time using gamma-corrected Poisson model.
-    t = -alpha * log(1 - pdist/alpha_correction) approximately.
-    For amino acids, use a simple correction.
-    """
-    if pdist >= 0.95:
-        return 5.0  # cap at high distance
-    # Simple Poisson correction: t = -log(1 - pdist * 20/19)
-    corrected = 1.0 - pdist * (AA / (AA - 1.0))
-    if corrected <= 0.01:
-        return 5.0
-    return -np.log(corrected)
-
-
 def estimate_evo_time_lg(seq1, seq2, n_classes=4, alpha_gamma=1.0):
     """Estimate evolutionary time from pairwise alignment using LG08 + gamma.
     Uses grid search over t for simplicity.
@@ -318,10 +253,7 @@ def estimate_evo_time_lg(seq1, seq2, n_classes=4, alpha_gamma=1.0):
     rates = rates / rates.mean()
 
     # Collect aligned pairs
-    pairs = []
-    for a, b in zip(seq1, seq2):
-        if a in AA_TO_IDX and b in AA_TO_IDX:
-            pairs.append((AA_TO_IDX[a], AA_TO_IDX[b]))
+    pairs = [(a, b) for a, b in zip(*aligned_pair(seq1, seq2)) if min(a, b) >= 0]
     if not pairs:
         return 1.0
 
@@ -342,74 +274,6 @@ def estimate_evo_time_lg(seq1, seq2, n_classes=4, alpha_gamma=1.0):
             best_t = t
 
     return best_t
-
-
-def select_cherries(seqs_dict, max_pairs=None):
-    """Select cherry pairs from an MSA using composition clustering + nearest neighbor.
-
-    Args:
-        seqs_dict: dict {name: aligned_sequence}
-        max_pairs: max number of pairs to return
-
-    Returns:
-        list of (name1, name2) pairs
-    """
-    names = list(seqs_dict.keys())
-    n = len(names)
-    if n < 2:
-        return []
-
-    # Compute amino acid compositions
-    comps = np.array([aa_composition(ungap(seqs_dict[name])) for name in names])
-
-    # Simple k-means-like clustering
-    n_clusters = max(1, min(n // 4, 10))
-
-    # Use composition distance matrix for greedy pairing
-    # (skip clustering for small MSAs)
-    if n <= 50:
-        # Direct pairwise p-distances
-        dists = np.ones((n, n)) * 1e10
-        for i in range(n):
-            for j in range(i+1, n):
-                d = p_distance(seqs_dict[names[i]], seqs_dict[names[j]])
-                dists[i, j] = d
-                dists[j, i] = d
-    else:
-        # Use composition distance as proxy
-        dists = np.zeros((n, n))
-        for i in range(n):
-            for j in range(i+1, n):
-                d = np.sum((comps[i] - comps[j])**2)
-                dists[i, j] = d
-                dists[j, i] = d
-        np.fill_diagonal(dists, 1e10)
-
-    # Greedy nearest-neighbor pairing
-    paired = set()
-    pairs = []
-    while len(paired) < n - 1:
-        # Find closest unpaired pair
-        best_d = 1e10
-        best_i, best_j = -1, -1
-        for i in range(n):
-            if i in paired:
-                continue
-            for j in range(i+1, n):
-                if j in paired:
-                    continue
-                if dists[i, j] < best_d:
-                    best_d = dists[i, j]
-                    best_i, best_j = i, j
-        if best_i < 0:
-            break
-        pairs.append((names[best_i], names[best_j]))
-        paired.add(best_i)
-        paired.add(best_j)
-        if max_pairs and len(pairs) >= max_pairs:
-            break
-
-    return pairs
 
 
 def geom_bin_edges(n_bins, tau_min=TAU_MIN, tau_max=TAU_MAX):
@@ -445,18 +309,18 @@ def count_adjacencies_pair(seq1, seq2, gamma_labels=None, n_gamma=None):
     # Determine column types, characters, and gamma labels
     columns = []  # (col_type, anc_char, desc_char, gamma_class)
     col_idx = 0
-    for a, b in zip(seq1, seq2):
-        is_a = a in AA_TO_IDX
-        is_b = b in AA_TO_IDX
+    for a, b in zip(row_codes(seq1).tolist(), row_codes(seq2).tolist()):
+        is_a = a >= 0
+        is_b = b >= 0
         g = 0  # default gamma class
         if gamma_labels is not None and col_idx < len(gamma_labels):
             g = max(0, gamma_labels[col_idx])  # -1 (uninformative) -> 0
         if is_a and is_b:
-            columns.append((COL_M, AA_TO_IDX[a], AA_TO_IDX[b], g))
+            columns.append((COL_M, a, b, g))
         elif is_b and not is_a:
-            columns.append((COL_I, -1, AA_TO_IDX[b], g))
+            columns.append((COL_I, -1, b, g))
         elif is_a and not is_b:
-            columns.append((COL_D, AA_TO_IDX[a], -1, g))
+            columns.append((COL_D, a, -1, g))
         # else: both gaps — skip (but still count col_idx)
         col_idx += 1
 
@@ -597,18 +461,19 @@ def count_adjacencies_pair(seq1, seq2, gamma_labels=None, n_gamma=None):
 
 def count_singlet_bigrams(seq):
     """Count character bigrams in an ungapped sequence, including BOS/EOS."""
-    ug = ungap(seq)
-    if not ug:
+    codes = row_codes(seq)
+    ug = codes[codes >= 0]
+    if not len(ug):
         return np.zeros((VOCAB, VOCAB))
 
     B = np.zeros((VOCAB, VOCAB))
     # BOS -> first char
-    B[BOS_IDX, AA_TO_IDX[ug[0]]] += 1
+    B[BOS_IDX, ug[0]] += 1
     # Char bigrams
     for i in range(len(ug) - 1):
-        B[AA_TO_IDX[ug[i]], AA_TO_IDX[ug[i+1]]] += 1
+        B[ug[i], ug[i+1]] += 1
     # Last char -> EOS
-    B[AA_TO_IDX[ug[-1]], EOS_IDX] += 1
+    B[ug[-1], EOS_IDX] += 1
 
     return B
 
@@ -666,6 +531,7 @@ def _make_metadata(n_tau, edges, centers, n_pairs=0,
         'format': 'distill-mixdom-counts',
         'version': 2,
         'alphabet': AMINO_ACIDS,
+        'residue_rule': RESIDUE_RULE,
         'n_tau_bins': n_tau,
         'tau_min': float(edges[0]),
         'tau_max': float(edges[-1]),
@@ -738,6 +604,14 @@ def _load_counts(path):
     return C, B, edges, centers, meta, seen_hashes
 
 
+def _count_file_rule(path):
+    """The residue rule a counts file was made under; None if it is older."""
+    with np.load(path, allow_pickle=True) as data:
+        if '_metadata' not in data:
+            return None
+        return json.loads(str(data['_metadata'])).get('residue_rule')
+
+
 def _msa_out_path(msa_file, suffix):
     """Compute per-file output path by replacing .sto/.sto.gz/etc with suffix."""
     base = msa_file
@@ -761,15 +635,14 @@ def _count_one_msa(msa_file, n_tau, edges, gamma_labels=None, n_gamma=1):
             Must be >= max label + 1 when gamma_labels is provided.
     """
     C, B = _init_counts(n_tau, n_gamma=n_gamma)
-    seqs = parse_stockholm(msa_file)
+    _, rows = parse_stockholm(msa_file)
     n_pairs = 0
-    if len(seqs) < 2:
-        return C, B, n_pairs
-    cherry_pairs = select_cherries(seqs)
-    for name1, name2 in cherry_pairs:
-        seq1, seq2 = seqs[name1], seqs[name2]
-        pd = p_distance(seq1, seq2)
-        tau_est = pdist_to_evo_time(pd)
+    pairs, n_refused = cherry_pairs(rows)
+    if n_refused:
+        _log(f"  {os.path.basename(msa_file)}: refused {n_refused} sequences "
+             f"holding a wildcard")
+    for i, j, tau_est in pairs:
+        seq1, seq2 = rows[i], rows[j]
         tau_bin = discretize_tau(tau_est, edges)
         pair_counts = count_adjacencies_pair(seq1, seq2, gamma_labels=gamma_labels,
                                               n_gamma=n_gamma if n_gamma > 1 else None)
@@ -889,6 +762,16 @@ def do_count(args):
         n_total = len(msa_files)
         n_written = 0
         n_skipped = 0
+        if not args.no_resume:
+            done = [p for p in (_msa_out_path(f, args.out_suffix) for f in msa_files)
+                    if os.path.exists(p)]
+            stale = [p for p in done if _count_file_rule(p) != RESIDUE_RULE]
+            if stale:
+                _log(f"ERROR: {len(stale)} counts files (first: {stale[0]}) were "
+                     f"made when lower-case residues and wildcards were read as "
+                     f"gaps. Give another --out-suffix, or --no-resume to count "
+                     f"again and replace them.")
+                sys.exit(1)
         for fi, msa_file in enumerate(msa_files):
             out_path = _msa_out_path(msa_file, args.out_suffix)
             if os.path.exists(out_path) and not args.no_resume:
@@ -916,6 +799,11 @@ def do_count(args):
     if os.path.exists(args.out) and not args.no_resume:
         try:
             C, B, edges_prev, centers_prev, meta, seen_hashes = _load_counts(args.out)
+            if meta.get('residue_rule') != RESIDUE_RULE:
+                _log(f"ERROR: {args.out} was counted when lower-case residues and "
+                     f"wildcards were read as gaps. Give another --out, or "
+                     f"--no-resume to count again and replace it.")
+                sys.exit(1)
             if meta.get('n_tau_bins') == n_tau and len(edges_prev) == len(edges):
                 n_pairs_total = meta.get('n_pairs', 0)
                 edges, centers = edges_prev, centers_prev
@@ -1978,6 +1866,13 @@ def do_sum(args):
     n_tau = None
     n_pairs_total = 0
     all_hashes = {}
+    rules = {path: _count_file_rule(path) for path in args.inputs}
+    rule = rules[args.inputs[0]]
+    other = next((p for p in args.inputs if rules[p] != rule), None)
+    if other is not None:
+        _log(f"ERROR: {args.inputs[0]} and {other} were counted under different "
+             f"rules for lower-case residues and wildcards")
+        sys.exit(1)
 
     for fi, path in enumerate(args.inputs):
         C, B, e, c, meta, seen = _load_counts(path)
@@ -2005,7 +1900,8 @@ def do_sum(args):
         sys.exit(1)
 
     meta = _make_metadata(n_tau, edges, centers, n_pairs_total,
-                          extra={'summed_from': len(args.inputs)})
+                          extra={'summed_from': len(args.inputs),
+                                 'residue_rule': rule})
     _save_counts(args.out, C_total, B_total, edges, centers, meta, all_hashes)
     _log(f"Summed {len(args.inputs)} files ({n_pairs_total} pairs) -> {args.out}")
 

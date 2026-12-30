@@ -25,13 +25,14 @@ from pathlib import Path
 
 import numpy as np
 
-# Reuse the small set of constants/utilities we need from maraschino, without
-# pulling JAX into worker processes (importing maraschino imports jax, which
-# is incompatible with fork-based multiprocessing). Define local copies.
+# Nothing imported here may pull JAX into the worker processes. So the tau
+# binning is a local copy of maraschino's, which imports JAX.
 
-AMINO_ACIDS = "ACDEFGHIKLMNPQRSTVWY"
-AA = len(AMINO_ACIDS)
-AA_TO_IDX = {a: i for i, a in enumerate(AMINO_ACIDS)}
+from tkfmixdom.jax.util.pair_format import AA
+from tkfmixdom.jax.util.training_alignment import (
+    RESIDUE_RULE, has_wildcard, parse_stockholm, row_codes,
+)
+
 TAU_MIN = 0.001
 TAU_MAX = 10.0
 
@@ -49,25 +50,6 @@ def discretize_tau(tau: float, edges: np.ndarray) -> int:
     return max(0, min(idx, len(edges) - 2))
 
 
-def parse_stockholm(filepath: str) -> dict:
-    """Parse a Stockholm alignment (plain or .gz). Matches maraschino.py."""
-    import gzip
-    seqs: dict = {}
-    opener = gzip.open if filepath.endswith(".gz") else open
-    with opener(filepath, "rt") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#") or line.startswith("//"):
-                continue
-            parts = line.split()
-            if len(parts) >= 2:
-                name, seq = parts[0], parts[1]
-                if name in seqs:
-                    seqs[name] += seq
-                else:
-                    seqs[name] = seq
-    return seqs
-
 # TKF92 Pair-HMM state indexing (per spec).
 S_START = 0
 S_MATCH = 1
@@ -75,8 +57,6 @@ S_INSERT = 2
 S_DELETE = 3
 S_END = 4
 N_STATES = 5
-
-GAP_CHARS = {"-", "."}
 
 
 # ---------------------------------------------------------------------------
@@ -236,33 +216,20 @@ def count_cherry(
 
     # zip handles equal-length aligned rows; if lengths differ (shouldn't for
     # a proper Stockholm MSA), zip stops at the shorter one.
-    for ca, cb in zip(seq_a, seq_b):
-        ca_gap = ca in GAP_CHARS
-        cb_gap = cb in GAP_CHARS
-        if ca_gap and cb_gap:
+    for ai, bi in zip(row_codes(seq_a).tolist(), row_codes(seq_b).tolist()):
+        if ai < 0 and bi < 0:
             continue
-        if not ca_gap and not cb_gap:
-            ai = AA_TO_IDX.get(ca.upper())
-            bi = AA_TO_IDX.get(cb.upper())
-            if ai is None or bi is None:
-                # Non-canonical AA in a match column — skip.
-                continue
+        if ai >= 0 and bi >= 0:
             match_counts[tau_bin, ai, bi] += 1
             transition_counts[tau_bin, prev, S_MATCH] += 1
             prev = S_MATCH
             n_m += 1
-        elif ca_gap and not cb_gap:
-            bi = AA_TO_IDX.get(cb.upper())
-            if bi is None:
-                continue
+        elif ai < 0:
             singlet_counts[tau_bin, bi] += 1
             transition_counts[tau_bin, prev, S_INSERT] += 1
             prev = S_INSERT
             n_i += 1
-        else:  # cb_gap and not ca_gap
-            ai = AA_TO_IDX.get(ca.upper())
-            if ai is None:
-                continue
+        else:
             singlet_counts[tau_bin, ai] += 1
             transition_counts[tau_bin, prev, S_DELETE] += 1
             prev = S_DELETE
@@ -309,7 +276,7 @@ def process_family(args) -> dict:
     edges, centers = geom_bin_edges(n_tau_bins, TAU_MIN, TAU_MAX)
 
     try:
-        seqs = parse_stockholm(str(msa_path))
+        seqs = dict(zip(*parse_stockholm(str(msa_path))))
     except Exception as e:
         return {"family": family, "status": "parse_msa_error", "error": str(e)}
 
@@ -326,6 +293,12 @@ def process_family(args) -> dict:
 
     if not cherries:
         return {"family": family, "status": "no_cherries"}
+
+    # A cherry with a refused sequence goes before the cap, so it takes no place.
+    n_cherries = len(cherries)
+    wild = {name for name, row in seqs.items() if has_wildcard(row)}
+    cherries = [c for c in cherries if c[0] not in wild and c[1] not in wild]
+    n_refused = n_cherries - len(cherries)
 
     if max_pairs is not None:
         # Smallest-tau cherries first (already produced in that order).
@@ -361,7 +334,9 @@ def process_family(args) -> dict:
         n_used += 1
 
     if n_used == 0:
-        return {"family": family, "status": "no_usable_cherries"}
+        out_path.unlink(missing_ok=True)    # what an earlier run counted
+        return {"family": family, "status": "no_usable_cherries",
+                "n_refused": n_refused}
 
     # Cast to int32 for output (per spec).
     np.savez(
@@ -373,12 +348,14 @@ def process_family(args) -> dict:
         tau_edges=edges.astype(np.float32),
         n_pairs=np.int64(n_used),
         family=np.array(family),
+        residue_rule=np.array(RESIDUE_RULE),
     )
     return {
         "family": family,
         "status": "ok",
         "n_pairs": n_used,
         "n_skipped": n_skipped_unknown,
+        "n_refused": n_refused,
         "n_match": tot_m,
         "n_insert": tot_i,
         "n_delete": tot_d,
@@ -388,6 +365,22 @@ def process_family(args) -> dict:
 # ---------------------------------------------------------------------------
 # CLI driver.
 # ---------------------------------------------------------------------------
+
+
+def require_current_rule(families, out_dir) -> None:
+    """Stop if a count file to be kept was made under another residue rule."""
+    stale = []
+    for family in families:
+        path = Path(out_dir) / f"{family}.npz"
+        if path.exists():
+            with np.load(path) as z:
+                if "residue_rule" not in z or str(z["residue_rule"]) != RESIDUE_RULE:
+                    stale.append(family)
+    if stale:
+        raise SystemExit(
+            f"ERROR: {len(stale)} count files in {out_dir} (first: {stale[0]}.npz) "
+            f"were made under another rule for wildcards. Give another --out-dir, "
+            f"or --no-resume to count again and replace them.")
 
 
 def _resolve_families(args) -> list[str]:
@@ -449,15 +442,20 @@ def main():
         for fam in families
     ]
 
+    if not args.no_resume:
+        require_current_rule(families, out_dir)
+
     t0 = time.time()
     status_counts: dict[str, int] = {}
     total_pairs = 0
+    total_refused = 0
 
     def _accumulate(res):
-        nonlocal total_pairs
+        nonlocal total_pairs, total_refused
         status_counts[res["status"]] = status_counts.get(res["status"], 0) + 1
         if res["status"] == "ok":
             total_pairs += res.get("n_pairs", 0)
+        total_refused += res.get("n_refused", 0)
 
     if args.workers <= 1:
         for i, w in enumerate(work, 1):
@@ -490,6 +488,7 @@ def main():
     elapsed = time.time() - t0
     print(f"\n[done] wallclock={elapsed:.1f}s ({elapsed/60:.2f} min)", flush=True)
     print(f"[done] total cherries (pairs): {total_pairs}", flush=True)
+    print(f"[done] cherries refused for a wildcard: {total_refused}", flush=True)
     print(f"[done] status: {status_counts}", flush=True)
 
 
