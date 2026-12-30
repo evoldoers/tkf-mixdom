@@ -393,13 +393,33 @@ two regions overlap only past m ≈ 20. What holds instead is the absolute
 argument, the sum keeping about one ulp of t, which is the scale the whole
 derivative table shares.
 
-**What is left, recorded rather than claimed covered.** The sum still loses
-relative accuracy for 2 < m < 20 at very small κ (1.3e-07 at m = 5, κ = 1e-8);
-|u| > 2 with m ≤ 2 needs κ > 1 + 2/m, a λ billions of times μ, where the sum is
-3.6e-07 at worst; and six cells of a 1656-cell grid still give a NaN gradient,
-all at rates past 1e40, where `_expm1_ratio2`'s quotient forms `x*x` past
-1.3e154 and overflows. **No vector covers λ > μ at all**, in none of the 332
-cases of the three statistics suites, which is why none of this moved a vector.
+**What is left, measured over one dense seam-crossing grid rather than
+guessed.** Three regions, three different answers:
+
+- Inside `(m ≤ 2) & (|u| ≤ 2)` the series holds to **7.81e-16** relative.
+- `m ≤ 2` with `|u| > 2`, which is `κ > 1 + 2/m`, is the sum and is sound:
+  **8.27e-15** relative over that grid. (At the far extreme of κ = 1e10 with
+  m = 1e-9 it reaches 3.6e-07.)
+- `m > 2` is the sum and keeps **1.49e-16 of absolute error per unit t**, 0.68
+  of an ulp on the scale the derivative table shares, while its **relative
+  error is unbounded, reaching 2.78e+06** at m = 20, κ = 1e-16. The quantity is
+  proportional to κ there, so the two statements are consistent. **Two earlier
+  versions of this entry understated this region**, first as exponential
+  smallness and then as "1.3e-07 at m = 5, κ = 1e-8"; both are what a grid
+  stopping at κ = 1e-8 sees. Quote the absolute figure, or say which κ the
+  relative one was measured at.
+
+Six cells of a 1656-cell grid still give a NaN gradient, all at rates past
+1e40, where `_expm1_ratio2`'s quotient forms `x*x` past 1.3e154 and overflows;
+`test_the_gamma_mu_derivative_has_finite_gradients_across_the_seams` excludes
+them by a stated predicate, so a seventh fails. **No vector covers λ > μ at
+all**, in none of the 332 cases of the three statistics suites, which is why
+none of this moved a vector. κ > 1 is also unreachable through the trainers,
+the lambda session having checked that `adam_train.py` holds μ ≥ λ + 1e-6,
+`tkf92_adam_fb.py` takes κ through a sigmoid and the M-steps clamp it, so a
+direct call is the only route in; the TKF91 matrix there has negative
+probabilities into End, which is an argument for refusing κ > 1 rather than
+computing it.
 
 Two reviews and the lambda session each found one piece of this; none of the
 three found all of it.

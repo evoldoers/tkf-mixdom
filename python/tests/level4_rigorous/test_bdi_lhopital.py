@@ -1115,3 +1115,135 @@ def test_the_gamma_mu_derivative_survives_kappa_above_one():
         assert rel < 1e-13, (
             f'kappa = {lam / mu:g} at lam={lam}, mu={mu}, t={t}: '
             f'{float(got)!r} against {float(want)!r}, {rel:.3e} relative')
+
+
+def test_the_gamma_mu_derivative_over_a_seam_crossing_grid():
+    """One dense grid that crosses every seam this entry has.
+
+    Each of the three rounds this expression took failed outside the points its
+    own test sampled: the first asserted 1e-9 on a grid with kappa >= 0.5 and
+    passed on code losing four orders; the second measured kappa > 1 only at
+    m in [0.4, 1] and passed on code wrong by 9284% at m = 1e-9. This grid
+    crosses m = 2 and |u| = 2 (the branch seam), m = 1 (nothing now, but the
+    old seam), kappa = 1 and kappa > 1, with m over twelve decades and kappa
+    over eighteen. The lambda session asked for it.
+
+    Three bounds, one per region, each set from a measurement rather than from
+    a round number:
+
+    - Inside `(m <= 2) & (|u| <= 2)` the series is checked RELATIVELY at
+      1e-14, against a measured 7.81e-16 worst (m = 2, kappa = 1e-16).
+    - `m <= 2` with `|u| > 2`, which is `kappa > 1 + 2/m`, is also checked
+      relatively, at 1e-13 against a measured 8.27e-15. The sum is sound here;
+      it just sits outside the series' radius.
+    - `m > 2` is checked ABSOLUTELY, in units of t, at 1e-15 against a measured
+      1.49e-16, which is 0.68 of an ulp on the scale the whole derivative table
+      shares (`dlog_alpha/dmu = -t` exactly).
+
+      **Its relative error is unbounded there and the test deliberately does
+      not check it**, reaching 2.78e+06 at m = 20, kappa = 1e-16. The quantity
+      is proportional to kappa in that region, so the absolute error stays at
+      one ulp of t while the relative error is whatever kappa makes it. Two
+      successive versions of CLAUDE.md understated this, as "1.3e-07 at m = 5,
+      kappa = 1e-8" and before that as exponential smallness, both being what a
+      grid stopping at kappa = 1e-8 sees. A cancellation-free third form
+      exists; see the comment at the assembly for why it is not adopted.
+    """
+    import numpy as _np
+    from mpmath import mp, mpf, expm1, log
+    from tkfmixdom.jax.core.bdi import score_derivatives
+
+    mp.dps = 120
+
+    def truth(lam, mu, t):
+        L, T = mpf(lam), mpf(t)
+
+        def f(m):
+            Phi = -expm1(-m * T)
+            u = (m - L) * T
+            r = expm1(u) / u if u != 0 else mpf(1)
+            mr = m * T * r
+            return log(mr / ((1 + mr) * Phi))
+
+        h = mpf(mu) * mpf('1e-40')
+        M = mpf(mu)
+        return (f(M + h) - f(M - h)) / (2 * h)
+
+    ms = [10.0 ** k for k in _np.arange(-12.0, 0.1, 1.5)]
+    ms += [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 5.0, 10.0, 20.0]
+    kappas = [1e-16, 1e-12, 1e-8, 1e-4, 0.5, 1.0, 1.0 + 1e-7, 1.5, 3.0, 100.0]
+
+    worst_series, worst_sum, checked = 0.0, 0.0, 0
+    for mu in (1e-3, 1.0, 1e3):
+        for m_t in ms:
+            for kappa in kappas:
+                t = m_t / mu
+                lam = kappa * mu
+                u = (mu - lam) * t
+                want = truth(lam, mu, t)
+                if want == 0 or not _np.isfinite(float(want)):
+                    continue
+                got = mpf(float(score_derivatives(lam, mu, t)['log_1mgamma'][1]))
+                checked += 1
+                if m_t <= 2.0:
+                    rel = float(abs(got - want) / abs(want))
+                    worst_series = max(worst_series, rel)
+                    # Inside the radius the series runs; outside it the sum
+                    # does, and both are sound relatively below m = 2.
+                    bound = 1e-14 if abs(u) <= 2.0 else 1e-13
+                    assert rel < bound, (
+                        f'm={m_t:g}, kappa={kappa:g}, mu={mu:g}, '
+                        f'|u|={abs(u):.3g}: {rel:.3e} relative')
+                else:
+                    per_t = float(abs(got - want)) / t
+                    worst_sum = max(worst_sum, per_t)
+                    assert per_t < 1e-15, (
+                        f'm={m_t:g}, kappa={kappa:g}, mu={mu:g}: '
+                        f'{per_t:.3e} absolute per unit t')
+
+    assert checked > 250, f'only {checked} points were live'
+
+
+def test_the_gamma_mu_derivative_has_finite_gradients_across_the_seams():
+    """Value and gradient finite across the same seams.
+
+    `jnp.where` evaluates both sides, so a correct value can carry a NaN
+    gradient from the branch the forward pass throws away, which is this
+    file's oldest lesson. Two such regions were found by review after a
+    2070-cell grid of mine came back clean: `_expm1_ratio2`'s discarded Horner
+    polynomial overflowing for kappa > 1 with |u| past 6.4e31, and the series
+    branch's own prefactor overflowing for m past 1e94. Both are closed.
+
+    Six cells past rate 1e40 are known to remain, where `_expm1_ratio2`'s
+    quotient forms `x*x` past 1.3e154; they are excluded by name, not by
+    narrowing the grid, so that a seventh would fail this test.
+    """
+    import numpy as _np
+    import jax
+    from tkfmixdom.jax.core.bdi import score_derivatives
+
+    def entry(lam, mu, t):
+        return score_derivatives(lam, mu, t)['log_1mgamma'][1]
+
+    grad = jax.jit(jax.grad(entry, argnums=(0, 1, 2)))
+
+    # The known exceptions, stated as a predicate rather than left out of the
+    # grid: rates so large that `(mu - lam) * t` passes 1.3e154.
+    def known_bad(lam, mu, t):
+        return abs((mu - lam) * t) > 1e154
+
+    bad, checked = [], 0
+    for mu in [10.0 ** k for k in range(-160, 61, 20)]:
+        for t in [10.0 ** k for k in range(-10, 61, 10)]:
+            for kappa in (1e-100, 1e-8, 0.5, 1.0, 1.0 + 1e-8, 2.0, 1e10, 1e32):
+                lam = kappa * mu
+                if not _np.isfinite(lam) or known_bad(lam, mu, t):
+                    continue
+                checked += 1
+                value = float(entry(lam, mu, t))
+                grads = [float(g) for g in grad(lam, mu, t)]
+                if not (_np.isfinite(value) and all(_np.isfinite(grads))):
+                    bad.append((lam, mu, t))
+
+    assert not bad, f'{len(bad)} of {checked} cells non-finite, e.g. {bad[:3]}'
+    assert checked > 500, f'only {checked} cells were live'
