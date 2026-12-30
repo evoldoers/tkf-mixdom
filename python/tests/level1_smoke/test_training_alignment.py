@@ -278,6 +278,29 @@ def test_interleaved_blocks_are_joined(tmp_path):
     assert ta.parse_stockholm(path) == (["a", "b"], ["ACde", "AD.E"])
 
 
+@pytest.mark.parametrize("suffix", [".sto", ".sto.gz"])
+def test_the_index_joins_interleaved_blocks_too(suffix, tmp_path):
+    """A file written in blocks gives each sequence whole, not its first block.
+
+    The index used to take a block as a sequence, so a pair drawn from such a
+    file was a pair of fragments, with the rest of both sequences lost.
+    """
+    import gzip
+    from tkfmixdom.jax.util.sto_index import StoIndex
+    half = len(LOWER[0]) // 2
+    text = ("# STOCKHOLM 1.0\n"
+            + "".join(f"{n}  {r[:half]}\n" for n, r in zip(NAMES, LOWER)) + "\n"
+            + "#=GC RF  " + "x" * (len(LOWER[0]) - half) + "\n"
+            + "".join(f"{n}  {r[half:]}\n" for n, r in zip(NAMES, LOWER)) + "//\n")
+    path = tmp_path / ("PF1" + suffix)
+    path.write_bytes(gzip.compress(text.encode()) if suffix.endswith("gz") else text.encode())
+    index = StoIndex(str(path))
+    assert len(index) == len(NAMES)
+    rows = [index.get_sequence(i) for i in range(len(index))]
+    assert (index.names, rows) == ta.parse_stockholm(path) == (NAMES, LOWER)
+    assert index.get_pair(0, 1) == (LOWER[0], LOWER[1])
+
+
 def test_rows_of_different_lengths_are_an_error():
     with pytest.raises(ValueError, match="differ in length"):
         ta.cherry_pairs(["ACD", "AC"])

@@ -213,3 +213,27 @@ def test_standard_sequences_identical():
     # Delete at x=2: x[1]=1
     expected = log_pi[1]
     assert float(emit[2, 0, 4]) == pytest.approx(expected, abs=1e-6)
+
+
+# ======================================================================
+# Test 6: a wildcard in a file the align command reads
+# ======================================================================
+
+def test_the_align_command_reads_an_unknown_letter_as_a_wildcard(tmp_path):
+    """``tkf align`` and run_fsa_alignment must not read X as alanine.
+
+    Both used to map every letter they did not know to index 0, so an X aligned
+    as an A, and a lower-case residue as whatever its upper-case letter meant.
+    """
+    from tkfmixdom.jax.tree.fsa_anneal import run_fsa_alignment
+    a = "MKVLWAALLVTFLAGCQAKV"
+    rows = {"plain": a, "wild": a[:8] + "X" + a[9:], "lower": a.lower()}
+    src, out = tmp_path / "in.fa", tmp_path / "out.fa"
+    src.write_text("".join(f">{n}\n{s}\n" for n, s in rows.items()))
+    assert run_fsa_alignment(str(src), str(out), model="tkf92")
+    aligned = dict(zip(*[iter(out.read_text().split())] * 2))
+    assert sorted(k.lstrip(">") for k in aligned) == sorted(rows)
+    for name, seq in rows.items():
+        got = aligned[">" + name].replace("-", "")
+        # X comes back as X; a lower-case residue as its own letter, in upper case
+        assert got == seq.upper(), (name, got)

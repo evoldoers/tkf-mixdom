@@ -2,7 +2,8 @@
 
 Scans a Stockholm file once to record byte offsets of sequence lines.
 Subsequent access fetches individual sequences by seeking, avoiding
-full file re-parse. Supports both plain and gzip files.
+full file re-parse. Supports both plain and gzip files, and alignments
+written in blocks, where each sequence has a line in every block.
 
 Usage:
     idx = StoIndex(filepath)           # scans file, caches offsets
@@ -18,8 +19,8 @@ from typing import List, Tuple, Optional
 class StoIndex:
     """Byte-offset index for fast random access to Stockholm sequences.
 
-    After construction, get_sequence(i) seeks to the i-th sequence line
-    and reads it in ~microseconds (no full file parse).
+    After construction, get_sequence(i) seeks to the line (or lines) of the
+    i-th sequence and reads it in ~microseconds (no full file parse).
 
     For gzip files, we can't seek efficiently, so we cache all sequences
     in memory on first parse (still only one parse).
@@ -29,6 +30,7 @@ class StoIndex:
         self.filepath = filepath
         self.is_gz = filepath.endswith('.gz')
         self.names: List[str] = []
+        rows = {}                               # name -> row number
 
         if self.is_gz:
             # Gzip: can't seek, so cache everything
@@ -41,12 +43,17 @@ class StoIndex:
                         continue
                     parts = line.split(None, 1)
                     if len(parts) == 2:
-                        self.names.append(parts[0])
-                        self._seqs.append(parts[1])
+                        row = rows.setdefault(parts[0], len(rows))
+                        if row == len(self.names):
+                            self.names.append(parts[0])
+                            self._seqs.append(parts[1])
+                        else:
+                            self._seqs[row] += parts[1]
         else:
             # Plain text: record byte offsets for seek-based access
             self._seqs = None
-            self._offsets: List[Tuple[int, int, int]] = []  # (offset, name_end, line_end)
+            # For each sequence, the (offset, length) of each of its pieces
+            self._offsets: List[List[Tuple[int, int]]] = []
             with open(filepath, 'rb') as f:
                 while True:
                     offset = f.tell()
@@ -60,11 +67,13 @@ class StoIndex:
                     parts = stripped.split(None, 1)
                     if len(parts) == 2:
                         name = parts[0].decode('ascii', errors='replace')
-                        self.names.append(name)
-                        # Record: byte offset, position of sequence start, line length
-                        seq_start = offset + stripped.index(parts[1])
+                        row = rows.setdefault(name, len(rows))
+                        if row == len(self.names):
+                            self.names.append(name)
+                            self._offsets.append([])
                         seq_len = len(parts[1])
-                        self._offsets.append((seq_start, seq_len))
+                        self._offsets[row].append(
+                            (offset + len(stripped) - seq_len, seq_len))
 
     def __len__(self):
         return len(self.names)
@@ -73,10 +82,12 @@ class StoIndex:
         """Get aligned sequence string by row index (0-based)."""
         if self._seqs is not None:
             return self._seqs[row_idx]
-        offset, length = self._offsets[row_idx]
+        pieces = []
         with open(self.filepath, 'rb') as f:
-            f.seek(offset)
-            return f.read(length).decode('ascii', errors='replace')
+            for offset, length in self._offsets[row_idx]:
+                f.seek(offset)
+                pieces.append(f.read(length))
+        return b''.join(pieces).decode('ascii', errors='replace')
 
     def get_pair(self, i: int, j: int) -> Tuple[str, str]:
         """Get two aligned sequences by row indices."""
