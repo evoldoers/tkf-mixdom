@@ -452,9 +452,29 @@ all**, in none of the 332 cases of the three statistics suites, which is why
 none of this moved a vector. κ > 1 is also unreachable through the trainers,
 the lambda session having checked that `adam_train.py` holds μ ≥ λ + 1e-6,
 `tkf92_adam_fb.py` takes κ through a sigmoid and the M-steps clamp it, so a
-direct call is the only route in; the TKF91 matrix there has negative
-probabilities into End, which is an argument for refusing κ > 1 rather than
-computing it.
+direct call is the only route in.
+
+**Do not read the negative Pair HMM entries as a reason to refuse κ > 1.** This
+file said so on 2026-12-30 and Ian rejected the argument. `tkf91_trans` at
+λ=0.05, μ=0.03, t=1 does carry a −0.6346 into End, every row still summing to
+1, so the joint model is a signed measure rather than a distribution there. But
+α, β and γ are each in [0,1] for κ up to 100, checked, so the process
+conditioned on the ancestor stays a probability model; what fails is the
+ancestor's own equilibrium length distribution, which is where the (1−κ) factor
+comes from. The two facts live on opposite sides of a line, and **the
+statistics' formula is on the well-defined side**: `_wfst_scores` sums the six
+α/β/γ groups alone, and κ enters `tkf91_stats_from_counts` only as
+`near_equal = abs(1 - kappa) < ES_LHOPITAL_THRESHOLD`, a branch selector. The
+`log_kappa` and `log_1mkappa` entries of `score_derivatives` do carry the
+equilibrium factor and do blow up (`log_1mkappa` is −3.3e+31 at κ=1.667), and
+nothing in the statistics path reads them.
+
+So **what is unsound at κ > 1 is the provenance of the counts, not the
+arithmetic done to them**: a hand-built count matrix, as every conformance
+vector is, gives meaningful statistics, while counts from a forward-backward
+pass over `tkf91_trans` come from a signed measure. Whether to refuse κ > 1 is
+therefore a question about the DP and the likelihood, not about `bdi.py`, and
+it is open with Ian.
 
 Two reviews and the lambda session each found one piece of this; none of the
 three found all of it.
